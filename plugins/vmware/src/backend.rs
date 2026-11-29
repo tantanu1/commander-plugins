@@ -162,7 +162,11 @@ mod tests {
         );
         let e = s
             .call(&later, move |_, abort| {
-                std::thread::sleep(Duration::from_millis(120));
+                // Wait for the caller's abort (bounded), not a fixed sleep: no timing race.
+                let t = std::time::Instant::now();
+                while !abort() && t.elapsed() < Duration::from_secs(5) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
                 *saw2.lock().unwrap() = Some(abort());
                 Ok(())
             })
