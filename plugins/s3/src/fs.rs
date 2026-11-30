@@ -183,7 +183,8 @@ pub struct S3 {
     cli: Cli,
     /// Can this store list the bucket (fallback)? ListObjectsV2 max-keys 1; a fake in tests.
     probe: fn(&Store, &str) -> Result<()>,
-    tuning: Tuning,
+    /// [`Store::tuning`].
+    tuning: Option<Tuning>,
 }
 
 /// Runs the AWS CLI credential export ([`crate::config::aws_cli`]; a fake in tests).
@@ -206,7 +207,7 @@ impl S3 {
             return Err(invalid(format!("{config}: bad bucket")));
         }
         Ok(Self {
-            tuning: Tuning::load(),
+            tuning: None,
             ..Self::with(rest, Aws::load(), crate::config::aws_cli)
         })
     }
@@ -219,7 +220,7 @@ impl S3 {
             stores: Mutex::default(),
             cli,
             probe: |st, b| st.page(b, "", false, None, Some(1)).map(drop),
-            tuning: Tuning::default(),
+            tuning: Some(Tuning::default()),
         }
     }
 
@@ -370,10 +371,16 @@ impl S3 {
 /// One profile's client: bucket/key operations.
 pub struct Store {
     pub(crate) c: Client,
-    pub(crate) tuning: Tuning,
+    /// Fixed download tuning (tests); `None` = `s3.toml`, read per download.
+    pub(crate) tuning: Option<Tuning>,
 }
 
 impl Store {
+    /// The tuning for a download starting now (Options > Plugins edits apply to the next one).
+    fn tuning(&self) -> Tuning {
+        self.tuning.unwrap_or_else(Tuning::load)
+    }
+
     fn page(
         &self,
         b: &str,
@@ -521,16 +528,17 @@ impl Store {
         offset: u64,
         c: Option<Cancel>,
     ) -> Result<Box<dyn Read + Send>> {
-        let c = c.filter(|_| self.tuning.parallel > 1);
+        let tune = self.tuning();
+        let c = c.filter(|_| tune.parallel > 1);
         let mut r = Req::new("GET", Some(b), k);
         if c.is_some() {
-            let end = offset.saturating_add(self.tuning.chunk - 1);
+            let end = offset.saturating_add(tune.chunk - 1);
             r = r.h("range", format!("bytes={offset}-{end}"));
         } else if offset > 0 {
             r = r.h("range", format!("bytes={offset}-"));
         }
         match (self.c.send(&r), c) {
-            (Ok(resp), Some(c)) => match download::stream(self, (b, k), offset, resp, c)? {
+            (Ok(resp), Some(c)) => match download::stream(self, (b, k), (offset, tune), resp, c)? {
                 Some(s) => Ok(s),
                 None => self.reader(b, k, offset, None),
             },

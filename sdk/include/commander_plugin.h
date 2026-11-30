@@ -120,6 +120,10 @@ typedef struct cmdr_host {
     uint64_t flags;
 } cmdr_host;
 
+/* Settings: no ABI call. plugin.toml `[settings]` (docs/PLUGINS.md "Plugin settings", host
+ * 0.0.39+) makes Options > Plugins edit the plugin's own TOML file next to config.toml; read
+ * it yourself, ideally when a job starts, so edits apply without a restart. */
+
 /* Host honours plugin.toml `[vfs] remove_is_action`. A plugin whose remove_file is an action
  * (kill, uninstall, delete a tree) must return NULL from cmdr_plugin_entry without it. */
 #define CMDR_HOST_REMOVE_IS_ACTION 1u

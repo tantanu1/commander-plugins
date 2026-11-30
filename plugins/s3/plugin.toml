@@ -1,6 +1,6 @@
 id = "s3"
 name = "Amazon S3 / S3-compatible"
-version = "0.2.1"
+version = "0.3.0"
 abi = 1
 transport = "dylib"
 kinds = ["vfs"]
@@ -14,3 +14,38 @@ scheme = "s3"
 [drive]
 label = "s3"
 root = "s3://"
+
+# Options > Plugins > Settings (Commander 0.0.39+). Read by the plugin at every download start.
+[settings]
+file = "s3.toml"
+env = "COMMANDER_S3_CONFIG"    # when set, the plugin (and the page) use that path instead
+
+[[settings.items]]
+key = "download_parallel"
+type = "int"
+group = "Downloads"
+label = "Parallel requests per file"
+min = 1
+max = 32
+default = 8
+help = "Ranged GETs at once per downloaded file (F5, F3, quick view); 1 = one plain GET. Lowered so that (parallel + 1) x chunk stays <= 1 GiB."
+
+[[settings.items]]
+key = "download_chunk_mib"
+type = "int"
+group = "Downloads"
+label = "Chunk size (MiB)"
+min = 1
+max = 256
+default = 8
+help = "Bytes per ranged GET. Memory per file is about (parallel + 1) x chunk; a file of up to one chunk is one GET."
+
+[[settings.items]]
+key = "download_retries"
+type = "int"
+group = "Downloads"
+label = "Attempts per chunk"
+min = 1
+max = 10
+default = 3
+help = "Attempts in a row that bring less than 64 KiB before a chunk (and the download) fails. Each request also retries server errors twice."

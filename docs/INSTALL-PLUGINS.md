@@ -145,10 +145,13 @@ plugin it is just an unknown path. Ctrl+F says "FTP plugin not installed" when f
    parallel ranged GETs and delivered in order. Tune in `s3.toml` next to `config.toml`
    (`%APPDATA%\commander\s3.toml` on Windows, `~/.config/commander/s3.toml` elsewhere; env
    `COMMANDER_S3_CONFIG` overrides the path). Bad or missing values keep the defaults.
+   Easiest: Options > Plugins > s3 row > **Settings** (Commander 0.0.39+, s3 0.3.0+). The file
+   is read at every download start: changes apply to the next download, no restart.
 ```toml
 download_parallel = 8    # ranged GETs at once per file, 1..32 (1 = one plain GET)
 download_chunk_mib = 8   # chunk size in MiB, 1..256; memory per file ~ (parallel + 1) x chunk
                          # (parallel is lowered so that stays <= 1 GiB)
+download_retries = 3     # attempts in a row with < 64 KiB progress before a chunk fails, 1..10
 ```
 
 Credentials are read once per connection: restart Commander after changing them.
