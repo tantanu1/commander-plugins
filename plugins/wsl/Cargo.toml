@@ -1,0 +1,16 @@
+[package]
+name = "commander_wsl"
+description = "WSL distros' files (\\wsl.localhost) as a vfs plugin for Commander (C ABI v1)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+commander_plugin_abi = { path = "../abi", features = ["iofs"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"

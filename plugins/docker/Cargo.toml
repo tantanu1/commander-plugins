@@ -1,0 +1,13 @@
+[package]
+name = "commander_docker"
+description = "Files inside running Docker containers (docker exec) as a vfs plugin for Commander (C ABI v1)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+commander_plugin_abi = { path = "../abi", features = ["iofs"] }

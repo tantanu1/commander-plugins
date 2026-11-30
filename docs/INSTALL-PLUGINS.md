@@ -1,10 +1,12 @@
-# Installing plugins (S3, FTP/FTPS, SFTP, SMB, 7-Zip, VMware VMs)
+# Installing plugins (S3, FTP/FTPS, SFTP, SMB, 7-Zip, VMware VMs, WSL, Docker, System, Registry, ADB)
 
 Commander has these plugins: **S3** (`s3://`, Amazon S3 and S3-compatible storage),
 **FTP** (`ftp://`), **FTPS** (`ftps://`, explicit TLS), **SFTP** (`sftp://`), **SMB** (`smb://`,
-Windows shares), **VMware VMs** (`vmware://`, files inside running VMware VMs) and **7-Zip**
+Windows shares), **VMware VMs** (`vmware://`, files inside running VMware VMs), **7-Zip**
 (`sevenzip`: RAR/ISO/CAB/... and encrypted archives; needs 7-Zip itself installed: 7-zip.org,
-or `7zz` / `7z` on PATH). Developer guide (writing your own):
+or `7zz` / `7z` on PATH), **WSL** (`wsl://`, Windows only), **Docker** (`docker://`), **System**
+(`sys://`: processes, services, installed programs), **Registry** (`reg://`, Windows only) and
+**Android** (`adb://`). Developer guide (writing your own):
 [PLUGIN-DEV.md](PLUGIN-DEV.md).
 
 The installers (`.msi`, `.deb`, `.rpm`, `.AppImage`, `.dmg`) contain **only the app**. Plugins are a
@@ -21,6 +23,11 @@ A plugins release `vX.Y.Z` is built with Commander vX.Y.Z: use the one with your
 version (or an older one). Up to Commander v0.0.32 the plugin zip was on the Commander release
 page instead.
 
+> **Upgrading from v0.0.34 - v0.0.36?** Those versions had `wsl://`, `docker://`, `sys://`,
+> `reg://` and `adb://` built in. From v0.0.37 they are plugins like the others: install the ones
+> you use (zip or Browse registry; ids `wsl`, `docker`, `system`, `registry`, `adb`). Until then a
+> start folder like `wsl://Ubuntu` just opens your current folder instead.
+
 > **Upgrading from v0.0.6 or v0.0.7?** Those installers included the plugins; the new installer
 > removes them. Drop the plugin zip on Commander (below) to get them back.
 
@@ -34,6 +41,11 @@ page instead.
 | SMB | **Ctrl+F** or type `smb://host/share/path`; bookmarks in `smb.toml` |
 | VMware VMs | Type `vmware://` (running VMs); the guest login is asked when you open one |
 | 7-Zip | Just open a `.rar`, `.iso`, `.cab`, ... or encrypted archive (Enter); uses your installed 7-Zip |
+| WSL (Windows) | The `wsl` drive or type `wsl://` (your distros) |
+| Docker | The `docker` drive or type `docker://` (running containers; needs `docker`) |
+| System | The `sys` drive or type `sys://` (processes, services, programs; F8 terminates / uninstalls) |
+| Registry (Windows) | The `reg` drive or type `reg://` (hives; values as text) |
+| Android | The `adb` drive or type `adb://` (connected devices; needs `adb`) |
 
 **Configuration > Options > Plugins** shows which plugins loaded.
 
@@ -69,7 +81,8 @@ program's folder are shown as built in and can't be uninstalled there.
    [plugin releases](https://github.com/tantanu1/commander-plugins/releases) (above).
 2. Unzip it into your user plugin folder, so you get `plugins/<id>/plugin.toml` (all plugins:
    `plugins/s3/...`, `plugins/ftp/...`, `plugins/ftps/...`, `plugins/sftp/...`, `plugins/smb/...`,
-   `plugins/sevenzip/...`, `plugins/vmware-vms-disk/...`):
+   `plugins/sevenzip/...`, `plugins/vmware-vms-disk/...`, `plugins/wsl/...`, `plugins/docker/...`,
+   `plugins/system/...`, `plugins/registry/...`, `plugins/adb/...`):
    - Windows: `%APPDATA%\commander\plugins` (`C:\Users\<you>\AppData\Roaming\commander\plugins`).
      PowerShell: `Expand-Archive <zip> "$env:APPDATA\commander\plugins" -Force`
    - Linux / macOS: `~/.config/commander/plugins` (`$XDG_CONFIG_HOME/commander/plugins` if set).
@@ -273,6 +286,20 @@ drives = "CD"           # Windows guests: drives to show (default: probe C..Z)
 [users]
 "Windows 11" = "Administrator"
 ```
+
+## WSL, Docker, System, Registry, Android (ADB)
+
+Each has its own drive button after the real disks (`wsl`, `docker`, `sys`, `reg`, `adb`) and
+works like a folder; details in each plugin's `README.md`.
+
+- **WSL** (Windows): `wsl://` lists your distros; `wsl://Ubuntu/etc` is `\\wsl.localhost\Ubuntu\etc`.
+- **Docker**: `docker://` lists running containers (`docker` on PATH); `docker://web/etc` is
+  `/etc` inside `web`.
+- **System**: `sys://processes` (F8 terminates), `services`, `programs` (F8 runs the uninstaller;
+  both Windows only). F6 out of it and F8 on a folder are refused. Needs Commander 0.0.37+.
+- **Registry** (Windows): `reg://` lists the hives; values are text files (`#reg:<type>` first
+  line). F8 deletes values and empty keys only; F6 out of it is refused. Needs Commander 0.0.37+.
+- **Android**: `adb://` lists connected devices (`adb` on PATH or in the Android SDK).
 
 ## 7-Zip (RAR, ISO, CAB, encrypted archives, ...)
 

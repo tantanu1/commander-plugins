@@ -1,0 +1,18 @@
+id = "adb"
+name = "Android (ADB)"
+version = "0.1.0"
+abi = 1
+transport = "dylib"
+kinds = ["vfs"]
+threading = "concurrent"
+[entry]
+windows = "commander_adb.dll"
+linux = "libcommander_adb.so"
+macos = "libcommander_adb.dylib"
+[vfs]
+scheme = "adb"
+# Unix trees: names starting with "." are hidden like on disk (Commander 0.0.37+).
+dot_files_hidden = true
+[drive]
+label = "adb"
+root = "adb://"

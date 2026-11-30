@@ -1,0 +1,18 @@
+id = "docker"
+name = "Docker containers"
+version = "0.1.0"
+abi = 1
+transport = "dylib"
+kinds = ["vfs"]
+threading = "concurrent"
+[entry]
+windows = "commander_docker.dll"
+linux = "libcommander_docker.so"
+macos = "libcommander_docker.dylib"
+[vfs]
+scheme = "docker"
+# Unix trees: names starting with "." are hidden like on disk (Commander 0.0.37+).
+dot_files_hidden = true
+[drive]
+label = "docker"
+root = "docker://"

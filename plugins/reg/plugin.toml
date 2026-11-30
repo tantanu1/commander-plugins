@@ -1,0 +1,17 @@
+# Windows only: no linux/macos library (scripts/package.sh skips it there).
+id = "registry"
+name = "Windows Registry"
+version = "0.1.0"
+abi = 1
+transport = "dylib"
+kinds = ["vfs"]
+threading = "concurrent"
+[entry]
+windows = "commander_reg.dll"
+[vfs]
+scheme = "reg"
+# F8 runs an action (terminate, uninstall, delete a key tree): no move out, no tree delete.
+remove_is_action = true
+[drive]
+label = "reg"
+root = "reg://"

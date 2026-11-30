@@ -9,6 +9,8 @@ pub mod auth;
 pub mod ftp_mode;
 #[cfg(feature = "glue")]
 pub mod glue;
+#[cfg(feature = "iofs")]
+pub mod iofs;
 pub mod names;
 #[cfg(feature = "stage")]
 pub mod stage;
@@ -191,6 +193,32 @@ pub struct Host {
     pub abi: u32,
     pub ctx: *mut c_void,
     pub log: Option<LogFn>,
+    /// v0.0.37+ (`HOST_*` bits). Hosts before it end at `log`: read it with [`Host::flags`].
+    pub flags: u64,
+}
+
+/// Host honours manifest `[vfs] remove_is_action` (Commander 0.0.37+). A plugin whose
+/// `remove_file` is an action must refuse to load without it (an older host would use it to
+/// finish a move / delete a tree).
+pub const HOST_REMOVE_IS_ACTION: u64 = 1;
+
+impl Host {
+    /// `flags` of `host`, 0 for NULL or a host struct that ends before it (older hosts).
+    ///
+    /// # Safety
+    /// `host` is NULL or the live host struct with `size` readable bytes.
+    pub unsafe fn flags(host: *const Host) -> u64 {
+        if host.is_null() {
+            return 0;
+        }
+        // SAFETY: non-NULL host struct; `size` is its first field.
+        let size = unsafe { (*host).size } as usize;
+        match size >= offset_of!(Host, flags) + size_of::<u64>() {
+            // SAFETY: the host says the struct is that long.
+            true => unsafe { (*host).flags },
+            false => 0,
+        }
+    }
 }
 
 pub type OpenFn = unsafe extern "C" fn(config: Str, fs_out: *mut Handle) -> Status;
@@ -301,7 +329,8 @@ const _: () = {
     assert!(offset_of!(Job, cancel) == P);
     assert!(size_of::<Job>() == 4 * P);
     assert!(offset_of!(Host, ctx) == 8);
-    assert!(size_of::<Host>() == 8 + 2 * P);
+    assert!(offset_of!(Host, flags) == 8 + 2 * P);
+    assert!(size_of::<Host>() == 16 + 2 * P);
     assert!(offset_of!(Vfs, open) == P);
     assert!(offset_of!(Vfs, rename) == 18 * P);
     assert!(offset_of!(Vfs, public_url) == 19 * P);

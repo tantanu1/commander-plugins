@@ -200,6 +200,18 @@ pub trait Fs: Send + Sync + Sized + 'static {
         overwrite: bool,
         size_hint: u64,
     ) -> std::result::Result<Self::Writer, Self::Error>;
+    /// `writer` for writers whose `finish` may run long (a final upload): poll `cancelled`
+    /// (valid until the writer is finished or dropped) and fail. Default: `writer`.
+    fn writer_job(
+        self: &Arc<Self>,
+        path: &str,
+        overwrite: bool,
+        size_hint: u64,
+        cancelled: Cancel,
+    ) -> std::result::Result<Self::Writer, Self::Error> {
+        drop(cancelled);
+        self.writer(path, overwrite, size_hint)
+    }
     fn write(w: &mut Self::Writer, data: &[u8]) -> std::result::Result<(), Self::Error>;
     /// Commit. Dropping a writer without `finish` must abort (nothing at the target).
     fn finish(w: Self::Writer) -> std::result::Result<(), Self::Error>;
@@ -490,7 +502,12 @@ unsafe extern "C" fn write_open<F: Fs>(
         unsafe {
             let overwrite = flags & abi::WRITE_OVERWRITE != 0;
             let w = fs_of::<F>(fs)?
-                .writer(path(p)?, overwrite, size_hint)
+                .writer_job(
+                    path(p)?,
+                    overwrite,
+                    size_hint,
+                    Box::new(move || job.cancelled()),
+                )
                 .map_err(Into::into)?;
             out(wr, boxed(WriteIt::<F> { w, job }))
         }

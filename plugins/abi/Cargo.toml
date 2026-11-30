@@ -10,5 +10,7 @@ license = "MIT" # plugin SDK: anyone may build plugins
 [features]
 # std-based shared glue for Rust plugins (glue::Fs + export_vfs!). The host doesn't need it.
 glue = ["stage"]
+# io::Result-style per-mount PluginFs adapted to glue::Fs (export_iofs!): wsl, docker, sys, reg, adb.
+iofs = ["glue"]
 # std: private temp dir for staging archive writes (host WCX + 7-Zip plugin).
 stage = []

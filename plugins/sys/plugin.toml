@@ -1,0 +1,18 @@
+id = "system"
+name = "System (processes, services, programs)"
+version = "0.1.0"
+abi = 1
+transport = "dylib"
+kinds = ["vfs"]
+threading = "concurrent"
+[entry]
+windows = "commander_sys.dll"
+linux = "libcommander_sys.so"
+macos = "libcommander_sys.dylib"
+[vfs]
+scheme = "sys"
+# F8 runs an action (terminate, uninstall, delete a key tree): no move out, no tree delete.
+remove_is_action = true
+[drive]
+label = "sys"
+root = "sys://"

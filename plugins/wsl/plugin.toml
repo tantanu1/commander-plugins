@@ -1,0 +1,17 @@
+# Windows only: no linux/macos library (scripts/package.sh skips it there).
+id = "wsl"
+name = "WSL (Windows Subsystem for Linux)"
+version = "0.1.0"
+abi = 1
+transport = "dylib"
+kinds = ["vfs"]
+threading = "concurrent"
+[entry]
+windows = "commander_wsl.dll"
+[vfs]
+scheme = "wsl"
+# Unix trees: names starting with "." are hidden like on disk (Commander 0.0.37+).
+dot_files_hidden = true
+[drive]
+label = "wsl"
+root = "wsl://"

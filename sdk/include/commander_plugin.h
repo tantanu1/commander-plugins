@@ -115,7 +115,14 @@ typedef struct cmdr_host {
     uint32_t abi;
     void* ctx;
     void (*log)(void* ctx, int32_t level, cmdr_str msg);
+    /* Commander 0.0.37+: CMDR_HOST_* bits. Older hosts end at `log`: read `flags` only if
+     * size >= offsetof(cmdr_host, flags) + sizeof(uint64_t), else treat it as 0. */
+    uint64_t flags;
 } cmdr_host;
+
+/* Host honours plugin.toml `[vfs] remove_is_action`. A plugin whose remove_file is an action
+ * (kill, uninstall, delete a tree) must return NULL from cmdr_plugin_entry without it. */
+#define CMDR_HOST_REMOVE_IS_ACTION 1u
 
 typedef struct cmdr_vfs {
     uint32_t size;
@@ -144,6 +151,9 @@ typedef struct cmdr_vfs {
     int32_t (*write_finish)(void* wr);
     void (*write_abort)(void* wr);
     int32_t (*mkdir)(void* fs, cmdr_str path, const cmdr_job* job); /* CMDR_EXISTS if present */
+    /* If remove_file is an action, not a delete (kill a process, run an uninstaller), say so in
+     * plugin.toml `[vfs] remove_is_action = true` (host v0.0.37+; older hosts ignore it): the
+     * host then never moves files out of the plugin and refuses F8 on a folder. */
     int32_t (*remove_file)(void* fs, cmdr_str path, const cmdr_job* job);
     int32_t (*remove_dir)(void* fs, cmdr_str path, const cmdr_job* job); /* empty dirs only */
     /* Rename/move within this fs (file or dir). CMDR_EXISTS if `to` exists: never replaces. */

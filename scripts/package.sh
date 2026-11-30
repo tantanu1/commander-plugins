@@ -4,6 +4,7 @@
 # From the repo root, after `cargo build --release --locked --target <target>`:
 #   bash scripts/package.sh <target> <version> <out dir>
 # Writes to <out dir>:
+#   (only plugins whose plugin.toml has a library for <target>'s OS)
 #   <id>-<plugin version>-<target>.zip      ONE plugin: <id>/{plugin.toml, library, README.md};
 #                                           a plugin using another's library also gets that
 #                                           plugin's folder (ftps -> ftp/), so it installs alone
@@ -13,7 +14,7 @@
 # plain unzip into the user plugin folder expect: one `<id>/plugin.toml` folder per plugin.
 set -euo pipefail
 t=${1:?usage: package.sh <target> <version> <out dir>} v=${2:?version} out=${3:?out dir}
-PLUGINS="s3 ftp ftps sftp smb sevenzip vmware" # folders under plugins/ (abi: shared crate)
+PLUGINS="s3 ftp ftps sftp smb sevenzip vmware wsl docker sys reg adb" # folders under plugins/ (abi: shared crate)
 libs=${CARGO_TARGET_DIR:-target}/$t/release
 case $t in *windows*) os=windows ;; *apple*) os=macos ;; *) os=linux ;; esac
 mkdir -p "$out"
@@ -72,12 +73,19 @@ pack() {
   echo "$(basename "$2")"
 }
 
+# Plugins with a library for this OS: a Windows-only one (wsl, reg) has no linux/macos [entry]
+# key and is skipped there (it still builds everywhere).
+here=""
 for s in $PLUGINS; do
+  if [ -n "$(key "$os" "plugins/$s/plugin.toml")" ]; then here="$here $s"; fi
+done
+
+for s in $here; do
   m=plugins/$s/plugin.toml
   id=$(key id "$m")
   stage "$s" "$work/$id"
   pack "$work/$id" "$out/$id-$(key version "$m")-$t.zip"
 done
 all=$work/.bundle # never a plugin id (ids never start with '.')
-for s in $PLUGINS; do stage "$s" "$all"; done
+for s in $here; do stage "$s" "$all"; done
 pack "$all" "$out/commander-plugins-$v-$t.zip"

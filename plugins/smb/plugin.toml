@@ -1,6 +1,6 @@
 id = "smb"
 name = "SMB"
-version = "0.1.1"
+version = "0.1.2"
 abi = 1
 transport = "dylib"
 kinds = ["vfs"]
