@@ -99,3 +99,19 @@ jobs:
             echo "::error::release $TAG is already published: its assets are never replaced (registry sha256 pins). Tag a new version."
             exit 1
           fi
+      # Optional: run the registry's sync workflow for this tag now instead of at its next hourly
+      # run (which only sees the latest release). Needs repo secret REGISTRY_SYNC_TOKEN
+      # (fine-grained, tantanu1/commander-plugin-registry only, Actions: read and write);
+      # without it this step does nothing. New plugin ids still need the owner's manual run.
+      - name: start the registry sync (optional)
+        env:
+          TOKEN: ${{ secrets.REGISTRY_SYNC_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TOKEN" ]; then
+            echo "no REGISTRY_SYNC_TOKEN: the registry's hourly sync picks up $TAG"
+            exit 0
+          fi
+          GH_TOKEN=$TOKEN gh api repos/tantanu1/commander-plugin-registry/actions/workflows/sync.yml/dispatches \
+            -f ref=main -f "inputs[tag]=$TAG" \
+            || echo "::warning::starting the registry sync failed: its hourly run picks up $TAG"
