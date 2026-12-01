@@ -1,10 +1,12 @@
 //! Signed S3 HTTP requests (ureq, blocking): URL style, region redirects, retries, error mapping.
 use crate::config::Config;
+use crate::settings::{self, Tuning};
 use crate::sign::{self, Canonical};
 use commander_plugin_abi::{self as abi, Status};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Mutex, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ureq::http::Request;
 
 pub type Resp = ureq::http::Response<ureq::Body>;
@@ -40,6 +42,8 @@ pub struct Req<'a> {
     pub body: &'a [u8],
     /// Retry 5xx / network errors (off for non-idempotent CreateMultipartUpload).
     pub retry: bool,
+    /// Set = give up (CANCELLED) before the next attempt and during the backoff.
+    pub stop: Option<&'a AtomicBool>,
 }
 
 impl<'a> Req<'a> {
@@ -52,7 +56,17 @@ impl<'a> Req<'a> {
             headers: Vec::new(),
             body: &[],
             retry: true,
+            stop: None,
         }
+    }
+
+    pub fn stop(mut self, flag: &'a AtomicBool) -> Self {
+        self.stop = Some(flag);
+        self
+    }
+
+    fn stopped(&self) -> bool {
+        self.stop.is_some_and(|f| f.load(Relaxed))
     }
 
     pub fn no_retry(mut self) -> Self {
@@ -120,16 +134,18 @@ pub struct Client {
     cfg: Config,
     /// Bucket -> region learnt from `x-amz-bucket-region`.
     regions: Mutex<HashMap<String, String>>,
+    /// Fixed tuning (tests); `None` = `s3.toml` via `cache`.
+    tuning: Option<Tuning>,
+    cache: settings::Cache,
 }
 
 impl Client {
-    pub fn new(cfg: Config) -> Self {
+    pub fn new(cfg: Config, tuning: Option<Tuning>) -> Self {
+        // timeouts: per request (`run`), from the settings of that moment
         let agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
             .max_redirects(0)
-            .timeout_connect(Some(Duration::from_secs(15)))
-            .timeout_recv_response(Some(Duration::from_secs(120)))
-            // parallel downloads: keep their connections (default 3 per host)
+            // parallel transfers: keep their connections (default 3 per host)
             .max_idle_connections(64)
             .max_idle_connections_per_host(32)
             .build()
@@ -138,7 +154,15 @@ impl Client {
             agent,
             cfg,
             regions: Mutex::default(),
+            tuning,
+            cache: settings::Cache::default(),
         }
+    }
+
+    /// The settings for a request / transfer starting now (Options > Plugins edits apply to
+    /// the next one; `s3.toml` is re-parsed only when its mtime / size changed).
+    pub fn tuning(&self) -> Tuning {
+        self.tuning.unwrap_or_else(|| self.cache.get())
     }
 
     fn regions(&self) -> std::sync::MutexGuard<'_, HashMap<String, String>> {
@@ -178,7 +202,12 @@ impl Client {
         }
     }
 
-    fn send_once(&self, r: &Req, region: &str) -> std::result::Result<Resp, ureq::Error> {
+    fn send_once(
+        &self,
+        r: &Req,
+        region: &str,
+        t: &Tuning,
+    ) -> std::result::Result<Resp, ureq::Error> {
         let (scheme, host, path) = self.target(region, r.bucket, r.key);
         let query = sign::canonical_query(&r.query);
         let payload_sha = sign::sha256_hex(r.body);
@@ -221,19 +250,40 @@ impl Client {
         }
         b = b.header("authorization", auth);
         match (r.method, r.body.is_empty()) {
-            ("GET" | "HEAD" | "DELETE", true) => self.agent.run(b.body(())?),
-            _ => self.agent.run(b.body(r.body)?),
+            ("GET" | "HEAD" | "DELETE", true) => self.run(b.body(())?, t),
+            _ => self.run(b.body(r.body)?, t),
         }
     }
 
-    /// 2xx response or a mapped error. Retries 5xx / transport errors twice; follows one
-    /// wrong-region answer (`x-amz-bucket-region`).
+    fn run(
+        &self,
+        req: Request<impl ureq::AsSendBody>,
+        t: &Tuning,
+    ) -> std::result::Result<Resp, ureq::Error> {
+        let req = self
+            .agent
+            .configure_request(req)
+            .timeout_connect(Some(t.connect))
+            .timeout_recv_response(Some(t.response))
+            .build();
+        self.agent.run(req)
+    }
+
+    /// 2xx response or a mapped error. Retries 5xx / transport errors `request_retries`
+    /// times (backoff 1.2 s, 4.8 s, then 19.2 s each); follows one wrong-region answer
+    /// (`x-amz-bucket-region`). `Req::stop` cuts the retries short (CANCELLED).
     pub fn send(&self, r: &Req) -> Result<Resp> {
-        let mut retries = if r.retry { 0u32 } else { 2 };
+        let t = self.tuning();
+        let max = if r.retry { t.retries } else { 0 };
+        let mut retries = 0u32;
         let mut redirected = false;
+        let cancelled = || Error::new(abi::CANCELLED, format!("{}: cancelled", r.what()));
         loop {
+            if r.stopped() {
+                return Err(cancelled());
+            }
             let region = self.region(r.bucket);
-            match self.send_once(r, &region) {
+            match self.send_once(r, &region, &t) {
                 Ok(resp) if resp.status().is_success() => return Ok(resp),
                 Ok(resp) => {
                     let st = resp.status().as_u16();
@@ -249,12 +299,12 @@ impl Client {
                         redirected = true;
                         continue;
                     }
-                    if st < 500 || retries == 2 {
+                    if st < 500 || retries == max {
                         return Err(self.http_error(r, resp));
                     }
                 }
                 Err(e)
-                    if retries == 2
+                    if retries == max
                         || matches!(
                             e,
                             ureq::Error::BadUri(_)
@@ -267,7 +317,13 @@ impl Client {
                 Err(_) => {}
             }
             retries += 1;
-            std::thread::sleep(Duration::from_millis(300 << (2 * retries)));
+            let wake = Instant::now() + Duration::from_millis(300 << (2 * retries.min(3)));
+            while let Some(left) = wake.checked_duration_since(Instant::now()) {
+                if r.stopped() {
+                    return Err(cancelled());
+                }
+                std::thread::sleep(left.min(Duration::from_millis(50)));
+            }
         }
     }
 
@@ -357,6 +413,8 @@ pub(crate) fn mock(reply: fn(&str, &str) -> (u16, String)) -> String {
 mod tests {
     use super::*;
     use crate::sign::Creds;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
     #[test]
     fn http_errors_from_a_server() {
@@ -384,7 +442,11 @@ mod tests {
     }
 
     fn client(endpoint: Option<&str>, path_style: bool) -> Client {
-        Client::new(Config {
+        client_with(endpoint, path_style, Tuning::default())
+    }
+
+    fn client_with(endpoint: Option<&str>, path_style: bool, t: Tuning) -> Client {
+        let cfg = Config {
             creds: Creds {
                 access_key: "a".into(),
                 secret_key: "s".into(),
@@ -395,7 +457,75 @@ mod tests {
             path_style,
             profile: "p".into(),
             login: Vec::new(),
-        })
+        };
+        Client::new(cfg, Some(t))
+    }
+
+    /// Server that counts requests and answers each with `code` (`None` = never answers).
+    fn counting(code: Option<u16>) -> (String, Arc<AtomicUsize>) {
+        use std::io::{BufRead, BufReader, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let n = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&n);
+        std::thread::spawn(move || {
+            for s in l.incoming().flatten() {
+                let seen = Arc::clone(&seen);
+                std::thread::spawn(move || {
+                    let mut r = BufReader::new(&s);
+                    let mut line = String::new();
+                    while r.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                        line.clear();
+                    }
+                    seen.fetch_add(1, SeqCst);
+                    match code {
+                        Some(c) => {
+                            let _ = write!(&s, "HTTP/1.1 {c} X\r\nContent-Length: 0\r\n\r\n");
+                        }
+                        None => std::thread::sleep(Duration::from_secs(10)),
+                    }
+                });
+            }
+        });
+        (url, n)
+    }
+
+    #[test]
+    fn request_retries_setting() {
+        for (retries, sent) in [(0, 1), (1, 2)] {
+            let (url, n) = counting(Some(503));
+            let t = Tuning {
+                retries,
+                ..Tuning::default()
+            };
+            let e = client_with(Some(&url), true, t)
+                .send(&Req::new("GET", Some("b"), "k"))
+                .unwrap_err();
+            assert_eq!(e.http, 503, "{}", e.msg);
+            assert_eq!(n.load(SeqCst), sent, "retries = {retries}");
+        }
+        // CreateMultipartUpload is never retried
+        let (url, n) = counting(Some(503));
+        let c = client_with(Some(&url), true, Tuning::default());
+        c.send(&Req::new("POST", Some("b"), "k").no_retry())
+            .unwrap_err();
+        assert_eq!(n.load(SeqCst), 1);
+    }
+
+    #[test]
+    fn response_timeout_setting() {
+        let (url, _) = counting(None);
+        let t = Tuning {
+            response: Duration::from_millis(300),
+            retries: 0,
+            ..Tuning::default()
+        };
+        let at = std::time::Instant::now();
+        let e = client_with(Some(&url), true, t)
+            .send(&Req::new("GET", Some("b"), "k"))
+            .unwrap_err();
+        assert!(at.elapsed() < Duration::from_secs(5), "{:?}", at.elapsed());
+        assert!(e.msg.to_ascii_lowercase().contains("timeout"), "{}", e.msg);
     }
 
     #[test]

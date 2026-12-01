@@ -3,11 +3,13 @@
 //! `<bucket>/key` (first segment not a profile) = the first profile that can list the bucket.
 use crate::client::{Client, Error, Req, Result};
 use crate::config::Aws;
-use crate::download::{self, Tuning};
+use crate::download;
+use crate::settings::{MIB, Tuning};
 use crate::xml::{self, Obj, Page};
 use commander_plugin_abi::{self as abi, glue::Cancel};
 use std::collections::{HashMap, VecDeque};
 use std::io::Read;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 /// Listing / stat item. `name` empty for stat.
@@ -31,17 +33,16 @@ impl Item {
     }
 }
 
-const MIB: u64 = 1 << 20;
 const MAX_PARTS: usize = 10_000;
 
-/// Multipart part size for a total of `hint` bytes (`u64::MAX` = unknown): >= 8 MiB, whole
-/// MiB, and big enough that the object fits in 10,000 parts.
-pub fn part_size(hint: u64) -> usize {
+/// Multipart part size for a total of `hint` bytes (`u64::MAX` = unknown): >= `min`
+/// (`upload_part_mib`), whole MiB, and big enough that the object fits in 10,000 parts.
+pub fn part_size(hint: u64, min: u64) -> u64 {
     let need = match hint {
         u64::MAX => 16 * MIB,
         h => h.div_ceil(MAX_PARTS as u64).next_multiple_of(MIB),
     };
-    need.max(8 * MIB) as usize
+    need.max(min)
 }
 
 /// Host-safe plain name (the host rejects `/`, `\`, `:`, NUL, `.`, `..`): others are skipped.
@@ -183,7 +184,7 @@ pub struct S3 {
     cli: Cli,
     /// Can this store list the bucket (fallback)? ListObjectsV2 max-keys 1; a fake in tests.
     probe: fn(&Store, &str) -> Result<()>,
-    /// [`Store::tuning`].
+    /// [`Client::tuning`].
     tuning: Option<Tuning>,
 }
 
@@ -231,8 +232,7 @@ impl S3 {
         }
         let st = self.aws.config(p, &self.cli).map(|cfg| {
             Arc::new(Store {
-                c: Client::new(cfg),
-                tuning: self.tuning,
+                c: Client::new(cfg, self.tuning),
             })
         });
         lock(&self.stores).entry(p.to_owned()).or_insert(st).clone()
@@ -371,14 +371,12 @@ impl S3 {
 /// One profile's client: bucket/key operations.
 pub struct Store {
     pub(crate) c: Client,
-    /// Fixed download tuning (tests); `None` = `s3.toml`, read per download.
-    pub(crate) tuning: Option<Tuning>,
 }
 
 impl Store {
-    /// The tuning for a download starting now (Options > Plugins edits apply to the next one).
+    /// The tuning for a transfer starting now (Options > Plugins edits apply to the next one).
     fn tuning(&self) -> Tuning {
-        self.tuning.unwrap_or_else(Tuning::load)
+        self.c.tuning()
     }
 
     fn page(
@@ -398,9 +396,8 @@ impl Store {
         if let Some(t) = token {
             r = r.q("continuation-token", t);
         }
-        if let Some(m) = max {
-            r = r.q("max-keys", m.to_string());
-        }
+        let max = max.unwrap_or_else(|| self.tuning().page);
+        r = r.q("max-keys", max.to_string());
         xml::list_objects(&self.c.send_text(&r)?).map_err(|m| Error::new(abi::IO, m))
     }
 
@@ -573,16 +570,10 @@ impl Store {
                 format!("s3: {b}/{k}: already exists"),
             ));
         }
-        let part = part_size(hint);
-        Ok(Writer {
-            s3: Arc::clone(self),
-            bucket: b.to_owned(),
-            key: k.to_owned(),
-            part,
-            buf: Vec::new(),
-            total: 0,
-            upload: None,
-        })
+        let tune = self.tuning();
+        let part = part_size(hint, tune.up_part);
+        let parallel = tune.upload_parallel(part);
+        Ok(Writer::new(Arc::clone(self), (b, k), part, parallel))
     }
 
     fn mkdir(&self, b: &str, k: &str) -> Result<()> {
@@ -757,30 +748,115 @@ impl Lister {
     }
 }
 
-/// Upload stream: buffers one part; small objects = one PUT, large = multipart.
-/// Dropping an unfinished writer aborts the multipart upload.
+/// UploadPart `n` of upload `id`: its ETag. `stop` (writer dropped / failed) = CANCELLED
+/// before the first attempt and between retries.
+fn upload_part(
+    st: &Store,
+    (b, k): (&str, &str),
+    id: &str,
+    (n, body): (usize, &[u8]),
+    stop: &AtomicBool,
+) -> Result<String> {
+    let resp = st.c.send(
+        &Req::new("PUT", Some(b), k)
+            .q("partNumber", n.to_string())
+            .q("uploadId", id)
+            .body(body)
+            .stop(stop),
+    )?;
+    resp.headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
+        .ok_or_else(|| Error::new(abi::IO, "s3: UploadPart without ETag"))
+}
+
+type PartJob = std::thread::JoinHandle<Result<String>>;
+
+fn join(h: PartJob) -> Result<String> {
+    h.join()
+        .unwrap_or_else(|_| Err(Error::new(abi::INTERNAL, "s3: upload thread panicked")))
+}
+
+/// Upload stream: buffers one part; small objects = one PUT, large = multipart with up to
+/// `parallel` parts in flight (1 = sent inline, one after the other). The first error sticks:
+/// later `write` / `finish` calls return it (part numbers are never reused). Dropping an
+/// unfinished writer stops the parts' retries, waits for the requests on the wire, then aborts
+/// the upload.
 pub struct Writer {
     s3: Arc<Store>,
     bucket: String,
     key: String,
     part: usize,
+    /// [`Tuning::upload_parallel`].
+    parallel: usize,
     buf: Vec<u8>,
     /// Bytes accepted so far.
     total: u64,
-    /// (upload id, part ETags).
+    /// (upload id, ETags of the parts done, in order).
     upload: Option<(String, Vec<String>)>,
+    /// Parts being sent, oldest first (they follow the ETags in `upload`).
+    inflight: VecDeque<PartJob>,
+    /// Set on failure / drop: parts in flight give up instead of retrying.
+    stop: Arc<AtomicBool>,
+    failed: Option<Error>,
 }
 
 impl Writer {
+    fn new(s3: Arc<Store>, (b, k): (&str, &str), part: u64, parallel: usize) -> Self {
+        Self {
+            s3,
+            bucket: b.to_owned(),
+            key: k.to_owned(),
+            part: part as usize,
+            parallel,
+            buf: Vec::new(),
+            total: 0,
+            upload: None,
+            inflight: VecDeque::new(),
+            stop: Arc::default(),
+            failed: None,
+        }
+    }
+
+    /// The sticky error, if any.
+    fn check(&self) -> Result<()> {
+        self.failed.clone().map_or(Ok(()), Err)
+    }
+
+    /// Remembers `r`'s error (and stops the other parts).
+    fn sticky<T>(&mut self, r: Result<T>) -> Result<T> {
+        if let Err(e) = &r {
+            self.stop.store(true, Relaxed);
+            self.failed = Some(e.clone());
+        }
+        r
+    }
+
     pub fn write(&mut self, mut data: &[u8]) -> Result<()> {
+        self.check()?;
         self.total += data.len() as u64;
         while !data.is_empty() {
             let take = (self.part - self.buf.len()).min(data.len());
             self.buf.extend_from_slice(&data[..take]);
             data = &data[take..];
             if self.buf.len() == self.part {
-                self.flush_part()?;
+                let r = self.flush_part();
+                self.sticky(r)?;
             }
+        }
+        Ok(())
+    }
+
+    /// Waits for the oldest part in flight and records its ETag.
+    fn join_oldest(&mut self) -> Result<()> {
+        let Some(h) = self.inflight.pop_front() else {
+            return Ok(());
+        };
+        let etag = join(h)?;
+        match self.upload.as_mut() {
+            Some((_, etags)) => etags.push(etag),
+            None => return Err(Error::new(abi::INTERNAL, "no upload")),
         }
         Ok(())
     }
@@ -798,34 +874,52 @@ impl Writer {
         let Some((id, etags)) = self.upload.as_mut() else {
             return Err(Error::new(abi::INTERNAL, "no upload"));
         };
-        if etags.len() == MAX_PARTS {
+        let n = etags.len() + self.inflight.len() + 1;
+        if n > MAX_PARTS {
             return Err(Error::new(
                 abi::IO,
                 "s3: object needs more than 10000 parts",
             ));
         }
-        let resp = self.s3.c.send(
-            &Req::new("PUT", b, k)
-                .q("partNumber", (etags.len() + 1).to_string())
-                .q("uploadId", id.as_str())
-                .body(&self.buf),
-        )?;
-        let etag = resp
-            .headers()
-            .get("etag")
-            .and_then(|v| v.to_str().ok())
-            .ok_or_else(|| Error::new(abi::IO, "s3: UploadPart without ETag"))?;
-        etags.push(etag.to_owned());
-        self.buf.clear();
+        let at = (self.bucket.as_str(), self.key.as_str());
+        if self.parallel <= 1 {
+            let etag = upload_part(&self.s3, at, id, (n, &self.buf), &self.stop)?;
+            etags.push(etag);
+            self.buf.clear();
+            return Ok(());
+        }
+        let id = id.clone();
+        while self.inflight.len() >= self.parallel {
+            self.join_oldest()?;
+        }
+        // the thread owns its part; a fresh buffer takes the next one
+        let body = std::mem::replace(&mut self.buf, Vec::with_capacity(self.part));
+        let (st, stop) = (Arc::clone(&self.s3), Arc::clone(&self.stop));
+        let (b, k) = (self.bucket.clone(), self.key.clone());
+        let h = std::thread::Builder::new()
+            .name("s3-upload-part".into())
+            .spawn(move || upload_part(&st, (&b, &k), &id, (n, &body), &stop))
+            .map_err(|e| Error::new(abi::IO, format!("s3: upload thread: {e}")))?;
+        self.inflight.push_back(h);
         Ok(())
     }
 
     pub fn finish(mut self) -> Result<()> {
+        self.check()?;
         if self.upload.is_none() {
             return self.s3.put(&self.bucket, &self.key, &self.buf);
         }
+        let r = self.complete();
+        self.sticky(r)
+    }
+
+    /// Last part, the parts in flight, CompleteMultipartUpload.
+    fn complete(&mut self) -> Result<()> {
         if !self.buf.is_empty() {
             self.flush_part()?;
+        }
+        while !self.inflight.is_empty() {
+            self.join_oldest()?;
         }
         if let Some((id, etags)) = &self.upload {
             let body = xml::complete_body(etags);
@@ -855,6 +949,12 @@ impl Writer {
 
 impl Drop for Writer {
     fn drop(&mut self) {
+        // no more retries; parts still on the wire could land after the abort and keep the
+        // upload alive, so wait for them (at most one attempt each)
+        self.stop.store(true, Relaxed);
+        for h in self.inflight.drain(..) {
+            let _ = h.join();
+        }
         if let Some((id, _)) = self.upload.take() {
             let r = Req::new("DELETE", Some(&self.bucket), &self.key).q("uploadId", id);
             let _ = self.s3.c.send(&r);
@@ -869,15 +969,297 @@ mod tests {
 
     #[test]
     fn part_sizing() {
-        assert_eq!(part_size(0), 8 << 20);
-        assert_eq!(part_size(100 << 20), 8 << 20);
-        assert_eq!(part_size(u64::MAX), 16 << 20);
+        let d = 8 * MIB;
+        assert_eq!(part_size(0, d), 8 << 20);
+        assert_eq!(part_size(100 << 20, d), 8 << 20);
+        assert_eq!(part_size(u64::MAX, d), 16 << 20);
         // 1 TiB / 10000 = 104.9 MiB -> 105 MiB.
-        let p = part_size(1 << 40);
+        let p = part_size(1 << 40, d);
         assert_eq!(p, 105 << 20);
-        assert!((p as u64) * 10_000 >= 1 << 40);
+        assert!(p * 10_000 >= 1 << 40);
         // 5 TiB max object still fits.
-        assert!(part_size(5 << 40) as u64 * 10_000 >= 5 << 40);
+        assert!(part_size(5 << 40, d) * 10_000 >= 5 << 40);
+        // upload_part_mib raises the floor, never below what 10,000 parts need
+        assert_eq!(part_size(100 << 20, 64 * MIB), 64 << 20);
+        assert_eq!(part_size(u64::MAX, 64 * MIB), 64 << 20);
+        assert_eq!(part_size(1 << 40, 5 * MIB), 105 << 20);
+    }
+
+    /// Fake multipart server: (parts in flight, most at once), the parts, the Complete body,
+    /// the request lines.
+    #[derive(Default)]
+    struct Up {
+        active: Mutex<(usize, usize)>,
+        parts: Mutex<HashMap<usize, Vec<u8>>>,
+        complete: Mutex<String>,
+        lines: Mutex<Vec<String>>,
+        /// Part number answered 500 (always).
+        fail: usize,
+        /// Every part answered 500.
+        fail_all: bool,
+    }
+
+    impl Up {
+        /// One request: (status, extra header lines, body).
+        fn answer(&self, m: &str, p: &str, body: Vec<u8>) -> (u16, String, String) {
+            lock(&self.lines).push(format!("{m} {p}"));
+            let num = p
+                .split_once("partNumber=")
+                .and_then(|(_, n)| n.split('&').next()?.parse::<usize>().ok());
+            match (m, num) {
+                ("PUT", Some(n)) => {
+                    {
+                        let mut a = lock(&self.active);
+                        a.0 += 1;
+                        a.1 = a.1.max(a.0);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    lock(&self.active).0 -= 1;
+                    if n == self.fail || self.fail_all {
+                        return (500, String::new(), String::new());
+                    }
+                    lock(&self.parts).insert(n, body);
+                    (200, format!("ETag: \"p{n}\"\r\n"), String::new())
+                }
+                ("POST", _) if p.contains("uploads") => {
+                    (200, String::new(), "<R><UploadId>u1</UploadId></R>".into())
+                }
+                ("POST", _) => {
+                    *lock(&self.complete) = String::from_utf8_lossy(&body).into_owned();
+                    (
+                        200,
+                        String::new(),
+                        "<CompleteMultipartUploadResult/>".into(),
+                    )
+                }
+                ("GET", _) => (200, String::new(), "<ListBucketResult/>".into()),
+                ("HEAD", _) => (404, String::new(), String::new()),
+                _ => (200, String::new(), String::new()),
+            }
+        }
+    }
+
+    /// Starts `up` (one thread per connection); a store for it with tuning `t`.
+    fn up_server(up: &Arc<Up>, t: Tuning) -> Arc<Store> {
+        use std::io::{BufRead, BufReader, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let up2 = Arc::clone(up);
+        std::thread::spawn(move || {
+            for c in l.incoming().flatten() {
+                let up = Arc::clone(&up2);
+                std::thread::spawn(move || {
+                    let mut r = BufReader::new(&c);
+                    let mut first = String::new();
+                    let _ = r.read_line(&mut first);
+                    let mut len = 0;
+                    loop {
+                        let mut h = String::new();
+                        if r.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                            break;
+                        }
+                        if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                            len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    let mut body = vec![0; len];
+                    let _ = r.read_exact(&mut body);
+                    let mut it = first.split(' ');
+                    let (m, p) = (it.next().unwrap_or(""), it.next().unwrap_or(""));
+                    let (code, extra, text) = up.answer(m, p, body);
+                    let text = if m == "HEAD" { String::new() } else { text };
+                    let _ = write!(
+                        &c,
+                        "HTTP/1.1 {code} X\r\n{extra}Content-Length: {}\r\n\
+                         Connection: close\r\n\r\n{text}",
+                        text.len()
+                    );
+                });
+            }
+        });
+        let cfg = crate::config::Config {
+            creds: crate::sign::Creds {
+                access_key: "a".into(),
+                secret_key: "s".into(),
+                token: None,
+            },
+            region: "us-east-1".into(),
+            endpoint: Some(url),
+            path_style: true,
+            profile: "p".into(),
+            login: Vec::new(),
+        };
+        Arc::new(Store {
+            c: Client::new(cfg, Some(t)),
+        })
+    }
+
+    fn up_data(n: usize) -> Vec<u8> {
+        (0..n).map(|i| (i * 31 + i / 997) as u8).collect()
+    }
+
+    /// Writes `data` in 64 KiB pieces with `hint` = its size.
+    fn upload(st: &Arc<Store>, data: &[u8]) -> Result<()> {
+        let mut w = st.writer("b", "k", true, data.len() as u64)?;
+        for piece in data.chunks(64 << 10) {
+            w.write(piece)?;
+        }
+        w.finish()
+    }
+
+    #[test]
+    fn upload_parts_run_in_parallel_and_complete_in_order() {
+        // 1 MiB parts (tests only: the setting starts at 5): 5.5 MiB = 6 parts
+        let data = up_data(11 * (MIB as usize) / 2);
+        for (parallel, most) in [(1, 1), (3, 3)] {
+            let up = Arc::new(Up::default());
+            let t = Tuning {
+                up_part: MIB,
+                up_parallel: parallel,
+                ..Tuning::default()
+            };
+            upload(&up_server(&up, t), &data).unwrap();
+            assert_eq!(lock(&up.active).1, most, "upload_parallel = {parallel}");
+            let parts = lock(&up.parts);
+            assert_eq!(parts.len(), 6);
+            let joined: Vec<u8> = (1..=6).flat_map(|n| parts[&n].clone()).collect();
+            assert!(joined == data, "parts hold the file in order");
+            let want: String = (1..=6)
+                .map(|n| format!("<Part><PartNumber>{n}</PartNumber><ETag>\"p{n}\"</ETag></Part>"))
+                .collect();
+            let complete = lock(&up.complete);
+            assert!(complete.contains(&want), "{complete}");
+        }
+        // upload_part_mib: a file of up to one part is one PUT
+        let up = Arc::new(Up::default());
+        let t = Tuning {
+            up_part: 8 * MIB,
+            up_parallel: 4,
+            ..Tuning::default()
+        };
+        upload(&up_server(&up, t), &data).unwrap();
+        assert!(lock(&up.lines).iter().any(|l| l == "PUT /b/k"));
+        assert!(lock(&up.parts).is_empty());
+    }
+
+    #[test]
+    fn a_failed_parallel_part_fails_the_upload_and_aborts_after_the_rest() {
+        let data = up_data(6 * MIB as usize);
+        let up = Arc::new(Up {
+            fail: 2,
+            ..Up::default()
+        });
+        let t = Tuning {
+            up_part: MIB,
+            up_parallel: 4,
+            retries: 0,
+            ..Tuning::default()
+        };
+        let e = upload(&up_server(&up, t), &data).unwrap_err();
+        assert_eq!(e.http, 500);
+        let lines = lock(&up.lines);
+        let abort = lines
+            .iter()
+            .position(|l| l.starts_with("DELETE /b/k?uploadId=u1"));
+        let last_put = lines.iter().rposition(|l| l.starts_with("PUT "));
+        assert!(
+            abort > last_put,
+            "abort after the parts in flight: {lines:?}"
+        );
+        assert!(lock(&up.complete).is_empty());
+    }
+
+    #[test]
+    fn a_failed_upload_stays_failed_and_never_reuses_part_numbers() {
+        for parallel in [1, 4] {
+            let up = Arc::new(Up {
+                fail: 2,
+                ..Up::default()
+            });
+            let t = Tuning {
+                up_part: MIB,
+                up_parallel: parallel,
+                retries: 0,
+                ..Tuning::default()
+            };
+            let st = up_server(&up, t);
+            let mut w = st.writer("b", "k", true, 8 * MIB).unwrap();
+            let piece = up_data(MIB as usize);
+            let e = (0..8)
+                .find_map(|_| w.write(&piece).err())
+                .expect("part 2 fails");
+            assert_eq!(e.http, 500);
+            let puts = || {
+                lock(&up.lines)
+                    .iter()
+                    .filter(|l| l.starts_with("PUT "))
+                    .count()
+            };
+            let sent = puts();
+            assert_eq!(w.write(&piece).unwrap_err().msg, e.msg, "sticky");
+            assert_eq!(puts(), sent, "no part after the failure");
+            assert_eq!(w.finish().unwrap_err().msg, e.msg);
+            let lines = lock(&up.lines);
+            let mut nums: Vec<&str> = lines
+                .iter()
+                .filter_map(|l| l.split_once("partNumber=")?.1.split('&').next())
+                .collect();
+            let all = nums.len();
+            nums.sort_unstable();
+            nums.dedup();
+            assert_eq!(nums.len(), all, "parallel {parallel}: {lines:?}");
+            assert!(lock(&up.complete).is_empty());
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l.starts_with("DELETE /b/k?uploadId=u1"))
+            );
+        }
+    }
+
+    #[test]
+    fn cancel_stops_part_retries_and_aborts() {
+        let up = Arc::new(Up {
+            fail_all: true,
+            ..Up::default()
+        });
+        let t = Tuning {
+            up_part: MIB,
+            up_parallel: 4,
+            retries: 10,
+            ..Tuning::default()
+        };
+        let st = up_server(&up, t);
+        let mut w = st.writer("b", "k", true, 8 * MIB).unwrap();
+        w.write(&up_data(4 * MIB as usize)).unwrap(); // 4 parts in flight
+        std::thread::sleep(std::time::Duration::from_millis(300)); // all in their backoff
+        let at = std::time::Instant::now();
+        drop(w); // = the host cancelling the copy
+        let took = at.elapsed();
+        assert!(took < std::time::Duration::from_secs(1), "{took:?}");
+        let lines = lock(&up.lines);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("DELETE /b/k?uploadId=u1"))
+        );
+        let puts = lines.iter().filter(|l| l.starts_with("PUT ")).count();
+        assert_eq!(puts, 4, "no retry after the cancel: {lines:?}");
+    }
+
+    #[test]
+    fn list_page_size_is_max_keys() {
+        let up = Arc::new(Up::default());
+        let t = Tuning {
+            page: 7,
+            ..Tuning::default()
+        };
+        let st = up_server(&up, t);
+        st.page("b", "", true, None, None).unwrap();
+        st.page("b", "", false, None, Some(1)).unwrap();
+        let lines = lock(&up.lines);
+        assert!(lines[0].contains("max-keys=7"), "{lines:?}");
+        assert!(lines[1].contains("max-keys=1&"), "probes keep 1: {lines:?}");
     }
 
     #[test]

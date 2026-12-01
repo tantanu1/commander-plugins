@@ -4,6 +4,7 @@
 //! besides the one being read (reorder window).
 use crate::client::{Error, Req, Resp, Result};
 use crate::fs::Store;
+use crate::settings::Tuning;
 use commander_plugin_abi::{self as abi, glue::Cancel};
 use std::collections::HashMap;
 use std::io::{self, Cursor, Read};
@@ -12,75 +13,11 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-const MIB: u64 = 1 << 20;
-/// Most bytes one read stream may hold: `(parallel + 1) x chunk` (window + the chunk read).
-const MAX_BUFFER: u64 = 1 << 30;
 /// An attempt that brought less than this made no progress.
 const PROGRESS: usize = 64 << 10;
 /// How often a reader waiting for a chunk polls the host's cancel flag.
 const POLL: Duration = Duration::from_millis(50);
 const CHANGED: &str = "object changed during the download";
-
-/// Download tuning from `s3.toml` (`download_parallel`, `download_chunk_mib`,
-/// `download_retries`). Options > Plugins > s3 Settings edits it (plugin.toml `[settings]`).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Tuning {
-    /// Ranged GETs in flight per read stream (1 = one plain GET).
-    pub parallel: usize,
-    /// Chunk bytes (> 0); up to one chunk after the offset = a single GET.
-    pub chunk: u64,
-    /// Attempts in a row without progress before a chunk fails (>= 1).
-    pub tries: u32,
-}
-
-impl Default for Tuning {
-    fn default() -> Self {
-        Self {
-            parallel: 8,
-            chunk: 8 * MIB,
-            tries: 3,
-        }
-    }
-}
-
-impl Tuning {
-    /// Tolerant: a broken file or a bad / missing key keeps the default; values are clamped
-    /// to 1..=32 workers, 1..=256 MiB chunks and 1..=10 tries (the plugin.toml `[settings]`
-    /// ranges), and workers to `(parallel + 1) x chunk` <= 1 GiB.
-    pub fn parse(text: &str) -> Self {
-        let mut t = Self::default();
-        let Ok(tab) = text.parse::<toml::Table>() else {
-            return t;
-        };
-        let int = |k| tab.get(k).and_then(toml::Value::as_integer);
-        if let Some(n) = int("download_parallel") {
-            t.parallel = n.clamp(1, 32) as usize;
-        }
-        if let Some(n) = int("download_chunk_mib") {
-            t.chunk = n.clamp(1, 256) as u64 * MIB;
-        }
-        if let Some(n) = int("download_retries") {
-            t.tries = n.clamp(1, 10) as u32;
-        }
-        t.parallel = t.parallel.min((MAX_BUFFER / t.chunk - 1).max(1) as usize);
-        t
-    }
-
-    /// `$COMMANDER_S3_CONFIG`, else `s3.toml` next to Commander's config.toml. Read at the
-    /// start of every download (a small file), so a changed file applies to the next one.
-    pub fn load() -> Self {
-        abi::url::config_file("COMMANDER_S3_CONFIG", "s3.toml")
-            .map_or_else(Self::default, |p| Self::from_file(&p))
-    }
-
-    /// `path` parsed; unreadable or missing = defaults.
-    fn from_file(path: &std::path::Path) -> Self {
-        abi::url::read_optional(path)
-            .ok()
-            .flatten()
-            .map_or_else(Self::default, |text| Self::parse(&text))
-    }
-}
 
 fn header<'a>(resp: &'a Resp, name: &str) -> Option<&'a str> {
     resp.headers().get(name).and_then(|v| v.to_str().ok())
@@ -477,6 +414,7 @@ mod tests {
     use super::*;
     use crate::client::Client;
     use crate::config::Config;
+    use crate::settings::MIB;
     use crate::sign::Creds;
     use std::io::{BufRead, BufReader, Write};
     use std::net::{TcpListener, TcpStream};
@@ -646,13 +584,13 @@ mod tests {
             profile: "p".into(),
             login: Vec::new(),
         };
+        let tuning = Tuning {
+            parallel,
+            chunk,
+            ..Tuning::default()
+        };
         Arc::new(Store {
-            c: Client::new(cfg),
-            tuning: Some(Tuning {
-                parallel,
-                chunk,
-                tries: 3,
-            }),
+            c: Client::new(cfg, Some(tuning)),
         })
     }
 
@@ -671,67 +609,6 @@ mod tests {
 
     fn serve(_: &Fake, _: u64, _: usize) -> Act {
         Act::Serve
-    }
-
-    #[test]
-    fn tuning_from_s3_toml() {
-        let d = Tuning::default();
-        assert_eq!((d.parallel, d.chunk, d.tries), (8, 8 * MIB, 3));
-        let t =
-            Tuning::parse("download_parallel = 4\ndownload_chunk_mib = 16\ndownload_retries = 5");
-        assert_eq!((t.parallel, t.chunk, t.tries), (4, 16 * MIB, 5));
-        let t =
-            Tuning::parse("download_parallel = 0\ndownload_chunk_mib = 9999\ndownload_retries = 0");
-        assert_eq!((t.parallel, t.chunk, t.tries), (1, 256 * MIB, 1), "clamped");
-        let t = Tuning::parse("download_parallel = 32\ndownload_chunk_mib = 256");
-        assert_eq!(t.parallel, 3, "(parallel + 1) x chunk <= 1 GiB");
-        let t = Tuning::parse("download_parallel = \"x\"\nother = 1");
-        assert_eq!(t, d, "bad value / unknown key: default");
-        assert_eq!(Tuning::parse("[[broken"), d);
-        let _ = Tuning::load(); // whatever this machine has: must not panic
-    }
-
-    #[test]
-    fn tuning_follows_the_file_and_the_shipped_settings_schema() {
-        // one test uses this name; no tempfile dependency in the plugin
-        let p = std::env::temp_dir().join(format!("cmdr-s3-tuning-{}.toml", std::process::id()));
-        assert_eq!(Tuning::from_file(&p), Tuning::default(), "missing");
-        std::fs::write(&p, "download_parallel = 2\n").unwrap();
-        assert_eq!(Tuning::from_file(&p).parallel, 2);
-        std::fs::write(&p, "download_parallel = 5\ndownload_retries = 7\n").unwrap();
-        let now = Tuning::from_file(&p);
-        assert_eq!((now.parallel, now.tries), (5, 7), "re-read: no cache");
-        std::fs::remove_file(&p).unwrap();
-        // plugin.toml [settings] = the keys, ranges and defaults parse() uses.
-        let man = include_str!("../plugin.toml")
-            .parse::<toml::Table>()
-            .unwrap();
-        let items = man["settings"]["items"].as_array().unwrap();
-        let num = |i: &toml::Value, k: &str| i[k].as_integer().unwrap();
-        let mut keys = Vec::new();
-        for i in items {
-            let key = i["key"].as_str().unwrap();
-            keys.push(key);
-            let (lo, hi, def) = (num(i, "min"), num(i, "max"), num(i, "default"));
-            let at = |n: i64| Tuning::parse(&format!("{key} = {n}"));
-            let field = |t: Tuning| match key {
-                "download_parallel" => t.parallel as i64,
-                "download_chunk_mib" => (t.chunk / MIB) as i64,
-                "download_retries" => i64::from(t.tries),
-                k => panic!("unknown s3 setting {k}"),
-            };
-            assert_eq!(field(Tuning::default()), def, "{key} default");
-            assert_eq!(field(at(lo - 1)), lo, "{key} min");
-            assert_eq!(field(at(hi + 1)), hi, "{key} max");
-        }
-        assert_eq!(
-            keys,
-            [
-                "download_parallel",
-                "download_chunk_mib",
-                "download_retries"
-            ]
-        );
     }
 
     #[test]

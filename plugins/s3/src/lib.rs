@@ -5,6 +5,7 @@ mod client;
 mod config;
 mod download;
 mod fs;
+mod settings;
 mod sign;
 mod xml;
 

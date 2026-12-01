@@ -141,17 +141,32 @@ plugin it is just an unknown path. Ctrl+F says "FTP plugin not installed" when f
 4. S3-compatible servers: set the endpoint with env `AWS_ENDPOINT_URL` (or `AWS_ENDPOINT_URL_S3`,
    or `endpoint_url = http://localhost:9000` in the profile). Path-style addressing is then the
    default; override with env `COMMANDER_S3_PATH_STYLE=0|1`.
-5. Downloads (F5 out of S3, F3 view, quick view): objects bigger than one chunk are fetched in
-   parallel ranged GETs and delivered in order. Tune in `s3.toml` next to `config.toml`
-   (`%APPDATA%\commander\s3.toml` on Windows, `~/.config/commander/s3.toml` elsewhere; env
-   `COMMANDER_S3_CONFIG` overrides the path). Bad or missing values keep the defaults.
-   Easiest: Options > Plugins > s3 row > **Settings** (Commander 0.0.39+, s3 0.3.0+). The file
-   is read at every download start: changes apply to the next download, no restart.
+5. Transfer tuning (like S3 Explorer's Transfers settings): downloads (F5 out of S3, F3 view,
+   quick view) fetch objects bigger than one chunk in parallel ranged GETs, delivered in order;
+   uploads (F5 into S3) bigger than one part are multipart, optionally several parts at once.
+   Tune in `s3.toml` next to `config.toml` (`%APPDATA%\commander\s3.toml` on Windows,
+   `~/.config/commander/s3.toml` elsewhere; env `COMMANDER_S3_CONFIG` overrides the path). Bad
+   or missing values keep the defaults. Easiest: Options > Plugins > s3 row > **Settings**
+   (Commander 0.0.39+; uploads/connection/listing need s3 0.4.0+). Read at use time: transfer
+   values when a copy/view starts, connection/listing values at every request; no restart.
+   Several files at once = the copy queue's jobs (Options > Copy/Delete, `queue_parallel`).
 ```toml
+# Downloads
 download_parallel = 8    # ranged GETs at once per file, 1..32 (1 = one plain GET)
 download_chunk_mib = 8   # chunk size in MiB, 1..256; memory per file ~ (parallel + 1) x chunk
                          # (parallel is lowered so that stays <= 1 GiB)
 download_retries = 3     # attempts in a row with < 64 KiB progress before a chunk fails, 1..10
+# Uploads
+upload_parallel = 8      # UploadPart requests at once per file, 1..32 (1 = one after the other);
+                         # memory per file ~ (parallel + 1) x part, lowered to stay <= 1 GiB
+upload_part_mib = 8      # part size in MiB, 5..256; a file up to one part = one PUT; grown so
+                         # the file fits in 10,000 parts (>= 16 MiB when the size is unknown)
+# Connection (per request attempt)
+connect_timeout_s = 15   # 1..300
+response_timeout_s = 120 # wait for the answer to start, 5..3600
+request_retries = 2      # extra attempts after 5xx / network errors, 0..10 (waits 1.2 s, 4.8 s, then 19.2 s each)
+# Listing
+list_page_size = 1000    # ListObjectsV2 max-keys per request, 1..1000
 ```
 
 Credentials are read once per connection: restart Commander after changing them.
@@ -180,6 +195,13 @@ tls = true          # optional: explicit FTPS (AUTH TLS)
 ```
 `ftp://` lists the bookmarks. Passive mode only; FTPS certificates must be valid (self-signed
 servers fail); no implicit FTPS (port 990).
+
+To delete a saved connection (FTP, SFTP or SMB): select it in the Ctrl+F dialog and press **F8**
+(or **Del** while the URL field is empty, or click **Delete**), then confirm with **Enter** (Esc
+cancels). Only that `[name]` table goes, with any password saved in it; comments and the other
+bookmarks stay as written. Comment lines at the end of the deleted table (e.g. an old
+`# password = ...`) are kept, since they may describe the next table: remove them by hand if
+needed. A read-only or broken file is left untouched and the error is shown.
 
 ## SFTP
 
