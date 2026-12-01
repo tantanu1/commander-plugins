@@ -31,6 +31,10 @@ pub struct State {
     /// (`squat_link`) or as plain files.
     pub squat: usize,
     pub squat_link: bool,
+    /// REALPATH "." answer (`None` = unsupported, like the default handler).
+    pub home: Option<String>,
+    /// `/` lists nothing (some Windows OpenSSH versions); its children still resolve.
+    pub hide_root: bool,
 }
 
 pub type Shared = Arc<Mutex<State>>;
@@ -105,13 +109,19 @@ fn ok(id: u32) -> Status {
     }
 }
 
+/// Request path; a trailing `/` is dropped (`/C:/` = `/C:`, like Windows OpenSSH).
 fn s(p: &SftpString) -> String {
-    p.to_string_lossy().into_owned()
+    let p = p.to_string_lossy();
+    match p.len() > 1 {
+        true => p.trim_end_matches('/').to_owned(),
+        false => p.into_owned(),
+    }
 }
 
 enum Open {
     File(String),
-    Dir(Option<Vec<File>>),
+    /// Entries still to send: READDIR answers 2 at a time (servers may split a listing).
+    Dir(Vec<File>),
 }
 
 /// One client's SFTP server.
@@ -282,6 +292,26 @@ impl russh_sftp::server::Handler for Srv {
         Ok(Attrs { id, attrs })
     }
 
+    async fn realpath(
+        &mut self,
+        id: u32,
+        path: SftpString,
+    ) -> std::result::Result<Name, StatusCode> {
+        let p = s(&path);
+        let home = self.lock(format!("REALPATH {p}")).home.clone();
+        match (p.as_str(), home) {
+            (".", Some(h)) => Ok(Name {
+                id,
+                files: vec![File {
+                    filename: h.into(),
+                    longname: String::new(),
+                    attrs: FileAttributes::default(),
+                }],
+            }),
+            _ => Err(StatusCode::OpUnsupported),
+        }
+    }
+
     async fn opendir(
         &mut self,
         id: u32,
@@ -304,21 +334,24 @@ impl russh_sftp::server::Handler for Srv {
                     attrs: st.attrs("/", false).unwrap_or_default(),
                 })
                 .into();
-            for c in st.children(&p) {
+            let hidden = p == "/" && st.hide_root;
+            for c in st.children(&p).into_iter().filter(|_| !hidden) {
                 files.push(File {
                     filename: c.rsplit('/').next().unwrap_or(&c).into(),
                     longname: String::new(),
                     attrs: st.attrs(&c, false)?,
                 });
             }
-            files.push(File {
-                filename: SftpString::from(vec![b'b', 0xff]),
-                longname: String::new(),
-                attrs: FileAttributes::default(),
-            }); // non-UTF-8: skipped by the client
+            if files.len() > 2 {
+                files.push(File {
+                    filename: SftpString::from(vec![b'b', 0xff]),
+                    longname: String::new(),
+                    attrs: FileAttributes::default(),
+                }); // non-UTF-8: skipped by the client
+            }
             files
         };
-        Ok(self.handle(id, Open::Dir(Some(files))))
+        Ok(self.handle(id, Open::Dir(files)))
     }
 
     async fn readdir(
@@ -327,10 +360,12 @@ impl russh_sftp::server::Handler for Srv {
         handle: SftpHandle,
     ) -> std::result::Result<Name, StatusCode> {
         match self.open.get_mut(handle.as_bytes()) {
-            Some(Open::Dir(files)) => match files.take() {
-                Some(files) => Ok(Name { id, files }),
-                None => Err(StatusCode::Eof),
-            },
+            Some(Open::Dir(files)) if files.is_empty() => Err(StatusCode::Eof),
+            Some(Open::Dir(files)) => {
+                let rest = files.split_off(files.len().min(2));
+                let files = std::mem::replace(files, rest);
+                Ok(Name { id, files })
+            }
             _ => Err(StatusCode::Failure),
         }
     }

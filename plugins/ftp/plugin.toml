@@ -1,6 +1,6 @@
 id = "ftp"
 name = "FTP"
-version = "0.2.1"
+version = "0.2.2"
 abi = 1
 transport = "dylib"
 kinds = ["vfs"]

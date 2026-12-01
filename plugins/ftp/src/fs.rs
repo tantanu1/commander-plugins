@@ -242,8 +242,7 @@ impl Ftp {
     fn items(&self, c: &mut Conn, dir: &str) -> Result<Vec<Item>> {
         c.cwd(abs(dir)).map_err(|e| ferr(e, &abs(dir)))?;
         let (lines, mlsd) = self.lines(c).map_err(|e| ferr(e, &abs(dir)))?;
-        let parse = if mlsd { list::mlsd } else { list::list };
-        let mut items: Vec<Item> = lines.iter().filter_map(|l| parse(l)).collect();
+        let mut items = list::items(&lines, mlsd)?;
         // Links to dirs are common on FTP (`pub -> /srv/pub`): CWD tells. Flagged as links so
         // the host never recurses through them (delete would empty the target).
         let links = items.iter_mut().filter(|i| i.kind == abi::KIND_SYMLINK);

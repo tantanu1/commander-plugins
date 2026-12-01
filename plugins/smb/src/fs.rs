@@ -51,6 +51,17 @@ pub struct Listing {
     buf: std::vec::IntoIter<Item>,
     seen: usize,
     max: usize,
+    /// Anything showable came back / count and first of the names the host can't hold.
+    shown: bool,
+    dropped: (usize, String),
+}
+
+/// The server sent names but none is showable: say so instead of an empty folder.
+fn none_showable(n: usize, first: &str) -> Error {
+    let q: String = first.chars().take(80).collect();
+    unsupported(&format!(
+        "{n} entries, none with a usable name, first: {q:?}"
+    ))
 }
 
 impl Listing {
@@ -60,6 +71,8 @@ impl Listing {
             buf: items.into_iter(),
             seen: 0,
             max: MAX_ENTRIES,
+            shown: false,
+            dropped: Default::default(),
         }
     }
 
@@ -87,6 +100,9 @@ impl Listing {
             }
             let Some(mut v) = src.next()? else {
                 self.src = None;
+                if !self.shown && self.dropped.0 > 0 {
+                    return Err(none_showable(self.dropped.0, &self.dropped.1));
+                }
                 continue;
             };
             self.seen += v.len();
@@ -97,7 +113,16 @@ impl Listing {
                     format!("smb: more than {} entries in one folder", self.max),
                 ));
             }
+            // "." / ".." are harmless noise; any other dropped name counts against "none showable".
+            let bad = v
+                .iter()
+                .filter(|i| !valid_name(&i.name) && !matches!(&*i.name, "." | ".."));
+            if let Some(b) = bad.clone().next().filter(|_| self.dropped.0 == 0) {
+                self.dropped.1.clone_from(&b.name);
+            }
+            self.dropped.0 += bad.count();
             v.retain(|i| valid_name(&i.name));
+            self.shown |= !v.is_empty();
             self.buf = v.into_iter();
         }
     }
@@ -188,7 +213,16 @@ impl Smb {
         }
         let s = self.sess()?;
         match self.split(dir)? {
-            None => Ok(dirs(s.shares()?)),
+            None => {
+                let shares = s.shares()?;
+                if let Some(f) = shares
+                    .first()
+                    .filter(|_| !shares.iter().any(|n| valid_name(n)))
+                {
+                    return Err(none_showable(shares.len(), f));
+                }
+                Ok(dirs(shares))
+            }
             Some((share, p)) => Ok(Listing {
                 src: Some(s.list(share, p)?),
                 ..Listing::ready(Vec::new())
@@ -606,6 +640,34 @@ mod tests {
         s.lock().unwrap().stat_fail = true;
         fs.rename("pub/readme.txt", "pub/README.txt").unwrap();
         assert_eq!(files(&s), ["pub/README.txt"]);
+    }
+
+    #[test]
+    fn nothing_showable_is_an_error_not_an_empty_folder() {
+        let (s, fs) = server("smb://h", no_marks);
+        s.lock().unwrap().add_share("odd");
+        for n in ["a:1", "b:2", "c:3"] {
+            s.lock().unwrap().put("odd", n, b"");
+        }
+        let e = fs.list("odd").unwrap().all().unwrap_err();
+        assert_eq!(e.status, abi::UNSUPPORTED);
+        assert!(
+            e.msg.contains("3 entries") && e.msg.contains("a:1"),
+            "{}",
+            e.msg
+        );
+        // Mixed: the showable ones stay, no error.
+        s.lock().unwrap().put("odd", "ok", b"");
+        assert_eq!(fs.list("odd").unwrap().all().unwrap().len(), 1);
+        // Truly empty folder stays empty.
+        s.lock().unwrap().add_share("none");
+        assert!(fs.list("none").unwrap().all().unwrap().is_empty());
+        // Share list with no usable name.
+        let f = Fake::default();
+        f.st.lock().unwrap().add_share("a:b");
+        let dial = move |_: &Target| -> Result<Box<dyn Session>> { Ok(Box::new(f.clone())) };
+        let fs = Smb::open_with("smb://h", no_marks, &dial).unwrap();
+        assert_eq!(st(fs.list("")), abi::UNSUPPORTED);
     }
 
     #[test]

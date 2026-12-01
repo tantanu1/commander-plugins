@@ -19,9 +19,29 @@ use zeroize::Zeroizing;
 /// Symlinks resolved (stat) per listing.
 const MAX_PROBES: usize = 64;
 
-/// `/` + inner path.
+/// `/` + inner path (no `~` or drive mapping: see [`Sftp::abs`]).
 fn abs(path: &str) -> String {
     format!("/{path}")
+}
+
+/// A Windows OpenSSH path (`/C:` or `/C:/...`): its realpath answers in this form.
+fn is_drive_path(p: &str) -> bool {
+    let b = p.as_bytes();
+    b.len() >= 3
+        && b[0] == b'/'
+        && b[1].is_ascii_alphabetic()
+        && b[2] == b':'
+        && (b.len() == 3 || b[3] == b'/')
+}
+
+/// A drive as the panel shows it (`C`).
+fn is_letter(s: &str) -> bool {
+    s.len() == 1 && s.as_bytes()[0].is_ascii_alphabetic()
+}
+
+/// A drive as Windows OpenSSH lists it in `/` (`C:`) -> `C`.
+fn drive_name(n: &str) -> Option<&str> {
+    n.strip_suffix(':').filter(|d| is_letter(d))
 }
 
 fn parent_name(path: &str) -> (&str, &str) {
@@ -121,6 +141,10 @@ pub struct Sftp {
     dial: Dial,
     /// Bookmark source (`sftp.toml`; injected by tests).
     marks: Marks,
+    /// The server's `realpath(".")` at mount (login dir); `None` = it did not say.
+    home: Option<String>,
+    /// Drives found by probing (Windows servers whose `/` lists none); per session.
+    probed: Mutex<Option<Vec<String>>>,
 }
 
 impl Sftp {
@@ -146,6 +170,8 @@ impl Sftp {
             conn: Mutex::default(),
             dial,
             marks,
+            home: None,
+            probed: Mutex::default(),
         };
         if !auth.is_empty() {
             let mut t =
@@ -153,6 +179,9 @@ impl Sftp {
             t.passphrase = secret.map(|s| Zeroizing::new(s.to_owned()));
             // Connect now: a wrong host/key fails the mount, not the first listing.
             let c = dial(&t)?;
+            // Best effort: a server without realpath only loses `~` and drive mapping.
+            let home = ssh::rt()?.block_on(c.sftp.canonicalize("."));
+            fs.home = home.ok().and_then(|h| h.into_string().ok());
             fs.target = Some(t);
             *fs.lock() = Some(Arc::new(c));
         }
@@ -189,6 +218,7 @@ impl Sftp {
         let mut g = self.lock();
         if g.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, c)) {
             *g = None;
+            *self.probed_lock() = None;
         }
     }
 
@@ -208,6 +238,96 @@ impl Sftp {
         })
     }
 
+    /// Windows OpenSSH server: drives are the top-level dirs (`/C:/x` shown as `C/x`).
+    fn drives(&self) -> bool {
+        self.home.as_deref().is_some_and(is_drive_path)
+    }
+
+    /// Server path of `path`: first segment `~` = the login dir (realpath "."); on Windows
+    /// OpenSSH a first segment `C` = drive `C:`; otherwise `/` + path.
+    fn abs(&self, path: &str) -> Result<String> {
+        let (first, rest) = path
+            .split_once('/')
+            .map_or((path, None), |(a, b)| (a, Some(b)));
+        let base = match first {
+            "~" => self.home.clone().ok_or_else(|| {
+                Error::new(
+                    abi::NOT_FOUND,
+                    "sftp: ~: the server did not report a home directory",
+                )
+            })?,
+            d if self.drives() && is_letter(d) => format!("/{d}:/"),
+            _ => return Ok(abs(path)),
+        };
+        Ok(match rest {
+            Some(r) => format!("{}/{r}", base.trim_end_matches('/')),
+            None => base,
+        })
+    }
+
+    /// Top of a Windows OpenSSH server = its drives. A `/` listing with `C:`, `D:` is taken
+    /// as is; versions that list nothing there (or fail) get `A:`..`Z:` probed.
+    fn drive_list(&self) -> Result<Vec<Item>> {
+        let listed: Vec<Item> = self
+            .run("/", async |s| s.read_dir("/").await)
+            .map(|rd| {
+                rd.filter_map(|e| e.file_name().into_string().ok())
+                    .filter_map(|n| drive_name(&n).map(|d| Item::dir(d.to_ascii_uppercase())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !listed.is_empty() {
+            return Ok(listed);
+        }
+        let cached = self.probed_lock().clone();
+        let found = match cached {
+            Some(v) => v,
+            None => {
+                let v = self.probe_drives()?;
+                *self.probed_lock() = Some(v.clone());
+                v
+            }
+        };
+        let found: Vec<Item> = found.into_iter().map(Item::dir).collect();
+        match found.is_empty() {
+            true => Err(Error::new(
+                abi::NOT_FOUND,
+                "sftp: /: the Windows server shows no drives (~ = home directory)",
+            )),
+            false => Ok(found),
+        }
+    }
+
+    fn probed_lock(&self) -> std::sync::MutexGuard<'_, Option<Vec<String>>> {
+        self.probed.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Stat `/A:/`..`/Z:/` all at once (SFTP pipelines requests): one round trip, not 26.
+    fn probe_drives(&self) -> Result<Vec<String>> {
+        let c = self.session()?;
+        let r = ssh::rt()?.block_on(async {
+            let mut set = tokio::task::JoinSet::new();
+            for d in 'A'..='Z' {
+                let c = Arc::clone(&c);
+                set.spawn(async move { (d, c.sftp.metadata(format!("/{d}:/")).await) });
+            }
+            let mut v = Vec::new();
+            while let Some(j) = set.join_next().await {
+                match j {
+                    Ok((d, Ok(m))) if m.file_type().is_dir() => v.push(d.to_string()),
+                    Ok((_, Err(e))) if broken(&e) => return Err(e),
+                    _ => {}
+                }
+            }
+            v.sort();
+            Ok(v)
+        });
+        r.map_err(|e| {
+            self.drop_conn(&c);
+            ferr(e, "/")
+        })
+    }
+
     fn bookmarks(&self) -> Result<config::Bookmarks> {
         (self.marks)().map_err(|m| Error::new(abi::IO, m))
     }
@@ -217,28 +337,51 @@ impl Sftp {
             let names = self.bookmarks()?.into_keys().filter(|n| valid_name(n));
             return Ok(names.map(Item::dir).collect());
         }
-        let p = abs(dir);
-        self.run(&p, async |s| {
+        if dir.is_empty() && self.drives() {
+            return self.drive_list();
+        }
+        let p = self.abs(dir)?;
+        let mut skipped = Vec::new();
+        let items = self.run(&p, async |s| {
             let mut items = Vec::new();
             let mut probes = MAX_PROBES;
             for e in s.read_dir(&p).await? {
-                // Non-UTF-8 names can't be addressed through the ABI: skipped.
-                let Ok(name) = e.file_name().into_string() else {
-                    continue;
+                // Names the ABI can't address (non-UTF-8, `:`, `\`, ...) are skipped.
+                let name = match e.file_name().into_string() {
+                    Ok(n) if valid_name(&n) => n,
+                    Ok(n) if n == "." || n == ".." => continue,
+                    Ok(n) => {
+                        skipped.push(n);
+                        continue;
+                    }
+                    Err(raw) => {
+                        skipped.push(raw.to_string_lossy().into_owned());
+                        continue;
+                    }
                 };
-                if !valid_name(&name) {
-                    continue;
-                }
                 let mut it = item(name, &e.metadata());
                 if it.kind == abi::KIND_SYMLINK && probes > 0 {
                     probes -= 1;
-                    let followed = s.metadata(abs(&join(dir, &it.name))).await;
-                    it = resolve_link(it, followed)?;
+                    let target = format!("{}/{}", p.trim_end_matches('/'), it.name);
+                    it = resolve_link(it, s.metadata(target).await)?;
                 }
                 items.push(it);
             }
             Ok(items)
-        })
+        })?;
+        // Never a silent empty dir: the server listed entries, none of them can be shown.
+        if items.is_empty() && !skipped.is_empty() {
+            let some: Vec<_> = skipped.iter().take(5).map(|n| format!("{n:?}")).collect();
+            return Err(Error::new(
+                abi::UNSUPPORTED,
+                format!(
+                    "sftp: {p}: {} entries whose names Commander cannot show ({})",
+                    skipped.len(),
+                    some.join(", ")
+                ),
+            ));
+        }
+        Ok(items)
     }
 
     pub fn stat(&self, path: &str) -> Result<Item> {
@@ -251,7 +394,10 @@ impl Sftp {
                 )),
             };
         }
-        let p = abs(path);
+        if path.is_empty() && self.drives() {
+            return Ok(Item::dir(""));
+        }
+        let p = self.abs(path)?;
         // lstat first: a link must say so (the host never recurses through one).
         self.run(&p, async |s| {
             let it = item(String::new(), &s.symlink_metadata(&p).await?);
@@ -264,7 +410,7 @@ impl Sftp {
 
     /// Absent = `Ok(false)`; other errors pass through. Not followed: a dangling link exists.
     fn exists(&self, path: &str) -> Result<bool> {
-        let p = abs(path);
+        let p = self.abs(path)?;
         match self.run(&p, async |s| s.symlink_metadata(&p).await) {
             Ok(_) => Ok(true),
             Err(e) if e.status == abi::NOT_FOUND => Ok(false),
@@ -276,14 +422,14 @@ impl Sftp {
         match self.exists(path)? {
             true => Err(Error::new(
                 abi::EXISTS,
-                format!("sftp: {}: exists", abs(path)),
+                format!("sftp: {}: exists", self.abs(path)?),
             )),
             false => Ok(()),
         }
     }
 
     pub fn reader(&self, path: &str, offset: u64) -> Result<Box<dyn Read + Send>> {
-        let p = abs(path);
+        let p = self.abs(path)?;
         let conn = self.session()?;
         let file = self.run(&p, async |s| {
             let mut f = s.open(&p).await?;
@@ -309,11 +455,12 @@ impl Sftp {
         let flags = OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE;
         let mut last = None;
         for _ in 0..PART_TRIES {
-            let tmp = abs(&join(dir, &part_name(name)));
+            let rel = join(dir, &part_name(name));
+            let tmp = self.abs(&rel)?;
             match self.run(&tmp, async |s| s.open_with_flags(&tmp, flags).await) {
                 Ok(file) => return Ok(self.upload(file, tmp, path, overwrite)),
                 // SFTP v3 says "failure" for an existing name: retry only if it exists.
-                Err(e) if e.status == abi::IO && self.exists(&tmp[1..]).unwrap_or(false) => {
+                Err(e) if e.status == abi::IO && self.exists(&rel).unwrap_or(false) => {
                     last = Some(e);
                 }
                 Err(e) => return Err(e),
@@ -322,7 +469,7 @@ impl Sftp {
         let why = last.map_or_else(String::new, |e| e.msg);
         Err(Error::new(
             abi::EXISTS,
-            format!("sftp: {}: no free temp name ({why})", abs(path)),
+            format!("sftp: {}: no free temp name ({why})", self.abs(path)?),
         ))
     }
 
@@ -337,7 +484,7 @@ impl Sftp {
     }
 
     pub fn mkdir(&self, path: &str) -> Result<()> {
-        let p = abs(path);
+        let p = self.abs(path)?;
         match self.run(&p, async |s| s.create_dir(&p).await) {
             Err(e) if e.status != abi::NOT_FOUND && self.exists(path).unwrap_or(false) => Err(
                 Error::new(abi::EXISTS, format!("sftp: {p}: exists ({})", e.msg)),
@@ -347,12 +494,12 @@ impl Sftp {
     }
 
     pub fn remove_file(&self, path: &str) -> Result<()> {
-        let p = abs(path);
+        let p = self.abs(path)?;
         self.run(&p, async |s| s.remove_file(&p).await)
     }
 
     pub fn remove_dir(&self, path: &str) -> Result<()> {
-        let p = abs(path);
+        let p = self.abs(path)?;
         match self.run(&p, async |s| s.remove_dir(&p).await) {
             // SFTP v3 has no "not empty" code: servers answer a generic failure.
             Err(e) if e.status == abi::IO && self.list(path).is_ok_and(|l| !l.is_empty()) => {
@@ -365,7 +512,7 @@ impl Sftp {
     pub fn rename(&self, from: &str, to: &str) -> Result<()> {
         self.target()?;
         self.exists_err(to)?;
-        let (f, t) = (abs(from), abs(to));
+        let (f, t) = (self.abs(from)?, self.abs(to)?);
         // SFTP v3 RENAME refuses an existing target (OpenSSH): never a silent replace.
         self.run(&f, async |s| s.rename(&f, &t).await)
     }
@@ -405,7 +552,7 @@ impl Writer {
             .ok_or_else(|| Error::new(abi::INTERNAL, "sftp: closed"))?;
         ssh::rt()?
             .block_on(file.write_all(buf))
-            .map_err(|e| io_err(e, &abs(&self.dest)))
+            .map_err(|e| io_err(e, &self.dest))
     }
 
     pub fn finish(mut self) -> Result<()> {
@@ -413,7 +560,7 @@ impl Writer {
             .file
             .take()
             .ok_or_else(|| Error::new(abi::INTERNAL, "sftp: closed"))?;
-        let dest = abs(&self.dest);
+        let dest = self.fs.abs(&self.dest)?;
         // Waits for every write ack and the close.
         ssh::rt()?
             .block_on(file.shutdown())
@@ -804,6 +951,132 @@ mod tests {
             "next op re-dials"
         );
         assert!(!Arc::ptr_eq(&old, &fs.session().unwrap()), "a new session");
+    }
+
+    /// Windows OpenSSH (owner bug: the top of a password login listed as an empty dir):
+    /// realpath "." = `/C:/Users/u`, `/` lists `C:` / `D:`, READDIR answers in batches.
+    fn windows(hide_root: bool) -> (Shared, Arc<Sftp>) {
+        server(|s| {
+            s.home = Some("/C:/Users/u".into());
+            s.hide_root = hide_root;
+            for d in ["/C:", "/C:/Users", "/C:/Users/u", "/D:"] {
+                s.tree.insert(d.into(), None);
+            }
+            for f in [
+                "/C:/Users/u/a.txt",
+                "/C:/Users/u/b.txt",
+                "/C:/Users/u/c.txt",
+            ] {
+                s.tree.insert(f.into(), Some(b"hi".to_vec()));
+            }
+        })
+    }
+
+    #[test]
+    fn windows_server_shows_drives_and_home() {
+        for hide_root in [false, true] {
+            let (st_, fs) = windows(hide_root);
+            let dir = |n: &str| (n.to_string(), abi::KIND_DIR);
+            assert_eq!(
+                names(&fs, ""),
+                [dir("C"), dir("D")],
+                "hide_root={hide_root}"
+            );
+            assert_eq!(fs.stat("").unwrap().kind, abi::KIND_DIR);
+            assert_eq!(fs.stat("C").unwrap().kind, abi::KIND_DIR);
+            assert_eq!(names(&fs, "C/Users"), [dir("u")]);
+            let file = |n: &str| (n.to_string(), abi::KIND_FILE);
+            let home = [file("a.txt"), file("b.txt"), file("c.txt")];
+            assert_eq!(names(&fs, "~"), home, "all READDIR batches");
+            assert_eq!(names(&fs, "C/Users/u"), home);
+            assert_eq!(read(&fs, "~/a.txt", 0), "hi");
+            put(&fs, "~/new", b"up", false).unwrap();
+            assert_eq!(read(&fs, "C/Users/u/new", 0), "up");
+            assert!(st_.lock().unwrap().tree.contains_key("/C:/Users/u/new"));
+            assert_eq!(st(fs.list("Q")), abi::NOT_FOUND);
+        }
+    }
+
+    #[test]
+    fn windows_drive_probe_is_cached_per_session() {
+        let (st_, fs) = windows(true);
+        let probes = || {
+            let g = st_.lock().unwrap();
+            g.log.iter().filter(|l| l.as_str() == "STAT /A:").count()
+        };
+        assert_eq!(names(&fs, "").len(), 2);
+        assert_eq!(names(&fs, "").len(), 2);
+        assert_eq!(probes(), 1, "second root visit uses the cache");
+        let c = fs.session().unwrap();
+        fs.drop_conn(&c);
+        assert_eq!(names(&fs, "").len(), 2);
+        assert_eq!(probes(), 2, "a new session probes again");
+    }
+
+    #[test]
+    fn windows_and_home_paths_cover_every_op() {
+        let (st_, fs) = windows(false);
+        for base in ["C/Users/u", "~"] {
+            let d = join(base, "d");
+            fs.mkdir(&d).unwrap();
+            put(&fs, &join(&d, "f"), b"x", false).unwrap();
+            fs.rename(&join(&d, "f"), &join(&d, "g")).unwrap();
+            assert!(
+                st_.lock().unwrap().tree.contains_key("/C:/Users/u/d/g"),
+                "{base}"
+            );
+            assert_eq!(st(fs.remove_dir(&d)), abi::NOT_EMPTY);
+            fs.remove_file(&join(&d, "g")).unwrap();
+            fs.remove_dir(&d).unwrap();
+            assert!(!st_.lock().unwrap().tree.contains_key("/C:/Users/u/d"));
+        }
+    }
+
+    #[test]
+    fn mixed_dir_drops_only_unshowable_names() {
+        let (_st, fs) = server(|s| {
+            s.tree.insert("/d".into(), None);
+            s.tree.insert("/d/ok".into(), Some(Vec::new()));
+            s.tree.insert("/d/x:y".into(), Some(Vec::new()));
+            s.tree.insert("/d/b\\c".into(), Some(Vec::new()));
+        });
+        // The fake also lists a non-UTF-8 name (b"b\xff") in every non-empty dir.
+        assert_eq!(names(&fs, "d"), [("ok".into(), abi::KIND_FILE)]);
+    }
+
+    #[test]
+    fn unix_home_and_root() {
+        let (_st, fs) = server(|s| {
+            s.home = Some("/home/u".into());
+            s.tree.insert("/home".into(), None);
+            s.tree.insert("/home/u".into(), None);
+            s.tree.insert("/home/u/f".into(), Some(b"x".to_vec()));
+            s.tree.insert("/C".into(), None);
+        });
+        assert_eq!(names(&fs, "~"), [("f".into(), abi::KIND_FILE)]);
+        assert_eq!(fs.stat("~/f").unwrap().size, 1);
+        assert_eq!(names(&fs, "C"), [], "no drive mapping on a Unix server");
+        assert_eq!(names(&fs, "").len(), 2);
+        let (_st, fs) = server(|_| {});
+        assert_eq!(st(fs.list("~")), abi::NOT_FOUND, "no realpath = an error");
+    }
+
+    #[test]
+    fn unshowable_names_are_an_error_not_an_empty_dir() {
+        let (_st, fs) = server(|s| {
+            s.tree.insert("/d".into(), None);
+            s.tree.insert("/d/C:".into(), None);
+            s.tree.insert("/d/x:y".into(), Some(Vec::new()));
+            s.tree.insert("/e".into(), None);
+        });
+        let e = fs.list("d").unwrap_err();
+        assert_eq!(e.status, abi::UNSUPPORTED);
+        assert!(
+            e.msg.contains("3 entries") && e.msg.contains("\"C:\""),
+            "{}",
+            e.msg
+        );
+        assert_eq!(names(&fs, "e"), [], "a really empty dir stays empty");
     }
 
     /// Live server: `COMMANDER_SFTP_TEST_URL=sftp://user@host[:port]/dir` (auth: agent or

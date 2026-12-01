@@ -759,6 +759,10 @@ mod tests {
         }));
         let st = store(&fake, 3, 1000);
         assert!(read_all(&st, 0).unwrap() == fake.data);
+        // `served` is pushed by the server thread after its last byte is flushed, which can
+        // land after the client has read everything: wait for the record, don't race it.
+        fake.wait_served(1000);
+        fake.wait_served(3000);
         let served = lock(&fake.served).clone();
         let pos = |a| served.iter().position(|&s| s == a).unwrap();
         assert!(pos(3000) < pos(1000), "{served:?}");
