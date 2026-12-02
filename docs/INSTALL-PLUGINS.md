@@ -149,7 +149,8 @@ plugin it is just an unknown path. Ctrl+F says "FTP plugin not installed" when f
    or missing values keep the defaults. Easiest: Options > Plugins > s3 row > **Settings**
    (Commander 0.0.39+; uploads/connection/listing need s3 0.4.0+). Read at use time: transfer
    values when a copy/view starts, connection/listing values at every request; no restart.
-   Several files at once = the copy queue's jobs (Options > Copy/Delete, `queue_parallel`).
+   Several files at once = the copy queue's jobs (Options > Copy/Delete, `queue_parallel`) and
+   "Files copied at once per job" (`copy_files_parallel`) for the files inside one F5 job.
 ```toml
 # Downloads
 download_parallel = 8    # ranged GETs at once per file, 1..32 (1 = one plain GET)

@@ -1,7 +1,7 @@
 //! "system" vfs plugin (TC's process / service / uninstaller panels; id `system`, scheme
 //! `sys`, manifest `remove_is_action`). `sys://` lists `processes` (all OSes), `services` and `programs` (Windows). Files are text reports; F8 on a
-//! process terminates it, on a program runs its uninstaller. Services are read-only (start /
-//! stop is a follow-up). Everything else is `Unsupported`.
+//! process terminates it, on a program runs its uninstaller, on a service stops it (Running) or
+//! starts it (Stopped). Everything else is `Unsupported`.
 use commander_plugin_abi::glue::valid_name;
 use commander_plugin_abi::iofs::{Entry, Flag, Mount, PluginFs, PluginWrite, SharedFlag};
 use std::fmt::Write as _;
@@ -142,6 +142,8 @@ struct Service {
     name: String,
     display: String,
     status: String,
+    /// Raw dwCurrentState (1 stopped, 4 running, ...); 0 = unknown.
+    state: u32,
     start_type: String,
     binary: String,
     description: String,
@@ -299,6 +301,45 @@ fn check_killable(pid: u32) -> io::Result<()> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SvcAction {
+    Start,
+    Stop,
+}
+
+/// F8 on a service: Running stops it, Stopped starts it; anything else is mid-transition.
+fn plan_service(state: u32) -> io::Result<SvcAction> {
+    const STOPPED: u32 = 1;
+    const RUNNING: u32 = 4;
+    match state {
+        RUNNING => Ok(SvcAction::Stop),
+        STOPPED => Ok(SvcAction::Start),
+        _ => Err(unsupported(
+            "service is not Running or Stopped (pending / paused / unknown), try again shortly",
+        )),
+    }
+}
+
+/// Words and byte length of a u64-backed buffer holding at least `cap` bytes.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn buffer_len(cap: usize) -> (usize, usize) {
+    let words = cap.div_ceil(8);
+    (words, words * 8)
+}
+
+/// UTF-16LE text at `buf[start..start + len]` (len in bytes); None if out of range.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn utf16_at(buf: &[u8], start: usize, len: usize) -> Option<String> {
+    let b = buf.get(start..start.checked_add(len)?)?;
+    let w: Vec<u16> = b
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
+        .collect();
+    Some(String::from_utf16_lossy(&w))
+}
+
 fn split(path: &str) -> io::Result<(Folder, Option<&str>)> {
     let (dir, file) = match path.split_once('/') {
         Some((d, f)) => (d, Some(f)),
@@ -410,7 +451,13 @@ impl PluginFs for SysFs {
                 os::kill(p.pid)
             }
             (Folder::Programs, Some(n)) => os::uninstall(&find_program(n)?),
-            (Folder::Services, Some(_)) => Err(unsupported("services cannot be deleted")),
+            (Folder::Services, Some(n)) => {
+                let s = os::services()?
+                    .into_iter()
+                    .find(|s| s.file_name() == n)
+                    .ok_or(io::ErrorKind::NotFound)?;
+                os::service_control(&s.name, plan_service(s.state)?)
+            }
             (_, None) => Err(unsupported("read-only")),
         }
     }
@@ -424,12 +471,13 @@ impl PluginFs for SysFs {
 
 #[cfg(windows)]
 mod os {
-    use super::{Proc, Program, Service};
+    use super::{Proc, Program, Service, SvcAction};
     use std::io;
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA, ERROR_SUCCESS, HANDLE,
-        INVALID_HANDLE_VALUE,
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_DEPENDENT_SERVICES_RUNNING,
+        ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA, ERROR_SUCCESS, HANDLE, INVALID_HANDLE_VALUE,
+        UNICODE_STRING,
     };
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
@@ -444,10 +492,12 @@ mod os {
         RegGetValueW, RegOpenKeyExW,
     };
     use windows_sys::Win32::System::Services::{
-        CloseServiceHandle, ENUM_SERVICE_STATUS_PROCESSW, EnumServicesStatusExW, OpenSCManagerW,
-        OpenServiceW, QUERY_SERVICE_CONFIGW, QueryServiceConfig2W, QueryServiceConfigW,
-        SC_ENUM_PROCESS_INFO, SC_HANDLE, SC_MANAGER_ENUMERATE_SERVICE, SERVICE_CONFIG_DESCRIPTION,
-        SERVICE_DESCRIPTIONW, SERVICE_QUERY_CONFIG, SERVICE_STATE_ALL, SERVICE_WIN32,
+        CloseServiceHandle, ControlService, ENUM_SERVICE_STATUS_PROCESSW, EnumServicesStatusExW,
+        OpenSCManagerW, OpenServiceW, QUERY_SERVICE_CONFIGW, QueryServiceConfig2W,
+        QueryServiceConfigW, SC_ENUM_PROCESS_INFO, SC_HANDLE, SC_MANAGER_CONNECT,
+        SC_MANAGER_ENUMERATE_SERVICE, SERVICE_CONFIG_DESCRIPTION, SERVICE_CONTROL_STOP,
+        SERVICE_DESCRIPTIONW, SERVICE_QUERY_CONFIG, SERVICE_START, SERVICE_STATE_ALL,
+        SERVICE_STATUS, SERVICE_STOP, SERVICE_WIN32, StartServiceW,
     };
     use windows_sys::Win32::System::Threading::{
         IsProcessCritical, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -543,11 +593,58 @@ mod os {
         Ok(out)
     }
 
-    /// Fills the exe path (command line of another process needs PEB reads: not done).
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQueryInformationProcess(
+            h: HANDLE,
+            class: u32,
+            info: *mut u8,
+            len: u32,
+            ret: *mut u32,
+        ) -> i32;
+    }
+
+    /// ProcessCommandLineInformation (Windows 8.1+, needs only query-limited access).
+    /// Any failure (protected / other-session / older Windows) = None.
+    fn command_line(h: &Handle) -> Option<String> {
+        const CLASS: u32 = 60;
+        let mut cap = 1024usize;
+        while cap <= 128 * 1024 {
+            // u64 storage: the result starts with an 8-aligned UNICODE_STRING.
+            let (words, len) = super::buffer_len(cap);
+            let mut buf = vec![0u64; words];
+            let mut ret = 0u32;
+            // SAFETY: buf is writable for `len` bytes; ret is a valid out-param.
+            let st = unsafe {
+                NtQueryInformationProcess(h.0, CLASS, buf.as_mut_ptr().cast(), len as u32, &mut ret)
+            };
+            // STATUS_INFO_LENGTH_MISMATCH / BUFFER_OVERFLOW / BUFFER_TOO_SMALL: grow.
+            if matches!(st as u32, 0xC000_0004 | 0x8000_0005 | 0xC000_0023) {
+                cap = (ret as usize).max(cap * 2);
+                continue;
+            }
+            if st < 0 {
+                return None;
+            }
+            let base = buf.as_ptr() as usize;
+            // SAFETY: success: the buffer starts with an initialised UNICODE_STRING.
+            let us = unsafe { &*buf.as_ptr().cast::<UNICODE_STRING>() };
+            // SAFETY: reading the buffer we own as bytes.
+            let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), len) };
+            // The string lives inside our buffer; its pointer is absolute.
+            let start = (us.Buffer as usize).checked_sub(base)?;
+            let s = super::utf16_at(bytes, start, us.Length as usize)?;
+            return Some(s).filter(|s| !s.is_empty());
+        }
+        None
+    }
+
+    /// Fills the exe path and the command line (None when it cannot be read).
     pub fn proc_detail(mut p: Proc) -> Proc {
         let Some(h) = open_proc(p.pid, PROCESS_QUERY_LIMITED_INFORMATION) else {
             return p;
         };
+        p.cmdline = command_line(&h);
         // Grows past MAX_PATH for long paths; 32K u16 is the NT limit.
         let mut cap = 512usize;
         while cap <= 32 * 1024 {
@@ -660,6 +757,7 @@ mod os {
                     // SAFETY: as above.
                     display: unsafe { pwstr(r.lpDisplayName) },
                     status: state(r.ServiceStatusProcess.dwCurrentState).into(),
+                    state: r.ServiceStatusProcess.dwCurrentState,
                     ..Service::default()
                 });
             }
@@ -669,6 +767,54 @@ mod os {
             if count == 0 {
                 buf.resize((needed as usize).div_ceil(8) + 1, 0);
             }
+        }
+    }
+
+    /// Starts / stops a service. Access denied (not elevated) = a clear error, no self-elevation.
+    pub fn service_control(name: &str, a: SvcAction) -> io::Result<()> {
+        // SAFETY: null machine/database = local active database.
+        let m = unsafe { OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT) };
+        if m.is_null() {
+            return Err(denied(io::Error::last_os_error(), name));
+        }
+        let m = Sc(m);
+        let n = wide(name);
+        let access = match a {
+            SvcAction::Start => SERVICE_START,
+            SvcAction::Stop => SERVICE_STOP,
+        };
+        // SAFETY: m is live, n NUL-terminated.
+        let h = unsafe { OpenServiceW(m.0, n.as_ptr(), access) };
+        if h.is_null() {
+            return Err(denied(io::Error::last_os_error(), name));
+        }
+        let h = Sc(h);
+        let ok = match a {
+            // SAFETY: h is live with SERVICE_START; no arguments.
+            SvcAction::Start => unsafe { StartServiceW(h.0, 0, null()) },
+            SvcAction::Stop => {
+                // SAFETY: SERVICE_STATUS is plain data; all-zero is valid.
+                let mut st: SERVICE_STATUS = unsafe { std::mem::zeroed() };
+                // SAFETY: h is live with SERVICE_STOP; st is a valid out-param.
+                unsafe { ControlService(h.0, SERVICE_CONTROL_STOP, &mut st) }
+            }
+        };
+        match ok {
+            0 => Err(denied(io::Error::last_os_error(), name)),
+            _ => Ok(()),
+        }
+    }
+
+    fn denied(e: io::Error, name: &str) -> io::Error {
+        match e.raw_os_error().map(|c| c as u32) {
+            Some(ERROR_ACCESS_DENIED) => io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("access denied for service {name}: run Commander as administrator"),
+            ),
+            Some(ERROR_DEPENDENT_SERVICES_RUNNING) => io::Error::other(format!(
+                "cannot stop {name}: stop the dependent services first"
+            )),
+            _ => e,
         }
     }
 
@@ -907,6 +1053,9 @@ mod os {
     pub fn service_detail(s: Service) -> Service {
         s
     }
+    pub fn service_control(_: &str, _: super::SvcAction) -> io::Result<()> {
+        Err(super::unsupported("no services folder on this OS"))
+    }
     pub fn programs() -> io::Result<Vec<Program>> {
         Err(super::unsupported("no programs folder on this OS"))
     }
@@ -953,6 +1102,25 @@ mod tests {
         for n in [p.file_name(), s.file_name(), g.file_name()] {
             assert!(valid_name(&n));
         }
+    }
+
+    #[test]
+    fn service_plan_and_utf16() {
+        assert_eq!(plan_service(4).unwrap(), SvcAction::Stop);
+        assert_eq!(plan_service(1).unwrap(), SvcAction::Start);
+        for st in [0, 2, 3, 7] {
+            assert_eq!(
+                plan_service(st).unwrap_err().kind(),
+                io::ErrorKind::Unsupported
+            );
+        }
+        assert_eq!(buffer_len(1024), (128, 1024));
+        assert_eq!(buffer_len(1025), (129, 1032));
+        assert_eq!(buffer_len(0), (0, 0));
+        let b: Vec<u8> = "ab c".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(utf16_at(&b, 2, 4).as_deref(), Some("b "));
+        assert_eq!(utf16_at(&b, 0, 99), None);
+        assert_eq!(utf16_at(&b, usize::MAX, 2), None);
     }
 
     #[test]
@@ -1119,6 +1287,8 @@ mod tests {
             .read_to_string(&mut s)
             .unwrap();
         assert!(s.contains(&format!("PID:      {}", std::process::id())));
+        #[cfg(windows)]
+        assert!(!s.contains("Command:  (unavailable)"), "{s}");
         assert_eq!(
             SysFs(None).remove_file(&path).unwrap_err().kind(),
             io::ErrorKind::PermissionDenied
@@ -1138,10 +1308,7 @@ mod tests {
             .read_to_string(&mut s)
             .unwrap();
         assert!(s.contains("Start type:"));
-        assert_eq!(
-            SysFs(None).remove_file(&first).unwrap_err().kind(),
-            io::ErrorKind::Unsupported
-        );
+        // F8 on a service really stops / starts it: never exercised live.
         assert!(!list("programs").is_empty());
     }
 

@@ -1,6 +1,6 @@
 id = "system"
 name = "System (processes, services, programs)"
-version = "0.1.0"
+version = "0.2.0"
 abi = 1
 transport = "dylib"
 kinds = ["vfs"]
