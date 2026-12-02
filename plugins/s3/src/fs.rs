@@ -172,6 +172,9 @@ fn unsupported(path: &str) -> Error {
     )
 }
 
+/// Folder size asked on a profile or the profile list (a whole account of buckets).
+pub const WHOLE_ACCOUNT: &str = "s3: size a bucket or folder, not a whole account";
+
 /// One mount: `s3://` or `s3://<profile or bucket>`.
 pub struct S3 {
     /// The mount's first segment ("" for `s3://`).
@@ -354,6 +357,59 @@ impl S3 {
         checked(&b, st.remove_dir(&b, &k))
     }
 
+    /// (objects, bytes) under a folder: one ListObjectsV2 without a delimiter (paginated)
+    /// per bucket; a bucket = all of it, a profile = all its buckets. `dir/` markers not counted.
+    /// `progress(bytes so far)` after each page. The profile / bucket lists are refused with
+    /// INVALID (never UNSUPPORTED: the host would walk the whole account instead).
+    pub fn dir_size(
+        &self,
+        path: &str,
+        cancelled: &dyn Fn() -> bool,
+        progress: &dyn Fn(u64),
+    ) -> Result<(u64, u64)> {
+        match self.at(path)? {
+            At::Profiles | At::Buckets(_) => Err(invalid(WHOLE_ACCOUNT.into())),
+            At::Obj(st, b, k) => {
+                let prefix = match k.is_empty() {
+                    true => String::new(),
+                    false => format!("{k}/"),
+                };
+                checked(&b, st.sum(&b, &prefix, cancelled, progress))
+            }
+        }
+    }
+
+    /// Properties rows: an object = its HEAD (one request); a bucket / prefix = its URL (no
+    /// request for a bucket; a prefix is what a HEAD finds no object for).
+    pub fn properties(
+        &self,
+        path: &str,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<(String, String)>> {
+        let (st, b, k) = match self.at(path)? {
+            At::Obj(st, b, k) => (st, b, k),
+            _ => return Err(unsupported(path)),
+        };
+        let row = |n: &str, v: String| (n.to_owned(), v);
+        if k.is_empty() {
+            return Ok(vec![row("URL", format!("s3://{b}")), row("Bucket", b)]);
+        }
+        if cancelled() {
+            return Err(Error::new(abi::CANCELLED, "cancelled"));
+        }
+        match checked(&b, st.head_props(&b, &k))? {
+            Some(mut rows) => {
+                rows.insert(0, row("URL", format!("s3://{b}/{k}")));
+                Ok(rows)
+            }
+            None => Ok(vec![
+                row("URL", format!("s3://{b}/{k}/")),
+                row("Bucket", b),
+                row("Prefix", format!("{k}/")),
+            ]),
+        }
+    }
+
     /// Within one profile only.
     pub fn rename(&self, from: &str, to: &str, cancelled: &dyn Fn() -> bool) -> Result<()> {
         let (fs, fb, fk) = self.key(from)?;
@@ -421,6 +477,15 @@ impl Store {
                 .unwrap_or(0),
             mtime: hdr("last-modified").and_then(crate::sign::parse_http_date),
         }))
+    }
+
+    /// HEAD Object as properties rows (`None` = no such object). User metadata last.
+    fn head_props(&self, b: &str, k: &str) -> Result<Option<Vec<(String, String)>>> {
+        let resp = match self.c.send(&Req::new("HEAD", Some(b), k)) {
+            Err(e) if e.status == abi::NOT_FOUND => return Ok(None),
+            r => r?,
+        };
+        Ok(Some(object_props(b, k, resp.headers())))
     }
 
     /// File (HEAD), else dir (prefix has keys), else absent.
@@ -627,6 +692,34 @@ impl Store {
             .map(drop)
     }
 
+    /// (objects, bytes) under `prefix` ("" = the bucket): ListObjectsV2 pages without a
+    /// delimiter, `list_page_size` keys each; cancel checked between pages.
+    fn sum(
+        &self,
+        b: &str,
+        prefix: &str,
+        cancelled: &dyn Fn() -> bool,
+        progress: &dyn Fn(u64),
+    ) -> Result<(u64, u64)> {
+        let (mut n, mut bytes) = (0u64, 0u64);
+        let mut token = None;
+        loop {
+            if cancelled() {
+                return Err(Error::new(abi::CANCELLED, "cancelled"));
+            }
+            let p = self.page(b, prefix, false, token.as_deref(), None)?;
+            for o in p.files.iter().filter(|o| !o.key.ends_with('/')) {
+                n += 1;
+                bytes += o.size;
+            }
+            progress(bytes);
+            token = p.next;
+            if token.is_none() {
+                return Ok((n, bytes));
+            }
+        }
+    }
+
     /// Every object under `prefix` (no delimiter).
     fn all_keys(&self, b: &str, prefix: &str, cancelled: &dyn Fn() -> bool) -> Result<Vec<Obj>> {
         let mut keys = Vec::new();
@@ -707,6 +800,69 @@ impl Store {
         self.keep_parent(fb, fk);
         Ok(())
     }
+}
+
+/// Properties rows of a HEAD Object answer: key, size, date, ETag (multipart `-N` noted),
+/// content headers, storage class, encryption, version, restore/archive state, then every
+/// `x-amz-meta-*` as `Metadata: <name>`. Absent headers give no row (storage: STANDARD).
+fn object_props(b: &str, k: &str, h: &ureq::http::HeaderMap) -> Vec<(String, String)> {
+    let get = |n: &str| h.get(n).and_then(|v| v.to_str().ok()).map(str::to_owned);
+    let mut rows = vec![
+        ("Bucket".to_owned(), b.to_owned()),
+        ("Key".into(), k.into()),
+    ];
+    let mut add = |label: &str, v: Option<String>| {
+        if let Some(v) = v.filter(|v| !v.is_empty()) {
+            rows.push((label.to_owned(), v));
+        }
+    };
+    add("Size", get("content-length").map(|n| format!("{n} bytes")));
+    add("Last-Modified", get("last-modified"));
+    add(
+        "ETag",
+        get("etag").map(|e| match e.trim_matches('"').rsplit_once('-') {
+            Some((_, n)) if n.parse::<u32>().is_ok() => {
+                format!("{e} (multipart upload, {n} parts)")
+            }
+            _ => e,
+        }),
+    );
+    for (label, n) in [
+        ("Content-Type", "content-type"),
+        ("Content-Encoding", "content-encoding"),
+        ("Content-Disposition", "content-disposition"),
+        ("Content-Language", "content-language"),
+        ("Cache-Control", "cache-control"),
+        ("Expires", "expires"),
+    ] {
+        add(label, get(n));
+    }
+    add(
+        "Storage class",
+        Some(get("x-amz-storage-class").unwrap_or_else(|| "STANDARD".into())),
+    );
+    for (label, n) in [
+        ("Server-side encryption", "x-amz-server-side-encryption"),
+        ("KMS key id", "x-amz-server-side-encryption-aws-kms-key-id"),
+        ("Version id", "x-amz-version-id"),
+        ("Restore", "x-amz-restore"),
+        ("Archive status", "x-amz-archive-status"),
+        ("Website redirect", "x-amz-website-redirect-location"),
+    ] {
+        add(label, get(n));
+    }
+    let mut meta: Vec<_> = (h.iter())
+        .filter_map(|(n, v)| Some((n.as_str().strip_prefix("x-amz-meta-")?, v.as_bytes())))
+        .map(|(n, v)| {
+            (
+                format!("Metadata: {n}"),
+                String::from_utf8_lossy(v).into_owned(),
+            )
+        })
+        .collect();
+    meta.sort();
+    rows.extend(meta);
+    rows
 }
 
 /// Streaming listing: one S3 page (<= 1000 keys) buffered at a time.
@@ -1041,10 +1197,20 @@ mod tests {
 
     /// Starts `up` (one thread per connection); a store for it with tuning `t`.
     fn up_server(up: &Arc<Up>, t: Tuning) -> Arc<Store> {
+        let up = Arc::clone(up);
+        serve(move |m, p, body| up.answer(m, p, body), t)
+    }
+
+    /// Starts a fake server answering (status, extra header lines, body) per request (one
+    /// thread per connection); a store for it with tuning `t`.
+    fn serve(
+        answer: impl Fn(&str, &str, Vec<u8>) -> (u16, String, String) + Send + Sync + 'static,
+        t: Tuning,
+    ) -> Arc<Store> {
         use std::io::{BufRead, BufReader, Write};
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", l.local_addr().unwrap());
-        let up2 = Arc::clone(up);
+        let up2 = Arc::new(answer);
         std::thread::spawn(move || {
             for c in l.incoming().flatten() {
                 let up = Arc::clone(&up2);
@@ -1066,7 +1232,7 @@ mod tests {
                     let _ = r.read_exact(&mut body);
                     let mut it = first.split(' ');
                     let (m, p) = (it.next().unwrap_or(""), it.next().unwrap_or(""));
-                    let (code, extra, text) = up.answer(m, p, body);
+                    let (code, extra, text) = up(m, p, body);
                     let text = if m == "HEAD" { String::new() } else { text };
                     let _ = write!(
                         &c,
@@ -1681,5 +1847,184 @@ mod tests {
             abi::EXISTS
         );
         fs.rename("dev/b/f", "dev/b/g", &never).unwrap();
+    }
+
+    /// Bucket `b` of a fake ListObjectsV2 (no delimiter support needed: sizing never sends
+    /// one): keys under `prefix`, `max-keys` per page, token = start index.
+    fn fake_list(p: &str) -> String {
+        const KEYS: [(&str, u64); 5] = [
+            ("d/", 0),
+            ("d/a", 3),
+            ("d/x/b", 5),
+            ("d/x/y/c", 7),
+            ("e", 100),
+        ];
+        let q = |k: &str| {
+            let (_, query) = p.split_once('?')?;
+            let v = query
+                .split('&')
+                .find_map(|kv| kv.strip_prefix(k)?.strip_prefix('='))?;
+            Some(v.replace("%2F", "/"))
+        };
+        let prefix = q("prefix").unwrap_or_default();
+        let start: usize = q("continuation-token").map_or(0, |t| t.parse().unwrap());
+        let max: usize = q("max-keys").map_or(1000, |m| m.parse().unwrap());
+        let keys: Vec<_> = KEYS
+            .iter()
+            .filter(|(k, _)| k.starts_with(&prefix))
+            .collect();
+        let end = keys.len().min(start + max);
+        let mut x = String::from("<ListBucketResult>");
+        for (k, n) in &keys[start..end] {
+            x += &format!("<Contents><Key>{k}</Key><Size>{n}</Size></Contents>");
+        }
+        if end < keys.len() {
+            x += &format!(
+                "<IsTruncated>true</IsTruncated><NextContinuationToken>{end}</NextContinuationToken>"
+            );
+        }
+        x + "</ListBucketResult>"
+    }
+
+    /// Store on a fake bucket, `page` keys per listing; the request lines it saw.
+    fn list_server(page: u32) -> (Arc<Store>, Arc<Mutex<Vec<String>>>) {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&lines);
+        let t = Tuning {
+            page,
+            ..Tuning::default()
+        };
+        let st = serve(
+            move |m, p, _| {
+                lock(&seen).push(format!("{m} {p}"));
+                (200, String::new(), fake_list(p))
+            },
+            t,
+        );
+        (st, lines)
+    }
+
+    #[test]
+    fn dir_size_is_one_paginated_listing_without_delimiter() {
+        let never = || false;
+        let (st, lines) = list_server(2);
+        // d/: marker (not counted) + 3 objects in nested prefixes, 4 keys = 2 pages.
+        assert_eq!(st.sum("b", "d/", &never, &|_| ()).unwrap(), (3, 15));
+        {
+            let l = lock(&lines);
+            assert_eq!(l.len(), 2, "{l:?}");
+            assert!(
+                l.iter()
+                    .all(|r| r.contains("prefix=d%2F") && r.contains("max-keys=2"))
+            );
+            assert!(!l.iter().any(|r| r.contains("delimiter")), "{l:?}");
+            assert!(l[1].contains("continuation-token=2"), "{l:?}");
+        }
+        lock(&lines).clear();
+        assert_eq!(st.sum("b", "d/x/", &never, &|_| ()).unwrap(), (2, 12)); // nested: its own listing
+        assert_eq!(lock(&lines).len(), 1);
+        assert_eq!(st.sum("b", "", &never, &|_| ()).unwrap(), (4, 115)); // bucket root = all of it
+        assert_eq!(st.sum("b", "z/", &never, &|_| ()).unwrap(), (0, 0)); // empty prefix
+    }
+
+    #[test]
+    fn dir_size_cancel_stops_between_pages() {
+        let (st, lines) = list_server(1);
+        let calls = std::cell::Cell::new(0);
+        let cancel_after_first = || {
+            calls.set(calls.get() + 1);
+            calls.get() > 1
+        };
+        let e = st.sum("b", "d/", &cancel_after_first, &|_| ()).unwrap_err();
+        assert_eq!(e.status, abi::CANCELLED);
+        assert_eq!(lock(&lines).len(), 1, "no page after the cancel");
+    }
+
+    #[test]
+    fn dir_size_and_properties_by_path() {
+        let url = crate::client::mock(|m, p| match m {
+            "GET" if p == "/" => (
+                200,
+                "<ListAllMyBucketsResult><Buckets><Bucket><Name>b</Name></Bucket>\
+                 </Buckets></ListAllMyBucketsResult>"
+                    .into(),
+            ),
+            "GET" => (200, fake_list(p)),
+            _ => (404, String::new()), // HEAD: no object = a prefix
+        });
+        let conf = format!("[profile dev]\nendpoint_url = {url}\n");
+        let fs = s3("", CREDS, &conf);
+        let never = || false;
+        let seen = std::cell::RefCell::new(Vec::new());
+        let size = |p| fs.dir_size(p, &never, &|b| seen.borrow_mut().push(b));
+        assert_eq!(size("dev/b/d").unwrap(), (3, 15));
+        assert_eq!(*seen.borrow(), [15], "bytes so far after each page");
+        assert_eq!(size("dev/b").unwrap(), (4, 115)); // bucket root
+        // A profile / the profile list: a clear refusal, never UNSUPPORTED (= host walk).
+        for p in ["dev", ""] {
+            let e = size(p).unwrap_err();
+            assert_eq!((e.status, e.msg.as_str()), (abi::INVALID, WHOLE_ACCOUNT));
+        }
+        let rows = |p| fs.properties(p, &never).unwrap();
+        assert_eq!(
+            rows("dev/b/d"),
+            [
+                ("URL".to_owned(), "s3://b/d/".to_owned()),
+                ("Bucket".into(), "b".into()),
+                ("Prefix".into(), "d/".into()),
+            ]
+        );
+        assert_eq!(rows("dev/b")[0], ("URL".into(), "s3://b".into()));
+        assert_eq!(
+            fs.properties("dev", &never).unwrap_err().status,
+            abi::UNSUPPORTED
+        );
+    }
+
+    #[test]
+    fn properties_from_head_object() {
+        let st = serve(
+            |m, p, _| match (m, p) {
+                ("HEAD", "/b/k") => (
+                    200,
+                    "ETag: \"9b2cf535f27731c974343645a3985328-3\"\r\n\
+                     Last-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\n\
+                     Content-Type: text/plain\r\n\
+                     Cache-Control: no-cache\r\n\
+                     x-amz-storage-class: GLACIER\r\n\
+                     x-amz-restore: ongoing-request=\"true\"\r\n\
+                     x-amz-server-side-encryption: aws:kms\r\n\
+                     x-amz-server-side-encryption-aws-kms-key-id: arn:kms:1\r\n\
+                     x-amz-version-id: v7\r\n\
+                     x-amz-meta-owner: me\r\n\
+                     x-amz-meta-app: cmdr\r\n"
+                        .into(),
+                    String::new(),
+                ),
+                _ => (404, String::new(), String::new()),
+            },
+            Tuning::default(),
+        );
+        let rows = st.head_props("b", "k").unwrap().unwrap();
+        let get = |n: &str| rows.iter().find(|(k, _)| k == n).map(|(_, v)| v.as_str());
+        assert_eq!(get("Key"), Some("k"));
+        assert_eq!(get("Size"), Some("0 bytes"));
+        assert_eq!(
+            get("ETag"),
+            Some("\"9b2cf535f27731c974343645a3985328-3\" (multipart upload, 3 parts)")
+        );
+        assert_eq!(get("Last-Modified"), Some("Wed, 21 Oct 2015 07:28:00 GMT"));
+        assert_eq!(get("Content-Type"), Some("text/plain"));
+        assert_eq!(get("Cache-Control"), Some("no-cache"));
+        assert_eq!(get("Content-Encoding"), None);
+        assert_eq!(get("Storage class"), Some("GLACIER"));
+        assert_eq!(get("Restore"), Some("ongoing-request=\"true\""));
+        assert_eq!(get("Server-side encryption"), Some("aws:kms"));
+        assert_eq!(get("KMS key id"), Some("arn:kms:1"));
+        assert_eq!(get("Version id"), Some("v7"));
+        let n = rows.len();
+        assert_eq!(rows[n - 2], ("Metadata: app".into(), "cmdr".into()));
+        assert_eq!(rows[n - 1], ("Metadata: owner".into(), "me".into()));
+        assert_eq!(st.head_props("b", "gone").unwrap(), None);
     }
 }

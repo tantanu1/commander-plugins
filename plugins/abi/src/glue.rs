@@ -230,12 +230,37 @@ pub trait Fs: Send + Sync + Sized + 'static {
     fn public_url(&self, _path: &str) -> Option<String> {
         None
     }
+    /// (files, bytes) under dir `path`, recursive (C ABI `dir_size`, exported by
+    /// [`vtable_ext`]). `None` = not offered: the host walks `list` itself (default).
+    /// `progress(bytes so far)` may be called now and then (host job progress).
+    fn dir_size(
+        &self,
+        _path: &str,
+        _cancelled: &dyn Fn() -> bool,
+        _progress: &dyn Fn(u64),
+    ) -> Option<std::result::Result<(u64, u64), Self::Error>> {
+        None
+    }
+    /// Properties dialog rows (name, value) of `path` (C ABI `properties`, exported by
+    /// [`vtable_ext`]). `None` = not offered: the host shows its own (default).
+    fn properties(
+        &self,
+        _path: &str,
+        _cancelled: &dyn Fn() -> bool,
+    ) -> Option<std::result::Result<Props, Self::Error>> {
+        None
+    }
 }
+
+/// Properties dialog rows: (name, value) in display order.
+pub type Props = Vec<(String, String)>;
 
 thread_local! {
     static LAST: RefCell<String> = const { RefCell::new(String::new()) };
     /// Last `public_url` answer (valid until the next call on this thread).
     static URL: RefCell<String> = const { RefCell::new(String::new()) };
+    /// Last `properties` answer (valid until the next call on this thread).
+    static PROPS: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
 /// Runs `f`, mapping errors and panics to a status (+ `last_error` text).
@@ -258,6 +283,20 @@ struct JobRef(*const Job);
 unsafe impl Send for JobRef {}
 
 impl JobRef {
+    /// Host progress callback `(done, 0)`; no-op without a job / callback (or an older Job).
+    fn progress(self, done: u64) {
+        if self.0.is_null() {
+            return;
+        }
+        // SAFETY: host keeps the job alive for the call; `size` says which fields it has.
+        let j = unsafe { &*self.0 };
+        let has = j.size as usize >= core::mem::offset_of!(Job, progress) + size_of::<usize>();
+        if let Some(f) = j.progress.filter(|_| has) {
+            // SAFETY: host callback with its own ctx.
+            unsafe { f(j.ctx, done, 0) };
+        }
+    }
+
     fn cancelled(self) -> bool {
         // SAFETY: host keeps the job (and its flag) alive while we may use it.
         !self.0.is_null() && unsafe { (*self.0).cancelled() }
@@ -587,7 +626,65 @@ unsafe extern "C" fn public_url<F: Fs>(fs: Handle, p: Str, o: *mut Str) -> Statu
     })
 }
 
-/// The full vtable for `F` (every fn supported).
+unsafe extern "C" fn dir_size<F: Fs>(
+    fs: Handle,
+    p: Str,
+    job: *const Job,
+    files: *mut u64,
+    bytes: *mut u64,
+) -> Status {
+    let job = JobRef(job);
+    guard::<F>(|| {
+        job.check()?;
+        // SAFETY: host contract.
+        let (f, b) = unsafe {
+            fs_of::<F>(fs)?.dir_size(path(p)?, &|| job.cancelled(), &|b| job.progress(b))
+        }
+        .ok_or_else(|| Error::new(abi::UNSUPPORTED, "no dir size"))?
+        .map_err(Into::into)?;
+        // SAFETY: host out pointers.
+        unsafe {
+            out(files, f)?;
+            out(bytes, b)
+        }
+    })
+}
+
+/// `name<TAB>value<LF>` lines; control chars inside a name/value (tabs, newlines) become spaces.
+fn props_text(rows: &[(String, String)]) -> String {
+    let clean = |s: &str| s.replace(char::is_control, " ");
+    let line = |(k, v): &(String, String)| format!("{}\t{}\n", clean(k), clean(v));
+    rows.iter().map(line).collect()
+}
+
+unsafe extern "C" fn properties<F: Fs>(fs: Handle, p: Str, job: *const Job, o: *mut Str) -> Status {
+    let job = JobRef(job);
+    guard::<F>(|| {
+        job.check()?;
+        // SAFETY: host contract.
+        let rows = unsafe { fs_of::<F>(fs)?.properties(path(p)?, &|| job.cancelled()) }
+            .ok_or_else(|| Error::new(abi::UNSUPPORTED, "no properties"))?
+            .map_err(Into::into)?;
+        PROPS.with(|t| {
+            let mut t = t.borrow_mut();
+            *t = props_text(&rows);
+            // SAFETY: host out pointer; the text lives in the thread-local until the next call.
+            unsafe { out(o, Str::new(t.as_str())) }
+        })
+    })
+}
+
+/// [`vtable`] + the optional `dir_size` / `properties` (for an `F` that implements them).
+/// Separate so the other plugins' vtables (and behaviour) stay exactly as they were.
+pub const fn vtable_ext<F: Fs>() -> abi::Vfs {
+    abi::Vfs {
+        dir_size: Some(dir_size::<F>),
+        properties: Some(properties::<F>),
+        ..vtable::<F>()
+    }
+}
+
+/// The full vtable for `F` (every v0.0.10 fn; the optional later ones: [`vtable_ext`]).
 pub const fn vtable<F: Fs>() -> abi::Vfs {
     abi::Vfs {
         size: size_of::<abi::Vfs>() as u32,
@@ -610,6 +707,8 @@ pub const fn vtable<F: Fs>() -> abi::Vfs {
         remove_dir: Some(remove_dir::<F>),
         rename: Some(rename::<F>),
         public_url: Some(public_url::<F>),
+        dir_size: None,
+        properties: None,
     }
 }
 
@@ -644,7 +743,10 @@ impl PluginRef {
 #[macro_export]
 macro_rules! export_vfs {
     ($t:ty) => {
-        static CMDR_VFS: $crate::Vfs = $crate::glue::vtable::<$t>();
+        $crate::export_vfs!($t, $crate::glue::vtable::<$t>());
+    };
+    ($t:ty, $vfs:expr) => {
+        static CMDR_VFS: $crate::Vfs = $vfs;
         static CMDR_PLUGIN: $crate::glue::PluginRef = $crate::glue::PluginRef::new(&CMDR_VFS);
 
         /// # Safety
@@ -788,7 +890,98 @@ mod tests {
                 _ => None,
             }
         }
+        fn dir_size(
+            &self,
+            p: &str,
+            c: &dyn Fn() -> bool,
+            progress: &dyn Fn(u64),
+        ) -> Option<Result<(u64, u64)>> {
+            progress(42);
+            let f = self.files();
+            let r = match (p, c()) {
+                (_, true) => Err(Error::new(abi::CANCELLED, "cancelled")),
+                ("", _) => Ok((f.len() as u64, f.values().map(|d| d.len() as u64).sum())),
+                _ => Err(Error::new(abi::NOT_FOUND, "nf")),
+            };
+            Some(r)
+        }
+        fn properties(&self, p: &str, _: &dyn Fn() -> bool) -> Option<Result<Props>> {
+            (p == "a").then(|| {
+                Ok(vec![
+                    ("Name".into(), "a".into()),
+                    ("Odd\n".into(), "x\ty".into()),
+                ])
+            })
+        }
     }
+
+    static VX: abi::Vfs = vtable_ext::<Mem>();
+
+    #[test]
+    fn optional_dir_size_and_properties() {
+        assert!(
+            V.dir_size.is_none() && V.properties.is_none(),
+            "plain vtable: none"
+        );
+        // SAFETY: test drives the vtable exactly like the host.
+        unsafe {
+            let mut fs: Handle = core::ptr::null_mut();
+            assert_eq!(VX.open.unwrap()(s("ok"), &mut fs), abi::OK);
+            let w = VX.write_open.unwrap();
+            let mut wr: Handle = core::ptr::null_mut();
+            assert_eq!(w(fs, s("a"), 0, 3, core::ptr::null(), &mut wr), abi::OK);
+            assert_eq!(VX.write.unwrap()(wr, b"abc".as_ptr(), 3), abi::OK);
+            assert_eq!(VX.write_finish.unwrap()(wr), abi::OK);
+            let (mut files, mut bytes) = (0, 0);
+            let ds = VX.dir_size.unwrap();
+            assert_eq!(
+                ds(fs, s(""), core::ptr::null(), &mut files, &mut bytes),
+                abi::OK
+            );
+            assert_eq!((files, bytes), (1, 3));
+            assert_eq!(
+                ds(fs, s("x"), core::ptr::null(), &mut files, &mut bytes),
+                abi::NOT_FOUND
+            );
+            let job = Job {
+                size: size_of::<Job>() as u32,
+                cancel: (&raw const YES).cast(),
+                ctx: core::ptr::null_mut(),
+                progress: None,
+            };
+            assert_eq!(ds(fs, s(""), &job, &mut files, &mut bytes), abi::CANCELLED);
+            // Progress reaches the host callback (with its ctx).
+            unsafe extern "C" fn prog(ctx: *mut core::ffi::c_void, done: u64, total: u64) {
+                // SAFETY: ctx = &AtomicU64 below, alive for the call.
+                let got = unsafe { &*(ctx as *const core::sync::atomic::AtomicU64) };
+                got.store(done + total, core::sync::atomic::Ordering::Relaxed);
+            }
+            let got = core::sync::atomic::AtomicU64::new(0);
+            let job = Job {
+                size: size_of::<Job>() as u32,
+                cancel: core::ptr::null(),
+                ctx: (&raw const got).cast_mut().cast(),
+                progress: Some(prog),
+            };
+            assert_eq!(ds(fs, s(""), &job, &mut files, &mut bytes), abi::OK);
+            assert_eq!(got.load(core::sync::atomic::Ordering::Relaxed), 42);
+            let pr = VX.properties.unwrap();
+            let mut out = Str::EMPTY;
+            assert_eq!(pr(fs, s("a"), core::ptr::null(), &mut out), abi::OK);
+            assert_eq!(
+                out.as_str(),
+                Some("Name\ta\nOdd \tx y\n"),
+                "control chars -> spaces"
+            );
+            assert_eq!(
+                pr(fs, s("b"), core::ptr::null(), &mut out),
+                abi::UNSUPPORTED
+            );
+            VX.close.unwrap()(fs);
+        }
+    }
+
+    static YES: AtomicBool = AtomicBool::new(true);
 
     /// Read stream that sees the cancel flag, then the host cancels during its `read`.
     struct Flip(Cancel);

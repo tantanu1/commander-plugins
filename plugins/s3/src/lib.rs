@@ -105,9 +105,22 @@ impl glue::Fs for S3 {
     fn public_url(&self, path: &str) -> Option<String> {
         S3::public_url(self, path)
     }
+
+    fn dir_size(
+        &self,
+        path: &str,
+        cancelled: &dyn Fn() -> bool,
+        progress: &dyn Fn(u64),
+    ) -> Option<Result<(u64, u64)>> {
+        Some(S3::dir_size(self, path, cancelled, progress))
+    }
+
+    fn properties(&self, path: &str, cancelled: &dyn Fn() -> bool) -> Option<Result<glue::Props>> {
+        Some(S3::properties(self, path, cancelled))
+    }
 }
 
-commander_plugin_abi::export_vfs!(S3);
+commander_plugin_abi::export_vfs!(S3, glue::vtable_ext::<S3>());
 
 #[cfg(test)]
 mod tests {

@@ -171,6 +171,18 @@ typedef struct cmdr_vfs {
      * UTF-8 text (no control chars) valid until the next call on this thread. Any other status
      * (or NULL): the host copies its own path. */
     int32_t (*public_url)(void* fs, cmdr_str path, cmdr_str* out);
+    /* Optional (Commander >= 0.0.48; NULL / CMDR_UNSUPPORTED = the host walks the dir with
+     * list_begin itself). Files and bytes under dir `path` ("" = root), recursive, links not
+     * followed: for stores that can sum a subtree in one go (s3: one ListObjectsV2 without a
+     * delimiter). Worker thread, serial lock as usual; poll job->cancel (CMDR_CANCELLED) and
+     * call job->progress(done bytes, 0) now and then if you like. */
+    int32_t (*dir_size)(void* fs, cmdr_str path, const cmdr_job* job, uint64_t* files,
+                        uint64_t* bytes);
+    /* Optional (Commander >= 0.0.48; NULL / CMDR_UNSUPPORTED = the host shows its own name,
+     * size and date). Properties dialog (Alt+Enter, right click > Properties) of `path`: *out =
+     * UTF-8 lines "name\tvalue\n" in display order (no other control chars; the host drops bad
+     * lines), valid until the next call on this thread. Worker thread, may do I/O. */
+    int32_t (*properties)(void* fs, cmdr_str path, const cmdr_job* job, cmdr_str* out);
 } cmdr_vfs;
 
 typedef struct cmdr_plugin {

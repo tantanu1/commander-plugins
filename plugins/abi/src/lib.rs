@@ -264,6 +264,17 @@ pub type PathFn = unsafe extern "C" fn(fs: Handle, path: Str, job: *const Job) -
 pub type RenameFn = unsafe extern "C" fn(fs: Handle, from: Str, to: Str, job: *const Job) -> Status;
 /// Optional, appended: see `public_url` in the header (pure, any thread, no serial lock).
 pub type PublicUrlFn = unsafe extern "C" fn(fs: Handle, path: Str, out: *mut Str) -> Status;
+/// Optional, appended: see `dir_size` in the header (files + bytes under a dir, one call).
+pub type DirSizeFn = unsafe extern "C" fn(
+    fs: Handle,
+    path: Str,
+    job: *const Job,
+    files: *mut u64,
+    bytes: *mut u64,
+) -> Status;
+/// Optional, appended: see `properties` in the header (`name<TAB>value` lines).
+pub type PropertiesFn =
+    unsafe extern "C" fn(fs: Handle, path: Str, job: *const Job, out: *mut Str) -> Status;
 
 /// VFS vtable. `None` = unsupported. Append-only.
 #[repr(C)]
@@ -289,6 +300,8 @@ pub struct Vfs {
     pub remove_dir: Option<PathFn>,
     pub rename: Option<RenameFn>,
     pub public_url: Option<PublicUrlFn>,
+    pub dir_size: Option<DirSizeFn>,
+    pub properties: Option<PropertiesFn>,
 }
 
 #[repr(C)]
@@ -334,7 +347,9 @@ const _: () = {
     assert!(offset_of!(Vfs, open) == P);
     assert!(offset_of!(Vfs, rename) == 18 * P);
     assert!(offset_of!(Vfs, public_url) == 19 * P);
-    assert!(size_of::<Vfs>() == 20 * P);
+    assert!(offset_of!(Vfs, dir_size) == 20 * P);
+    assert!(offset_of!(Vfs, properties) == 21 * P);
+    assert!(size_of::<Vfs>() == 22 * P);
     assert!(offset_of!(Plugin, vfs) == 8);
     assert!(size_of::<Plugin>() == 8 + 4 * P);
     assert!(size_of::<Option<OpenFn>>() == P);
