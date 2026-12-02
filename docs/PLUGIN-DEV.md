@@ -5,9 +5,13 @@ manifest. The library exports **one C function** that returns a table of functio
 can write a plugin in any language that can export a C function: C, C++, Rust, Zig, Go (cgo),
 C# (NativeAOT), Pascal, Nim, ...
 
-Today plugins provide a **virtual file system** (`vfs`): a tree of folders and files that the user
+Most plugins provide a **virtual file system** (`vfs`): a tree of folders and files that the user
 browses in a panel and works with using the normal keys (F3 view, F5 copy, F6 move/rename, F7 new
-folder, F8 delete). The bundled S3, FTP/FTPS, SFTP and 7-Zip plugins are built exactly this way.
+folder, F8 delete). The official S3, FTP/FTPS, SFTP, SMB, 7-Zip, VMware, WSL, Docker, System,
+Registry and ADB plugins are built exactly this way: their source (MIT) is in
+[tantanu1/commander-plugins](https://github.com/tantanu1/commander-plugins). A plugin can also be
+a program in any language speaking JSON-RPC over stdin/stdout (`transport = "stdio"`), or a
+Windows lister plugin for F3 / Ctrl+Q (`kinds = ["wlx"]`, like Video preview).
 
 What you need, all in this repository:
 
@@ -16,11 +20,14 @@ What you need, all in this repository:
 | [sdk/include/commander_plugin.h](../sdk/include/commander_plugin.h) | The C ABI, version 1. The source of truth: read its comments. |
 | [sdk/examples/hello-c](../sdk/examples/hello-c) | A complete read-only plugin in C (about 200 lines) and a small test host. |
 | [sdk/examples/hello-rust](../sdk/examples/hello-rust) | The same idea in Rust, with no dependencies. |
+| [sdk/examples/hello-python](../sdk/examples/hello-python) | A read-write plugin in Python over the stdio transport (standard library only). |
+| [commander-plugins](https://github.com/tantanu1/commander-plugins) | Real plugins to learn from, plus `plugins/abi`, the Rust glue they share. |
 
 Contents: [Quick start](#quick-start) · [How the host uses a plugin](#how-the-host-uses-a-plugin) ·
 [The manifest](#the-manifest-plugintoml) · [The C ABI](#the-c-abi-version-1) ·
+[Optional functions and compatibility](#optional-functions-and-compatibility) ·
 [Other languages](#other-languages) · [Testing](#testing) · [Packaging and shipping](#packaging-and-shipping) ·
-[Limits](#current-limits)
+[Versions and the registry](#versions-and-the-registry) · [Limits](#current-limits)
 
 ## Quick start
 
@@ -45,7 +52,8 @@ cc -I ../../include test_host.c -ldl -o test_host && ./test_host ./libhello.so h
 ```
 
 Install it: copy the library and `plugin.toml` into a folder named after the plugin id inside your
-plugin folder, then restart Commander.
+plugin folder, then restart Commander (or zip that folder and drag the zip onto a panel: installed
+at once, no restart).
 
 | OS | Your plugin folder |
 |---|---|
@@ -94,10 +102,11 @@ appears in a path.
 ```toml
 id = "hello"                 # required, [a-z0-9-]{1,32}, unique
 name = "Hello (C example)"   # required, shown in Options > Plugins
+# description = "One line"   # optional (v0.0.47+): the row text in Options > Plugins
 version = "0.1.0"            # required, your plugin's version
 abi = 1                      # required, must match the host's CMDR_ABI
-transport = "dylib"          # required, the only transport today
-kinds = ["vfs"]              # required
+transport = "dylib"          # required: "dylib" (C ABI) or "stdio" (JSON-RPC program, v0.0.19+)
+kinds = ["vfs"]              # required: "vfs", or "wlx" for a Windows lister plugin (v0.0.49+)
 threading = "serial"         # optional: "serial" (default) or "concurrent"
 
 [entry]                      # library file per OS, relative to this folder
@@ -108,7 +117,17 @@ macos = "libhello.dylib"
 [vfs]
 scheme = "hello"             # mounts hello://...   ([a-z][a-z0-9+.-]+, at least 2 chars)
 # extensions = ["rar", "iso"]  # optional: open files with these extensions (archive plugins)
+# remove_is_action = true      # v0.0.37+: remove_file is an action (kill a process, uninstall), not
+                               # a delete: the host never moves files out and refuses F8 on a folder.
+                               # Return NULL from cmdr_plugin_entry when host->flags lacks
+                               # CMDR_HOST_REMOVE_IS_ACTION (older hosts ignore the key).
+# dot_files_hidden = true      # v0.0.37+: names starting with "." count as hidden files
 ```
+
+A stdio plugin names a program instead of a library:
+`[entry] command = ["python3", "plugin.py"]` (argv, no shell, run in the plugin folder);
+`windows_command` / `linux_command` / `macos_command` win on that OS. See
+[hello-python](../sdk/examples/hello-python) and [Other languages](#other-languages).
 
 From **v0.0.9** unknown manifest keys (top level or in any section) are ignored and listed as a
 warning in **Options > Plugins**, so a typo is still visible. Older hosts (v0.0.8 and before) are
@@ -122,7 +141,34 @@ root = "s3://"     # where a click goes; must start with "<vfs.scheme>://"
 ```
 A plugin that uses `[drive]` needs Commander v0.0.9 or newer.
 
-Keep your own settings in your own config file, not in the manifest. An `[entry]` path may point
+**Lister plugins** (`kinds = ["wlx"]`, Commander v0.0.49+, Windows x64 / ARM64): the `[entry]`
+library is a classic lister DLL (`ListLoad(W)`, `ListLoadNext(W)`, `ListCloseWindow`,
+`ListGetDetectString`, optional `ListSetDefaultParams`). Commander shows it in the Lister (F3) and
+in quick view (Ctrl+Q) for files its detect string matches; no `[vfs]` section. Older hosts reject
+the unknown kind, so it never loads where it can't work. Example: the Video preview (libVLC)
+plugin in commander-plugins.
+
+**Settings page** (`[settings]`, Commander v0.0.39+): Options > Plugins > Settings shows a form
+generated from your manifest and writes your own TOML file next to Commander's `config.toml`. No
+ABI call: read the file yourself, ideally when a job starts, so edits apply without a restart.
+```toml
+[settings]
+file = "hello.toml"             # <id>.toml or <id>.<name>.toml; never a path or a Commander file
+env = "COMMANDER_HELLO_CONFIG"  # optional (COMMANDER_* only): when set, that path is used instead
+[[settings.items]]
+key = "parallel"                # [A-Za-z0-9_-]{1,64}
+type = "int"                    # bool | int | float | string | choice (values = ["a", "b"])
+label = "Parallel requests"     # default: the key
+help = "Tooltip text"           # optional
+group = "Transfers"             # optional heading; section = "net" puts the key in a TOML table
+min = 1                         # int / float, optional
+max = 32
+default = 8                     # required for int / float
+```
+A bad item is skipped and listed as a manifest warning. There is no secret type: never put
+passwords in a settings file.
+
+Keep your other settings in your own config file, not in the manifest. An `[entry]` path may point
 into a sibling folder: the bundled FTPS plugin is a manifest-only folder whose entry is
 `../ftp/commander_ftp.dll`, so one library serves two schemes.
 
@@ -173,8 +219,10 @@ writer).
 
 Return `CMDR_OK` (0) or a status: `CMDR_NOT_FOUND`, `CMDR_DENIED`, `CMDR_EXISTS`, `CMDR_IO`,
 `CMDR_CANCELLED`, `CMDR_UNSUPPORTED`, `CMDR_INVALID`, `CMDR_INTERNAL`, `CMDR_AUTH` (credentials
-missing or rejected), `CMDR_NOT_EMPTY`, `CMDR_AUTH_EXPIRED` (11, v0.0.9). Unknown values are
-treated as `CMDR_INTERNAL`, so hosts older than v0.0.9 show `CMDR_AUTH_EXPIRED` as a plain error. Put a
+missing or rejected), `CMDR_NOT_EMPTY`, `CMDR_AUTH_EXPIRED` (11, v0.0.9), `CMDR_NEED_PASSPHRASE`
+(12: a key file or account needs a passphrase; the host asks and calls `open` again with
+`mount + "\n" + passphrase`). Unknown values are treated as `CMDR_INTERNAL`, so older hosts show
+the newer codes as a plain error. Put a
 human-readable reason where `last_error()` will find it, **per calling thread** (a thread-local
 variable). Never put secrets in error text.
 
@@ -238,6 +286,24 @@ A C++ exception or Rust panic must not escape an exported function: catch it and
 `CMDR_INTERNAL`. (In Rust, a panic inside an `extern "C"` function aborts the whole program, so
 the user loses Commander.)
 
+## Optional functions and compatibility
+
+The ABI grows only by **appending**: every struct starts with `uint32_t size`, new function
+pointers go at the end of `cmdr_vfs`, and each side reads a field only if the other side's `size`
+covers it. So an old plugin works in a new Commander (the newer slots count as `NULL`) and a new
+plugin works in an old Commander (it simply never calls the newer slots). `CMDR_ABI` changes only
+for a breaking change. All of these are optional: leave them `NULL` and the host does the work.
+
+| Function | Since | What the host uses it for |
+|---|---|---|
+| `public_url(fs, path, *out)` | v0.0.10 | The text "copy path" puts on the clipboard (s3 turns `s3://<profile>/bucket/key` into `s3://bucket/key`). Pure, no I/O, any thread, **without the serial lock**: must be thread-safe. |
+| `dir_size(fs, path, job, *files, *bytes)` | v0.0.48 | Folder size (Space, Ctrl+Shift+L) in one call, for stores that can sum a subtree. `NULL` / `CMDR_UNSUPPORTED` = the host walks the folder with `list_begin`. |
+| `properties(fs, path, job, *out)` | v0.0.48 | Rows of the Properties dialog (Alt+Enter): UTF-8 `name\tvalue\n` lines. `NULL` = the host shows name, size and date. |
+
+`cmdr_host` grows the same way: `host->flags` (v0.0.37) exists only if
+`host->size >= offsetof(cmdr_host, flags) + sizeof(uint64_t)`; otherwise treat it as 0. The
+header comments are the reference for every rule.
+
 ## Other languages
 
 - **C++:** include the header as-is (it has `extern "C"`), catch all exceptions at the boundary.
@@ -250,6 +316,15 @@ the user loses Commander.)
   point. Keep Go pointers out of what you hand to the host (allocate returned names with `C.malloc`
   or keep them in C memory).
 - **C#:** NativeAOT with `[UnmanagedCallersOnly(EntryPoint = "cmdr_plugin_entry")]`.
+
+- **Anything else (Python, JavaScript, shell, ...):** use the stdio transport. The plugin is a
+  program speaking JSON-RPC 2.0 on stdin/stdout, one message per line (stderr goes to
+  `<plugin folder>/.logs/<id>.log`). Methods: `initialize`, `vfs.open`, `vfs.list` (entries
+  streamed as `$/entries` notifications), `vfs.stat`, `vfs.read_open` / `vfs.read` (base64),
+  `vfs.write_open` / `vfs.write` / `vfs.write_finish`, `vfs.mkdir`, `vfs.remove_file`,
+  `vfs.remove_dir`, `vfs.rename`; error codes are the C ABI statuses. A crash or a hang (30 s
+  without an answer or progress) fails only that call and the program is restarted: the app never
+  goes down. [hello-python](../sdk/examples/hello-python) is a complete example (about 250 lines).
 
 Whatever the language: `size` fields first, `NULL` for unsupported functions, UTF-8 `{ptr,len}`
 strings, and the library file names must match the manifest's `[entry]`.
@@ -295,10 +370,11 @@ hello/
 - Build one library per target you support: Windows x64 and ARM64, Linux x64, macOS Apple
   Silicon and Intel. Name your downloads after the target, as the official releases do
   (`hello-0.1.0-x86_64-pc-windows-msvc.zip`).
-- Users unzip the folder into their plugin folder
-  ([INSTALL-PLUGINS.md](INSTALL-PLUGINS.md) explains where) and restart Commander.
-- The manifest's `abi` must match the user's Commander. Bump `version` in `plugin.toml` with every
-  release so users can see which one they have in Options > Plugins.
+- Zip the plugin folder (`hello/plugin.toml` + library). Users **drag the zip onto a Commander
+  panel** (or Options > Plugins > Install from file) and press Install: it is checked and loaded
+  at once, no restart. Unzipping into the plugin folder
+  ([INSTALL-PLUGINS.md](INSTALL-PLUGINS.md) explains where) and restarting works too.
+- The manifest's `abi` must match the user's Commander.
 - Linux: build on an old distribution (or with the oldest glibc you support) so the library loads
   on newer ones. macOS: libraries downloaded with a browser get quarantined; tell users to run
   `xattr -dr com.apple.quarantine <plugin folder>`, or sign and notarize the library.
@@ -306,11 +382,26 @@ hello/
   do: in a separate config file next to Commander's (`ftp.toml`, `sftp.toml`) or reuse an existing
   standard (`~/.aws/credentials`, ssh-agent).
 
+## Versions and the registry
+
+- Bump `version` in `plugin.toml` with **every** change you ship, so users see which one they have
+  in Options > Plugins and the registry can offer the update. The official plugins bump the patch
+  number (0.4.0 -> 0.4.1) for features and fixes alike.
+- If you use a newer optional function or manifest key, say in your docs which Commander version
+  it needs (the "since" versions above).
+- **Listing your plugin:** Options > Plugins > Browse registry reads the signed index at
+  [tantanu1.github.io/commander-plugin-registry/index.toml](https://tantanu1.github.io/commander-plugin-registry/index.toml).
+  Open a pull request at
+  [tantanu1/commander-plugin-registry](https://github.com/tantanu1/commander-plugin-registry) adding
+  `plugins/<id>.toml` (versions, per-target zip URLs, sha256, size; `official = false`) and
+  `plugins/<id>.md` (what it does, setup, usage, limits). CI checks every zip; community plugins
+  are shown with a "not reviewed" warning.
+
 ## Current limits
 
-- Only the `vfs` kind and the `dylib` transport exist today. Viewer, custom column and command
-  plugins are reserved in the ABI (`viewer`, `columns`, `commands`) for later versions.
-- There is no way yet for a plugin to ask the user for a secret, except the archive password
-  prompt described above.
+- Kinds today: `vfs` (all OSes) and `wlx` (Windows lister DLLs). Viewer, custom column and command
+  plugins are reserved in the C ABI (`viewer`, `columns`, `commands`) for later versions.
+- A plugin asks the user for a secret only through the host prompts described above
+  (`CMDR_AUTH` password, `CMDR_NEED_PASSPHRASE`); there is no general dialog API yet.
 - Plugins are not sandboxed: they run with the user's rights, like plugins of other file managers. Only
   install plugins you trust.
