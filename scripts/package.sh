@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Release packaging of the plugins repo (.github/workflows/release.yml). Source of truth:
 # packaging/plugins-repo/package.sh in the Commander repo (tools/export_plugins.sh copies it).
-# From the repo root, after `cargo build --release --locked --target <target>`:
-#   bash scripts/package.sh <target> <version> <out dir>
+# From the repo root, after `cargo build --release --locked --target <target>` (and, for Windows
+# targets, `bash scripts/fetch-libvlc.sh <target> <dir>`: the videopreview plugin bundles libVLC):
+#   LIBVLC_DIR=<dir> bash scripts/package.sh <target> <version> <out dir>
 # Writes to <out dir>:
 #   (only plugins whose plugin.toml has a library for <target>'s OS)
 #   <id>-<plugin version>-<target>.zip      ONE plugin: <id>/{plugin.toml, library, README.md};
@@ -14,7 +15,7 @@
 # plain unzip into the user plugin folder expect: one `<id>/plugin.toml` folder per plugin.
 set -euo pipefail
 t=${1:?usage: package.sh <target> <version> <out dir>} v=${2:?version} out=${3:?out dir}
-PLUGINS="s3 ftp ftps sftp smb sevenzip vmware wsl docker sys reg adb" # folders under plugins/ (abi: shared crate)
+PLUGINS="s3 ftp ftps sftp smb sevenzip vmware wsl docker sys reg adb videopreview" # folders under plugins/ (abi: shared crate)
 libs=${CARGO_TARGET_DIR:-target}/$t/release
 case $t in *windows*) os=windows ;; *apple*) os=macos ;; *) os=linux ;; esac
 mkdir -p "$out"
@@ -53,6 +54,13 @@ stage() {
     */*) echo "$m: unsupported library path $lib" >&2; return 1 ;;
     *) cp "$libs/$lib" "$2/$id/" ;;
   esac
+  if [ "$id" = videopreview ]; then
+    # Bundled libVLC (LGPL-2.1+, separate replaceable DLLs) from scripts/fetch-libvlc.sh,
+    # with its license text, notice (source offer) and per-module license table.
+    [ -f "${LIBVLC_DIR:-}/libvlc/libvlc.dll" ] || { echo "videopreview: set LIBVLC_DIR (scripts/fetch-libvlc.sh)" >&2; return 1; }
+    cp -R "$LIBVLC_DIR/libvlc" "$2/$id/"
+    cp plugins/videopreview/COPYING.LIB plugins/videopreview/NOTICE.txt plugins/videopreview/LIBVLC-LICENSES.md "$2/$id/"
+  fi
 }
 
 # pack <dir> <zip>: guide + license files, then zip the contents of <dir> ('/'-separated relative names).

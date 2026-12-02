@@ -1,0 +1,60 @@
+Video preview (libVLC) - third-party notice
+
+This plugin's release zip contains libVLC 3.0.24 from the VideoLAN project
+(https://www.videolan.org/vlc/libvlc.html), unmodified, as separate DLL files in the
+libvlc\ folder: libvlc.dll, libvlccore.dll and the modules listed in LIBVLC-LICENSES.md.
+They are the files of the official VLC 3.0.24 Windows zip
+(https://download.videolan.org/pub/videolan/vlc/3.0.24/win64/vlc-3.0.24-win64.zip,
+arm64: .../3.0.24/winarm64/vlc-3.0.24-winarm64.zip), checked against VideoLAN's published
+SHA-256. The plugin loads them at run time: you may replace them with your own build of
+libVLC 3.x (same CPU, same file layout), or delete the libvlc folder to use an installed
+VLC media player instead.
+
+libVLC and every bundled module are licensed under the GNU Lesser General Public License,
+version 2.1 or (at your option) any later version (full text: COPYING.LIB). Copyright (C)
+the VideoLAN team and the authors of each library below.
+
+The bundled DLLs contain these libraries, statically linked by VideoLAN's build (versions
+from VLC 3.0.24's contrib/src). FFmpeg is built without --enable-gpl / --enable-version3 /
+--enable-nonfree (LGPL configuration).
+
+  Library                                     Version  License              Source asset
+  VLC (libvlc, libvlccore, modules)           3.0.24   LGPL-2.1-or-later    videopreview-src-vlc-3.0.24.tar.xz
+  FFmpeg (libavcodec, libavutil, libswscale)  8.1.2    LGPL-2.1-or-later    videopreview-src-ffmpeg-8.1.2.tar.xz
+  libebml                                     1.4.6    LGPL-2.1-or-later    videopreview-src-libebml-1.4.6.tar.xz
+  libmatroska                                 1.7.2    LGPL-2.1-or-later    videopreview-src-libmatroska-1.7.2.tar.xz
+  libdvbpsi                                   1.3.3    LGPL-2.1-or-later    videopreview-src-libdvbpsi-1.3.3.tar.bz2
+  mpg123                                      1.33.6   LGPL-2.1             videopreview-src-mpg123-1.33.6.tar.bz2
+  libgcrypt                                   1.12.2   LGPL-2.1-or-later    videopreview-src-libgcrypt-1.12.2.tar.bz2
+  libgpg-error                                1.61     LGPL-2.1-or-later    videopreview-src-libgpg-error-1.61.tar.bz2
+  libiconv                                    1.17     LGPL-2.1-or-later    videopreview-src-libiconv-1.17.tar.gz
+  gettext (libintl)                           0.26     LGPL-2.1-or-later    videopreview-src-gettext-0.26.tar.xz
+  zlib                                        1.3.2    Zlib                 videopreview-src-zlib-1.3.2.tar.xz
+  libogg                                      1.3.6    BSD-3-Clause         videopreview-src-libogg-1.3.6.tar.xz
+  libvorbis                                   1.3.7    BSD-3-Clause         videopreview-src-libvorbis-1.3.7.tar.xz
+  FLAC                                        1.4.2    BSD-3-Clause         videopreview-src-flac-1.4.2.tar.xz
+  Opus                                        1.6.1    BSD-3-Clause         videopreview-src-opus-1.6.1.tar.gz
+  SpeexDSP                                    1.2.1    BSD-3-Clause         videopreview-src-speexdsp-1.2.1.tar.gz
+  libgsm                                      1.0.13   TU Berlin (permissive) videopreview-src-libgsm_1.0.13.tar.gz
+  OpenJPEG                                    2.5.4    BSD-2-Clause         videopreview-src-openjpeg-2.5.4.tar.gz
+
+The toolchain runtimes linked in by VideoLAN's MinGW-w64 build (mingw-w64 CRT and
+winpthreads, libgcc / libstdc++ under the GCC Runtime Library Exception) are permissively
+licensed.
+
+Source code: every "Source asset" above is attached to the same GitHub release as this zip
+(https://github.com/tantanu1/commander-plugins/releases), byte for byte the upstream tarball
+VLC 3.0.24 builds from (hashes pinned in plugins/videopreview/libvlc-sources.txt of the
+plugins repo). VideoLAN's patches and build scripts for those libraries are inside
+vlc-3.0.24.tar.xz (contrib/src). The same files are at
+https://download.videolan.org/pub/videolan/vlc/3.0.24/ and
+https://downloads.videolan.org/pub/contrib/.
+
+Written offer: for at least three years from the date you received this plugin, the plugin
+authors will give anyone who asks a copy of the complete corresponding source code of all
+the libraries above, on a medium customarily used for software interchange, for no more
+than the cost of physically performing the distribution. Ask through
+https://github.com/tantanu1/commander-plugins/issues.
+
+VLC and VideoLAN are trademarks of VideoLAN. This plugin is not made, endorsed or supported
+by VideoLAN.

@@ -21,6 +21,7 @@ or special file system shows up as a normal panel (copy, move, view, edit, delet
 | System | [plugins/sys](plugins/sys) | Processes, services, installed programs as `sys://` (F8 terminates / uninstalls) |
 | Registry | [plugins/reg](plugins/reg) | The Windows Registry as folders and text values, `reg://` (Windows only) |
 | Android (ADB) | [plugins/adb](plugins/adb) | Files on Android devices over adb as `adb://` |
+| Video preview (libVLC) | [plugins/videopreview](plugins/videopreview) | Videos and audio in the Lister (F3) and quick view (Ctrl+Q); bundles libVLC (LGPL-2.1+) from VideoLAN (Windows only) |
 
 [plugins/abi](plugins/abi) is the shared Rust crate (`commander_plugin_abi`): the ABI types and
 glue the Rust plugins use. [sdk/](sdk) has examples in C, Rust and Python; the plugin
@@ -50,7 +51,7 @@ repo. Per target (`x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`,
 `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-apple-darwin`):
 
 - `<id>-<plugin version>-<target>.zip`: one plugin (`ftps` also holds `ftp`, whose library it uses;
-  `wsl` and `registry` are built for Windows only).
+  `wsl`, `registry` and `videopreview` are built for Windows only; the `videopreview` zip holds libVLC's DLLs).
 - `commander-plugins-<version>-<target>.zip`: all plugins.
 
 In Commander: Options > Plugins > Browse registry, or drop a zip on a panel. Details:

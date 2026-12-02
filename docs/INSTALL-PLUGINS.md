@@ -1,12 +1,13 @@
-# Installing plugins (S3, FTP/FTPS, SFTP, SMB, 7-Zip, VMware VMs, WSL, Docker, System, Registry, ADB)
+# Installing plugins (S3, FTP/FTPS, SFTP, SMB, 7-Zip, VMware VMs, WSL, Docker, System, Registry, ADB, Video preview)
 
 Commander has these plugins: **S3** (`s3://`, Amazon S3 and S3-compatible storage),
 **FTP** (`ftp://`), **FTPS** (`ftps://`, explicit TLS), **SFTP** (`sftp://`), **SMB** (`smb://`,
 Windows shares), **VMware VMs** (`vmware://`, files inside running VMware VMs), **7-Zip**
 (`sevenzip`: RAR/ISO/CAB/... and encrypted archives; needs 7-Zip itself installed: 7-zip.org,
 or `7zz` / `7z` on PATH), **WSL** (`wsl://`, Windows only), **Docker** (`docker://`), **System**
-(`sys://`: processes, services, installed programs), **Registry** (`reg://`, Windows only) and
-**Android** (`adb://`). Developer guide (writing your own):
+(`sys://`: processes, services, installed programs), **Registry** (`reg://`, Windows only),
+**Android** (`adb://`) and **Video preview (libVLC)** (videos and audio in F3 / Ctrl+Q, Windows
+only; libVLC is bundled, no VLC install needed). Developer guide (writing your own):
 [PLUGIN-DEV.md](PLUGIN-DEV.md).
 
 The installers (`.msi`, `.deb`, `.rpm`, `.AppImage`, `.dmg`) contain **only the app**. Plugins are a
@@ -46,6 +47,7 @@ page instead.
 | System | The `sys` drive or type `sys://` (processes, services, programs; F8 terminates / uninstalls) |
 | Registry (Windows) | The `reg` drive or type `reg://` (hives; values as text) |
 | Android | The `adb` drive or type `adb://` (connected devices; needs `adb`) |
+| Video preview (Windows) | F3 or Ctrl+Q on a video / audio file (mp4, mkv, webm, mp3, ...): plays it with play/pause, seek and volume |
 
 **Configuration > Options > Plugins** shows which plugins loaded.
 
@@ -82,7 +84,7 @@ program's folder are shown as built in and can't be uninstalled there.
 2. Unzip it into your user plugin folder, so you get `plugins/<id>/plugin.toml` (all plugins:
    `plugins/s3/...`, `plugins/ftp/...`, `plugins/ftps/...`, `plugins/sftp/...`, `plugins/smb/...`,
    `plugins/sevenzip/...`, `plugins/vmware-vms-disk/...`, `plugins/wsl/...`, `plugins/docker/...`,
-   `plugins/system/...`, `plugins/registry/...`, `plugins/adb/...`):
+   `plugins/system/...`, `plugins/registry/...`, `plugins/adb/...`, `plugins/videopreview/...`):
    - Windows: `%APPDATA%\commander\plugins` (`C:\Users\<you>\AppData\Roaming\commander\plugins`).
      PowerShell: `Expand-Archive <zip> "$env:APPDATA\commander\plugins" -Force`
    - Linux / macOS: `~/.config/commander/plugins` (`$XDG_CONFIG_HOME/commander/plugins` if set).
@@ -326,6 +328,17 @@ works like a folder; details in each plugin's `README.md`.
 - **Registry** (Windows): `reg://` lists the hives; values are text files (`#reg:<type>` first
   line). F8 deletes values and empty keys only; F6 out of it is refused. Needs Commander 0.0.37+.
 - **Android**: `adb://` lists connected devices (`adb` on PATH or in the Android SDK).
+
+## Video preview (libVLC)
+
+Windows only (x64, arm64), Commander 0.0.49+. F3 (Lister) or Ctrl+Q (quick view) on a video or
+audio file plays it in place: play/pause (Space), seek (Left / Right, 5 s), volume (Up / Down),
+mute (M). The zip holds libVLC 3.0.24 from VideoLAN in `videopreview/libvlc/` (LGPL-2.1+, separate DLLs;
+NOTICE.txt lists the libraries; their source is attached to the same release as
+`videopreview-src-*`), so VLC need not be installed. Without that folder the
+plugin uses the "libVLC folder" setting, else an installed 64-bit VLC media player 3.x.
+Settings (autoplay, sound off at first in quick view / Lister): Options > Plugins > Video preview
+> Settings. Details: the plugin's `README.md`.
 
 ## 7-Zip (RAR, ISO, CAB, encrypted archives, ...)
 

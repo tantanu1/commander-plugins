@@ -1,0 +1,41 @@
+# Windows only (x64 + arm64): no linux/macos library (scripts/package.sh skips it there).
+# A TC lister plugin (WLX exports) hosted by Commander 0.0.49+ in the Lister (F3) and quick
+# view (Ctrl+Q). The release zip bundles libVLC (LGPL-2.1+) in libvlc\ (see LIBVLC-LICENSES.md).
+id = "videopreview"
+name = "Video preview (libVLC)"
+description = "Plays videos and audio in the Lister (F3) and quick view (Ctrl+Q) with libVLC from VideoLAN, with play/pause, seek and volume."
+version = "0.1.0"
+abi = 1
+transport = "dylib"
+kinds = ["wlx"]
+[entry]
+windows = "commander_videopreview.dll"
+
+[settings]
+file = "videopreview.toml"
+env = "COMMANDER_VIDEOPREVIEW_CONFIG"
+
+[[settings.items]]
+key = "autoplay"
+type = "bool"
+label = "Start playing when a file opens"
+default = true
+
+[[settings.items]]
+key = "start_muted_quickview"
+type = "bool"
+label = "Sound off at first in the quick view (Ctrl+Q)"
+default = true
+
+[[settings.items]]
+key = "start_muted_lister"
+type = "bool"
+label = "Sound off at first in the Lister (F3)"
+default = false
+
+[[settings.items]]
+key = "vlc_dir"
+type = "string"
+label = "libVLC folder (optional)"
+default = ""
+help = "An absolute folder path holding libvlc.dll, libvlccore.dll and plugins\\ (64-bit, VLC 3.x). Used when the bundled libVLC is missing; empty = an installed VLC media player (registry, then Program Files). Applies after a restart."

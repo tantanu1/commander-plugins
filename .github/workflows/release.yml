@@ -11,9 +11,13 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing tag to release, e.g. v0.0.33"
+        description: "Existing tag to release, e.g. v0.0.33 (dry run: a tag or a branch, e.g. main)"
         required: true
         type: string
+      dry_run:
+        description: "Build, package and fetch the libVLC sources only: no release (pre-release check)"
+        type: boolean
+        default: false
 permissions: {}
 concurrency: { group: "release-${{ inputs.tag || github.ref_name }}", cancel-in-progress: false }
 env:
@@ -36,10 +40,11 @@ jobs:
       - name: check tag
         shell: bash
         run: |
+          if [ "${{ inputs.dry_run }}" = true ]; then exit 0; fi # a dry run may build a branch
           if ! [[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then echo "::error::tag must be vX.Y.Z, not '$TAG'"; exit 1; fi
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: refs/tags/${{ env.TAG }}
+          ref: ${{ inputs.dry_run && env.TAG || format('refs/tags/{0}', env.TAG) }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with: { targets: "${{ matrix.target }}" }
@@ -50,11 +55,13 @@ jobs:
         env: { TARGET: "${{ matrix.target }}" }
         run: |
           set -euxo pipefail
-          v=${TAG#v}
           ws=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "${{ inputs.dry_run }}" = true ]; then v=$ws; else v=${TAG#v}; fi
           if [ "$ws" != "$v" ]; then echo "::error::tag $TAG, but Cargo.toml says version $ws"; exit 1; fi
           cargo build --release --locked --target "$TARGET"
-          bash scripts/package.sh "$TARGET" "$v" dist
+          # videopreview plugin: the official VLC zip (pinned version + SHA-256), allowlisted LGPL files.
+          bash scripts/fetch-libvlc.sh "$TARGET" libvlc-dist
+          LIBVLC_DIR=libvlc-dist bash scripts/package.sh "$TARGET" "$v" dist
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: "plugins-${{ matrix.target }}"
@@ -67,9 +74,18 @@ jobs:
     runs-on: ubuntu-latest
     permissions: { contents: write }
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.dry_run && env.TAG || format('refs/tags/{0}', env.TAG) }}
+          persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with: { path: dist, merge-multiple: true }
+      # LGPL: the complete corresponding source of the libVLC in the videopreview zips (VLC
+      # + every contrib library linked into a bundled DLL), pinned hashes, as release assets.
+      - name: libVLC sources
+        run: bash scripts/fetch-libvlc-sources.sh dist
       - name: publish
+        if: ${{ !inputs.dry_run }}
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -80,6 +96,7 @@ jobs:
 
           - One plugin: <id>-<plugin version>-<target>.zip (ftps brings ftp, whose library it uses).
           - All plugins: commander-plugins-${TAG#v}-<target>.zip.
+          - videopreview-src-*: source code of the libVLC (LGPL-2.1+) bundled in the videopreview zips (see its NOTICE.txt).
 
           Install: drag the zip onto a Commander panel and confirm (or Configuration > Options > Plugins > Install from file, or Browse registry). Or unzip it into your user plugin folder (%APPDATA%\\commander\\plugins on Windows, ~/.config/commander/plugins on Linux/macOS) and restart. Guide: INSTALL-PLUGINS.md (in every zip).
           Targets: x86_64/aarch64-pc-windows-msvc, x86_64-unknown-linux-gnu, aarch64/x86_64-apple-darwin."
@@ -87,10 +104,10 @@ jobs:
           # New tag: create the release. Existing DRAFT: upload only the missing assets.
           # Existing published release: refuse (make a new tag instead).
           if ! draft=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null); then
-            gh release create "$TAG" dist/*.zip --verify-tag --title "Commander plugins $TAG" --notes "$notes"
+            gh release create "$TAG" dist/* --verify-tag --title "Commander plugins $TAG" --notes "$notes"
           elif [ "$draft" = true ]; then
             have=$(gh release view "$TAG" --json assets --jq '.assets[].name')
-            for f in dist/*.zip; do
+            for f in dist/*; do
               if grep -qxF "$(basename "$f")" <<<"$have"; then echo "kept $(basename "$f")"
               else gh release upload "$TAG" "$f"; fi
             done
@@ -104,6 +121,7 @@ jobs:
       # (fine-grained, tantanu1/commander-plugin-registry only, Actions: read and write);
       # without it this step does nothing. New plugin ids still need the owner's manual run.
       - name: start the registry sync (optional)
+        if: ${{ !inputs.dry_run }}
         env:
           TOKEN: ${{ secrets.REGISTRY_SYNC_TOKEN }}
         run: |
