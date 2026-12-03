@@ -65,9 +65,10 @@ fn config_profile(section: &str) -> Option<&str> {
     }
 }
 
-/// A name the host can show as a dir and the CLI takes as `--profile` (never an option).
+/// A name the host can show as a dir and the CLI takes as `--profile` (never an option), and
+/// never the `<New connection>` pseudo dir.
 fn usable_name(p: &str) -> bool {
-    crate::fs::valid_name(p) && !p.starts_with('-')
+    crate::fs::valid_name(p) && !p.starts_with('-') && p != crate::fs::NEW_CONNECTION
 }
 
 /// How a profile gets its credentials.
@@ -513,6 +514,7 @@ mod tests {
         assert_eq!(config_profile("sso-session corp"), None);
         assert!(!usable_name("a/b") && !usable_name("-x") && usable_name("dev.1"));
         assert!(!usable_name(".") && !usable_name(".."));
+        assert!(!usable_name(crate::fs::NEW_CONNECTION));
     }
 
     #[test]
@@ -638,6 +640,21 @@ mod tests {
         );
         let x = Expired::parse(&expired_error("k", Vec::new(), "").msg);
         assert!(x.msg.ends_with("renew them in ~/.aws/credentials.") && x.install.is_none());
+    }
+
+    #[test]
+    fn new_connection_form_profile() {
+        // What Commander's New connection form appends (core/src/plugin/s3.rs).
+        let a = Aws::fixture(
+            "[m]\naws_access_key_id = AK\naws_secret_access_key = SK\n",
+            "[profile m]\nregion = us-east-1\nendpoint_url = http://h:9000\n\
+             s3 =\n    addressing_style = path\n",
+        );
+        assert_eq!(a.profiles(), ["m"]);
+        let c = a.config("m", &no_cli).unwrap();
+        assert_eq!(c.creds.access_key, "AK");
+        assert_eq!(c.endpoint.as_deref(), Some("http://h:9000"));
+        assert!(c.path_style && c.region == "us-east-1");
     }
 
     #[test]

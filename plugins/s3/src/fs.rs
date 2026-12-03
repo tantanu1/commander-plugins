@@ -1,6 +1,8 @@
 //! Filesystem semantics over S3: dirs = `/`-delimited prefixes (+ optional `dir/` markers).
 //! Paths after `s3://`: `` = AWS profiles, `<profile>` = its buckets, `<profile>/<bucket>/key`;
 //! `<bucket>/key` (first segment not a profile) = the first profile that can list the bucket.
+//! The profile list starts with [`NEW_CONNECTION`]: Commander opens a form for it (a new
+//! profile in the AWS files, core/src/plugin/s3.rs); here every op on it is refused.
 use crate::client::{Client, Error, Req, Result};
 use crate::config::Aws;
 use crate::download;
@@ -73,10 +75,16 @@ fn parent(key: &str) -> Option<&str> {
     key.rsplit_once('/').map(|(p, _)| p)
 }
 
+/// Pseudo dir at `s3://` (never a profile name: `config::usable_name`). Commander's
+/// `plugin::s3::NEW_CONNECTION` must match.
+pub const NEW_CONNECTION: &str = "<New connection>";
+
 /// What a path after `s3://` addresses. A profile name wins over a bucket name.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Target<'a> {
     Profiles,
+    /// [`NEW_CONNECTION`] (or below it).
+    New,
     /// Buckets of a profile.
     Buckets(&'a str),
     /// `profile` None: the first profile that can list `bucket`. `key` "" = the bucket itself.
@@ -94,6 +102,9 @@ pub fn target<'a>(full: &'a str, profiles: &[String]) -> Target<'a> {
         return Target::Profiles;
     }
     let (first, rest) = full.split_once('/').unwrap_or((full, ""));
+    if first == NEW_CONNECTION {
+        return Target::New;
+    }
     if !profiles.iter().any(|p| p == first) {
         return Target::Obj {
             profile: None,
@@ -286,6 +297,11 @@ impl S3 {
         let full = self.full(path);
         Ok(match target(&full, &self.profiles) {
             Target::Profiles => At::Profiles,
+            Target::New => {
+                return Err(invalid(format!(
+                    "s3: {NEW_CONNECTION} is not a folder: open it to add an S3 connection"
+                )));
+            }
             Target::Buckets(p) => At::Buckets(self.store(p)?),
             Target::Obj {
                 profile,
@@ -319,7 +335,10 @@ impl S3 {
     pub fn list(self: &Arc<Self>, path: &str) -> Result<Lister> {
         match self.at(path)? {
             At::Profiles => Ok(Lister::items(
-                self.profiles.iter().map(|p| Item::dir(p, None)).collect(),
+                std::iter::once(NEW_CONNECTION)
+                    .chain(self.profiles.iter().map(String::as_str))
+                    .map(|p| Item::dir(p, None))
+                    .collect(),
             )),
             At::Buckets(st) => st.buckets(),
             At::Obj(st, b, k) => checked(&b, st.list(&b, &k)),
@@ -1664,7 +1683,7 @@ mod tests {
         assert!(names.iter().all(|i| i.dir));
         assert_eq!(
             names.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(),
-            fs.profiles
+            [NEW_CONNECTION, "default", "bare", "dev", "none"]
         );
         assert!(l.next_batch(10, &|| false).unwrap().is_empty());
         assert!(fs.stat("").unwrap().dir && fs.stat("dev").unwrap().dir);
@@ -1695,6 +1714,21 @@ mod tests {
             "{}",
             e.msg
         );
+        // The pseudo dir: every op refused (INVALID: the host never walks it), no request.
+        let new = |e: Error| e.status == abi::INVALID && e.msg.contains("add an S3 connection");
+        for p in [NEW_CONNECTION, "<New connection>/x"] {
+            assert!(new(fs.stat(p).unwrap_err()), "{p}");
+            assert!(new(fs.list(p).err().unwrap()), "{p}");
+            assert!(new(fs.mkdir(p).unwrap_err()), "{p}");
+            assert!(new(fs.remove_dir(p).unwrap_err()), "{p}");
+            assert!(new(fs.remove_file(p).unwrap_err()), "{p}");
+            assert!(new(fs.writer(p, true, 0).err().unwrap()), "{p}");
+            assert!(new(fs.dir_size(p, &never, &|_| ()).unwrap_err()), "{p}");
+            assert!(new(fs.properties(p, &never).unwrap_err()), "{p}");
+            assert!(new(fs.rename(p, "dev/b/k", &never).unwrap_err()), "{p}");
+            assert_eq!(fs.public_url(p), None);
+        }
+        assert!(new(s3(NEW_CONNECTION, CREDS, CONF).at("").err().unwrap()));
         // A profile mount: its root is the bucket list.
         let dev = s3("dev", CREDS, CONF);
         assert!(dev.stat("").unwrap().dir);
