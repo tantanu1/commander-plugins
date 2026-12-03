@@ -32,8 +32,9 @@ jobs:
           - { os: windows-latest, target: x86_64-pc-windows-msvc }
           - { os: windows-latest, target: aarch64-pc-windows-msvc }
           - { os: ubuntu-22.04,   target: x86_64-unknown-linux-gnu } # oldest glibc we support
-          - { os: macos-latest,   target: aarch64-apple-darwin }
-          - { os: macos-latest,   target: x86_64-apple-darwin }
+          # One macOS job builds both Mac targets: hosted macOS runners are scarce and a second
+          # macOS job was repeatedly cancelled ("not acquired by Runner"), blocking the release.
+          - { os: macos-latest,   target: aarch64-apple-darwin, extra: x86_64-apple-darwin }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
@@ -47,21 +48,24 @@ jobs:
           ref: ${{ inputs.dry_run && env.TAG || format('refs/tags/{0}', env.TAG) }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with: { targets: "${{ matrix.target }}" }
+        with: { targets: "${{ matrix.extra && format('{0},{1}', matrix.target, matrix.extra) || matrix.target }}" }
       # No rust-cache on purpose: Actions caches of a public repo can be restored by workflows
       # from fork PRs (cache poisoning of release builds).
       - name: build + package
         shell: bash
-        env: { TARGET: "${{ matrix.target }}" }
+        env: { TARGETS: "${{ matrix.target }} ${{ matrix.extra }}" }
         run: |
           set -euxo pipefail
           ws=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           if [ "${{ inputs.dry_run }}" = true ]; then v=$ws; else v=${TAG#v}; fi
           if [ "$ws" != "$v" ]; then echo "::error::tag $TAG, but Cargo.toml says version $ws"; exit 1; fi
-          cargo build --release --locked --target "$TARGET"
-          # videopreview plugin: the official VLC zip (pinned version + SHA-256), allowlisted LGPL files.
-          bash scripts/fetch-libvlc.sh "$TARGET" libvlc-dist
-          LIBVLC_DIR=libvlc-dist bash scripts/package.sh "$TARGET" "$v" dist
+          for TARGET in $TARGETS; do
+            cargo build --release --locked --target "$TARGET"
+            # videopreview plugin: the official VLC zip (pinned version + SHA-256), allowlisted LGPL files.
+            rm -rf libvlc-dist
+            bash scripts/fetch-libvlc.sh "$TARGET" libvlc-dist
+            LIBVLC_DIR=libvlc-dist bash scripts/package.sh "$TARGET" "$v" dist
+          done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: "plugins-${{ matrix.target }}"
