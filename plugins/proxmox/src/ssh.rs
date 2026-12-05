@@ -655,7 +655,13 @@ impl Ssh {
                 };
                 return Error::new(status, format!("pve: {why} ({who}): {last}"));
             }
-            _ if low.contains("no such file") => abi::NOT_FOUND,
+            // dash (Debian / Proxmox `sh`) says "Directory nonexistent" for a missing parent.
+            _ if low.contains("no such file")
+                || low.contains("directory nonexistent")
+                || low.contains("nonexistent directory") =>
+            {
+                abi::NOT_FOUND
+            }
             _ if low.contains("permission denied") || low.contains("read-only") => abi::DENIED,
             _ => abi::IO,
         };
@@ -904,6 +910,12 @@ mod tests {
         assert_eq!(
             s.error(Some(1), "dd: x: No such file or directory").status,
             abi::NOT_FOUND
+        );
+        assert_eq!(
+            s.error(Some(2), "sh: 2: cannot create d/x: Directory nonexistent")
+                .status,
+            abi::NOT_FOUND,
+            "dash's wording"
         );
         // The io form (streams, guests).
         let k = |c, e: &str| ssh_io_error(c, e.as_bytes());

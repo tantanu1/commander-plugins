@@ -244,16 +244,20 @@ pub fn script_error(code: Option<i32>, stderr: &[u8]) -> io::Error {
         Some(EXISTS) => return io::ErrorKind::AlreadyExists.into(),
         Some(IS_DIR) => return io::ErrorKind::IsADirectory.into(),
         Some(PART_TAKEN) => return io::Error::other(PartTaken),
+        // First: "can't open / can't create X: Permission denied" is no missing file.
+        _ if low.contains("permission denied") || low.contains("read-only") => {
+            io::ErrorKind::PermissionDenied
+        }
+        // dash / busybox ash: a missing parent dir on create.
         _ if low.contains("no such file")
+            || low.contains("directory nonexistent")
+            || low.contains("nonexistent directory")
             || low.contains("can't cd")
             || low.contains("can't open")
             || low.contains("no such container")
             || low.contains("is not running") =>
         {
             io::ErrorKind::NotFound
-        }
-        _ if low.contains("permission denied") || low.contains("read-only") => {
-            io::ErrorKind::PermissionDenied
         }
         _ if low.contains("not empty") => io::ErrorKind::DirectoryNotEmpty,
         _ if low.contains("is a directory") => io::ErrorKind::IsADirectory,
@@ -685,6 +689,17 @@ mod tests {
         assert!(is_part_taken(&script_error(Some(PART_TAKEN), b"")));
         assert!(!is_part_taken(&script_error(Some(1), b"x")));
         assert_eq!(k(Some(1), "cd: can't cd to /nope"), io::ErrorKind::NotFound);
+        let nf = [
+            "sh: 2: cannot create d/x: Directory nonexistent", // dash
+            "sh: can't create d/x: nonexistent directory",     // busybox ash
+        ];
+        for m in nf {
+            assert_eq!(k(Some(2), m), io::ErrorKind::NotFound, "{m}");
+        }
+        assert_eq!(
+            k(Some(1), "sh: can't open x: Permission denied"),
+            io::ErrorKind::PermissionDenied
+        );
         assert_eq!(
             k(Some(1), "rm: x: Permission denied"),
             io::ErrorKind::PermissionDenied
