@@ -12,5 +12,7 @@ license = "MIT" # plugin SDK: anyone may build plugins
 glue = ["stage"]
 # io::Result-style per-mount PluginFs adapted to glue::Fs (export_iofs!): wsl, docker, sys, reg, adb.
 iofs = ["glue"]
+# A whole fs through POSIX sh scripts (shfs::Shell + ShellFs): docker, proxmox guests.
+shfs = ["iofs"]
 # std: private temp dir for staging archive writes (host WCX + 7-Zip plugin).
 stage = []

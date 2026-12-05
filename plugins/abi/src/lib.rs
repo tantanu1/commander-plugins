@@ -12,6 +12,8 @@ pub mod glue;
 #[cfg(feature = "iofs")]
 pub mod iofs;
 pub mod names;
+#[cfg(feature = "shfs")]
+pub mod shfs;
 #[cfg(feature = "stage")]
 pub mod stage;
 #[cfg(feature = "glue")]

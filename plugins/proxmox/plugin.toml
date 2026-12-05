@@ -1,0 +1,16 @@
+id = "proxmox"
+name = "Proxmox VE"
+version = "0.1.0"
+abi = 1
+transport = "dylib"
+kinds = ["vfs"]
+threading = "concurrent"
+[entry]
+windows = "commander_proxmox.dll"
+linux = "libcommander_proxmox.so"
+macos = "libcommander_proxmox.dylib"
+[vfs]
+scheme = "pve"
+[drive]
+label = "pve"
+root = "pve://"

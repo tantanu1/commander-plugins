@@ -1,7 +1,8 @@
 //! `AUTH_EXPIRED` detail text (header: CMDR_AUTH_EXPIRED). Line 1 = message for the user; then
 //! optional `key=value` lines: `login=` a tab-separated argv the host may run (no shell,
 //! detached) when the user presses "Log in", `install=` a hint shown when `argv[0]` is not on
-//! PATH. Unknown keys are ignored. Never put a secret in it.
+//! PATH, `edit=` a `<scheme>://<bookmark>` whose connection settings would fix it (the host
+//! offers to edit that bookmark). Unknown keys are ignored. Never put a secret in it.
 //! `NEED_PASSPHRASE` detail ([`Passphrase`]): line 1 = message; `key=<path>`; `wrong=1`;
 //! `password=1` (the secret is an account password for `key` = `user@host`, not a key file's).
 use alloc::string::String;
@@ -14,6 +15,8 @@ pub struct Expired {
     /// Login argv (empty = no login command: the message says what to do).
     pub login: Vec<String>,
     pub install: Option<String>,
+    /// `<scheme>://<bookmark>` to edit (its credentials are missing or wrong).
+    pub edit: Option<String>,
 }
 
 /// Tabs / line breaks would break the format: spaces instead.
@@ -33,6 +36,10 @@ impl Expired {
         if let Some(i) = &self.install {
             out.push_str("\ninstall=");
             out.push_str(&clean(i));
+        }
+        if let Some(e) = &self.edit {
+            out.push_str("\nedit=");
+            out.push_str(&clean(e));
         }
         out
     }
@@ -54,6 +61,7 @@ impl Expired {
                         .collect()
                 }
                 Some(("install", v)) => e.install = Some(v.into()),
+                Some(("edit", v)) => e.edit = Some(v.into()),
                 _ => {}
             }
         }
@@ -134,6 +142,7 @@ mod tests {
             msg: "creds for p\texpired".into(),
             login: vec!["aws".into(), "sso".into(), "login".into(), "a\nb".into()],
             install: Some("get it".into()),
+            edit: None,
         };
         let d = e.detail();
         assert_eq!(
@@ -144,6 +153,29 @@ mod tests {
         assert_eq!(back.msg, "creds for p expired");
         assert_eq!(back.login, ["aws", "sso", "login", "a b"]);
         assert_eq!(back.install.as_deref(), Some("get it"));
+        assert_eq!(back.edit, None);
+        // edit= (a bookmark to fix), alone or with the rest; old parsers ignore the key.
+        let fix = Expired {
+            msg: "ssh login refused".into(),
+            edit: Some("pve://lab\nx".into()),
+            ..Default::default()
+        };
+        assert_eq!(fix.detail(), "ssh login refused\nedit=pve://lab x");
+        let back = Expired::parse(&fix.detail());
+        assert_eq!(back.edit.as_deref(), Some("pve://lab x"));
+        assert!(back.login.is_empty() && back.install.is_none());
+        let all = Expired {
+            edit: Some("pve://lab".into()),
+            ..e
+        };
+        assert_eq!(
+            Expired::parse(&all.detail()),
+            Expired {
+                msg: "creds for p expired".into(),
+                login: vec!["aws".into(), "sso".into(), "login".into(), "a b".into()],
+                ..all.clone()
+            }
+        );
         let plain = Expired::parse("just text\nother=1");
         assert_eq!((plain.msg.as_str(), plain.login.len()), ("just text", 0));
         assert_eq!(Expired::parse(""), Expired::default());

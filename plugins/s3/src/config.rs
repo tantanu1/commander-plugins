@@ -330,6 +330,7 @@ pub fn expired_error(p: &str, login: Vec<String>, why: &str) -> Error {
     let x = Expired {
         msg: format!("Credentials for AWS profile {p} expired or need a login: {todo}.{why}"),
         install: (!login.is_empty()).then(|| INSTALL_HINT.to_owned()),
+        edit: None,
         login,
     };
     Error::new(abi::AUTH_EXPIRED, x.detail())

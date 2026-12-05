@@ -10,4 +10,4 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-commander_plugin_abi = { path = "../abi", features = ["iofs"] }
+commander_plugin_abi = { path = "../abi", features = ["shfs"] }

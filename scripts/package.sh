@@ -15,7 +15,7 @@
 # plain unzip into the user plugin folder expect: one `<id>/plugin.toml` folder per plugin.
 set -euo pipefail
 t=${1:?usage: package.sh <target> <version> <out dir>} v=${2:?version} out=${3:?out dir}
-PLUGINS="s3 ftp ftps sftp smb sevenzip vmware wsl docker sys reg adb videopreview" # folders under plugins/ (abi: shared crate)
+PLUGINS="s3 ftp ftps sftp smb sevenzip vmware wsl docker sys reg adb videopreview proxmox vcenter" # folders under plugins/ (abi: shared crate)
 libs=${CARGO_TARGET_DIR:-target}/$t/release
 case $t in *windows*) os=windows ;; *apple*) os=macos ;; *) os=linux ;; esac
 mkdir -p "$out"

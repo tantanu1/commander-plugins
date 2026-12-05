@@ -1,0 +1,21 @@
+[package]
+name = "commander_proxmox"
+description = "Proxmox VE (storage files, VM / container disks) vfs plugin for Commander (C ABI v1)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+commander_plugin_abi = { path = "../abi", features = ["shfs"] }
+base64 = "0.23"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+toml = "0.9"
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+# Passwords / token secrets are wiped from memory when dropped.
+zeroize = "1"

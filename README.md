@@ -22,6 +22,8 @@ or special file system shows up as a normal panel (copy, move, view, edit, delet
 | Registry | [plugins/reg](plugins/reg) | The Windows Registry as folders and text values, `reg://` (Windows only) |
 | Android (ADB) | [plugins/adb](plugins/adb) | Files on Android devices over adb as `adb://` |
 | Video preview (libVLC) | [plugins/videopreview](plugins/videopreview) | Videos and audio in the Lister (F3) and quick view (Ctrl+Q); bundles libVLC (LGPL-2.1+) from VideoLAN (Windows only) |
+| Proxmox VE | [plugins/proxmox](plugins/proxmox) | Files inside running Proxmox VE VMs (guest agent) and containers, plus storage files (ISOs, templates, backups) and VM / container disks, as `pve://` |
+| VMware vCenter | [plugins/vcenter](plugins/vcenter) | Datastore files (ISOs, VM folders, disks), each VM's files and, with VMware Tools running, the files inside VMs on vCenter / ESXi, as `vc://` |
 
 [plugins/abi](plugins/abi) is the shared Rust crate (`commander_plugin_abi`): the ABI types and
 glue the Rust plugins use. [sdk/](sdk) has examples in C, Rust and Python; the plugin

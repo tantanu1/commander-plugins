@@ -1,0 +1,16 @@
+id = "vcenter"
+name = "VMware vCenter"
+version = "0.1.0"
+abi = 1
+transport = "dylib"
+kinds = ["vfs"]
+threading = "concurrent"
+[entry]
+windows = "commander_vcenter.dll"
+linux = "libcommander_vcenter.so"
+macos = "libcommander_vcenter.dylib"
+[vfs]
+scheme = "vc"
+[drive]
+label = "vc"
+root = "vc://"
