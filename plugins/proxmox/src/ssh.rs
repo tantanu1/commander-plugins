@@ -1354,11 +1354,7 @@ mod tests {
                 .to_owned()
         };
         assert_eq!(ask("root@10.0.0.5's password: "), "ct|pw!");
-        assert_eq!(
-            ask("root@10.0.0.50's password: "),
-            "node&pw",
-            "a longer IP"
-        );
+        assert_eq!(ask("root@10.0.0.50's password: "), "node&pw", "a longer IP");
         assert_eq!(
             ask("xroot@10.0.0.5's password: "),
             "node&pw",
