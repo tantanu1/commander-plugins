@@ -51,6 +51,24 @@ pub const KIND_SYMLINK: u32 = 2;
 
 /// `Entry::attrs` bit: a link (`kind` = its target's). The host never recurses through it.
 pub const ATTR_LINK: u32 = 1;
+/// `Entry::attrs` bits 8..16: an icon hint (`ICON_*`) for a dir. 0 or a value the host
+/// doesn't know = a plain folder, so older hosts and plugins are unaffected.
+pub const ATTR_ICON_SHIFT: u32 = 8;
+pub const ATTR_ICON_MASK: u32 = 0xff << ATTR_ICON_SHIFT;
+/// A login / profile / connection (s3 profiles).
+pub const ICON_ACCOUNT: u32 = 1;
+/// A bucket / container (s3 buckets).
+pub const ICON_BUCKET: u32 = 2;
+/// A virtual machine (0.0.55+; dirs and files alike from here on).
+pub const ICON_VM: u32 = 3;
+/// A container (LXC, docker, ...).
+pub const ICON_CONTAINER: u32 = 4;
+/// A node / host.
+pub const ICON_SERVER: u32 = 5;
+/// A storage / datastore.
+pub const ICON_STORAGE: u32 = 6;
+/// A disk image / volume.
+pub const ICON_DISK: u32 = 7;
 
 pub const WRITE_OVERWRITE: u32 = 1;
 
@@ -125,6 +143,8 @@ pub struct Entry {
     pub mtime_ns: i64,
     pub attrs: u32,
     pub reserved: u32,
+    /// Appended (0.0.55+): plugin column raw values, TAB-separated in manifest order.
+    pub cols: Str,
 }
 
 impl Default for Entry {
@@ -137,9 +157,13 @@ impl Default for Entry {
             mtime_ns: MTIME_UNKNOWN,
             attrs: 0,
             reserved: 0,
+            cols: Str::EMPTY,
         }
     }
 }
+
+/// Entry size of plugins built before `cols` (they fill up to `reserved`).
+pub const ENTRY_V0: usize = offset_of!(Entry, cols);
 
 /// Smallest entry a v1 host accepts (every field before `attrs`).
 pub const ENTRY_MIN: usize = offset_of!(Entry, attrs);
@@ -306,6 +330,21 @@ pub struct Vfs {
     pub properties: Option<PropertiesFn>,
 }
 
+/// `cmdr_commands.list`: action lines for `path` (see the header).
+pub type CmdListFn = unsafe extern "C" fn(fs: Handle, path: Str, out: *mut Str) -> Status;
+/// `cmdr_commands.run`: run action `id` on `path` with TAB-separated `args`.
+pub type CmdRunFn =
+    unsafe extern "C" fn(fs: Handle, path: Str, id: Str, args: Str, job: *const Job) -> Status;
+
+/// Plugin actions vtable (0.0.55+). Append-only.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Commands {
+    pub size: u32,
+    pub list: Option<CmdListFn>,
+    pub run: Option<CmdRunFn>,
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct Plugin {
@@ -314,7 +353,8 @@ pub struct Plugin {
     pub vfs: *const Vfs,
     pub viewer: *const c_void,
     pub columns: *const c_void,
-    pub commands: *const c_void,
+    /// NULL = no actions.
+    pub commands: *const Commands,
 }
 
 impl Default for Plugin {
@@ -340,7 +380,11 @@ const _: () = {
     assert!(offset_of!(Entry, name) == 8);
     assert!(offset_of!(Entry, file_size) == 8 + 2 * P);
     assert!(offset_of!(Entry, attrs) == 24 + 2 * P);
-    assert!(size_of::<Entry>() == 32 + 2 * P);
+    assert!(offset_of!(Entry, reserved) == 28 + 2 * P);
+    assert!(offset_of!(Entry, cols) == 32 + 2 * P);
+    assert!(size_of::<Entry>() == 32 + 4 * P);
+    assert!(offset_of!(Commands, list) == P);
+    assert!(size_of::<Commands>() == 3 * P);
     assert!(offset_of!(Job, cancel) == P);
     assert!(size_of::<Job>() == 4 * P);
     assert!(offset_of!(Host, ctx) == 8);

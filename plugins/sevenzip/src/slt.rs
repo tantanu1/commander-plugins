@@ -255,6 +255,7 @@ pub fn item(name: &str, e: &Ent) -> Item {
         size: e.size.unwrap_or(0),
         mtime: e.mtime,
         link: false, // links are never listed
+        ..Default::default()
     }
 }
 #[cfg(test)]

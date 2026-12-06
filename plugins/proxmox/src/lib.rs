@@ -6,6 +6,8 @@
 mod api;
 mod config;
 mod fs;
+mod guests;
+mod logins;
 mod path;
 mod ssh;
 mod top;
@@ -33,7 +35,11 @@ impl glue::Fs for Pve {
     }
 
     fn next_batch(l: &mut Lister, cap: usize, _: &dyn Fn() -> bool) -> Result<Vec<Item>> {
-        Ok(l.by_ref().take(cap).collect())
+        Ok(l.next_batch(cap))
+    }
+
+    fn icon(l: &Lister, item: &Item) -> u32 {
+        l.icon(item)
     }
 
     fn stat(&self, path: &str) -> Result<Item> {
@@ -99,6 +105,20 @@ impl glue::Fs for Pve {
     fn properties(&self, path: &str, cancelled: &dyn Fn() -> bool) -> Option<Result<glue::Props>> {
         with_cancel(cancelled, |c| Pve::properties(self, path, c))
     }
+
+    fn actions(&self, path: &str) -> Result<Vec<glue::Action>> {
+        Pve::actions(self, path)
+    }
+
+    fn run_action(
+        &self,
+        path: &str,
+        id: &str,
+        args: &[&str],
+        cancelled: &dyn Fn() -> bool,
+    ) -> Option<Result<()>> {
+        Pve::run_action(self, path, id, args, cancelled)
+    }
 }
 
 /// Runs `f` on a scoped thread while this one polls the host's `cancelled` (not `Send`) into a
@@ -118,4 +138,4 @@ fn with_cancel<T: Send>(cancelled: &dyn Fn() -> bool, f: impl FnOnce(SharedFlag)
     })
 }
 
-commander_plugin_abi::export_vfs!(Pve, glue::vtable_ext::<Pve>());
+commander_plugin_abi::export_vfs!(Pve, glue::vtable_ext::<Pve>(), glue::commands::<Pve>());

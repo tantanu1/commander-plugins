@@ -46,6 +46,7 @@ fn to_item(f: &File, name: String) -> Item {
         },
         mtime,
         link: false,
+        ..Default::default()
     }
 }
 

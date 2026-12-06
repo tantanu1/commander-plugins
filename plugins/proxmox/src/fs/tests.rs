@@ -161,21 +161,34 @@ fn fake(root: PathBuf, log: Log) -> String {
                  {\"type\":\"node\",\"name\":\"pve\",\"ip\":\"10.0.0.1\",\"local\":1},\
                  {\"type\":\"node\",\"name\":\"b\",\"ip\":\"10.0.0.2\",\"local\":0},\
                  {\"type\":\"node\",\"name\":\"bad\",\"ip\":\"-oProxyCommand=x\"}]"),
-            ("GET", ["cluster", "resources"]) if query == "type=vm" => ok(
-                "[{\"vmid\":100,\"node\":\"pve\",\"type\":\"qemu\",\"name\":\"web\",\"status\":\"running\"},\
+            ("GET", ["cluster", "ha", "resources"]) => {
+                log.lock().unwrap().push("GET ha".into());
+                ok(
+                    "[{\"sid\":\"vm:102\",\"group\":\"g1\",\"state\":\"started\"},\
+                    {\"sid\":\"ct:201\",\"state\":\"started\"}]",
+                )
+            }
+            ("GET", ["cluster", "resources"]) if query == "type=vm" => {
+                log.lock().unwrap().push("GET resources".into());
+                ok(
+                    "[{\"vmid\":100,\"node\":\"pve\",\"type\":\"qemu\",\"name\":\"web\",\"status\":\"running\"},\
                  {\"vmid\":101,\"node\":\"pve\",\"type\":\"lxc\",\"name\":\"ct\",\"status\":\"running\"},\
                  {\"vmid\":555,\"node\":\"b\",\"type\":\"qemu\",\"name\":\"far\",\"status\":\"running\"},\
                  {\"vmid\":666,\"node\":\"pve\",\"type\":\"lxc\",\"status\":\"stopped\"},\
                  {\"vmid\":999,\"node\":\"pve\",\"type\":\"other\"},\
-                 {\"vmid\":201,\"node\":\"pve\",\"type\":\"lxc\",\"name\":\"ct1\",\"status\":\"running\"},\
-                 {\"vmid\":102,\"node\":\"pve\",\"type\":\"qemu\",\"name\":\"vm\",\"status\":\"running\"},\
+                 {\"vmid\":201,\"node\":\"pve\",\"type\":\"lxc\",\"name\":\"ct1\",\"status\":\"running\",\
+                  \"hastate\":\"started\"},\
+                 {\"vmid\":102,\"node\":\"pve\",\"type\":\"qemu\",\"name\":\"vm\",\"status\":\"running\",\
+                  \"pool\":\"prod\",\"hastate\":\"started\",\
+                  \"cpu\":0.5,\"mem\":100,\"maxmem\":200,\"uptime\":60,\"netin\":1,\"netout\":2},\
                  {\"vmid\":103,\"node\":\"pve\",\"type\":\"qemu\",\"name\":\"off\",\"status\":\"stopped\"},\
                  {\"vmid\":104,\"node\":\"pve\",\"type\":\"qemu\",\"name\":\"noagent\",\"status\":\"running\"},\
                  {\"vmid\":105,\"node\":\"pve\",\"type\":\"qemu\",\"name\":\"win\",\"status\":\"running\"},\
                  {\"vmid\":106,\"node\":\"pve\",\"type\":\"qemu\",\"name\":\"locked\",\"status\":\"running\"},\
                  {\"vmid\":107,\"node\":\"pve\",\"type\":\"qemu\",\"name\":\"hang\",\"status\":\"running\"},\
                  {\"vmid\":9000,\"node\":\"pve\",\"type\":\"qemu\",\"name\":\"tpl\",\"status\":\"stopped\",\"template\":1}]",
-            ),
+                )
+            }
             ("GET", ["nodes"]) => ok("[{\"node\":\"pve\"},{\"node\":\"b\"},{\"x\":1}]"),
             ("GET", ["nodes", "pve", "storage"]) => ok(
                 "[{\"storage\":\"local\",\"content\":\"iso,vztmpl,backup,snippets,import\",\
@@ -285,6 +298,15 @@ fn fake(root: PathBuf, log: Log) -> String {
             },
             ("GET", ["nodes", "pve", "qemu", _, "agent", "exec-status"]) => {
                 agent_status(query, &execs)
+            }
+            ("POST", ["nodes", "pve", g, id, "status", cmd]) => {
+                log.lock()
+                    .unwrap()
+                    .push(format!("{g} {id} status {cmd} {body}"));
+                ok("\"UPID:pve:5:power:\"")
+            }
+            ("GET", ["nodes", "pve", "lxc", "201", "interfaces"]) => {
+                ok("[{\"name\":\"lo\",\"inet\":\"127.0.0.1/8\"}]")
             }
             ("POST", ["nodes", "pve", g, id, call]) => {
                 log.lock().unwrap().push(format!("{g} {id} {call} {body}"));
@@ -1336,6 +1358,18 @@ fn dir_sizes_and_properties() {
     assert_eq!(row(&g, "Type").as_deref(), Some("VM (QEMU)"));
     assert_eq!(row(&g, "Node").as_deref(), Some("pve"));
     assert_eq!(row(&g, "Status").as_deref(), Some("running"));
+    assert_eq!(row(&g, "Pool").as_deref(), Some("prod"));
+    assert_eq!(row(&g, "HA group").as_deref(), Some("g1"));
+    assert_eq!(row(&g, "HA state").as_deref(), Some("started"));
+    let c1 = props(&fs, "201-ct1").unwrap().unwrap();
+    assert_eq!(row(&c1, "HA state").as_deref(), Some("started"), "{c1:?}");
+    assert_eq!((row(&c1, "Pool"), row(&c1, "HA group")), (None, None));
+    let w = props(&fs, "100-web").unwrap().unwrap();
+    assert_eq!(
+        (row(&w, "Pool"), row(&w, "HA state")),
+        (None, None),
+        "{w:?}"
+    );
     let ct = props(&fs, "_storage/pve/lxc/101-ct").unwrap().unwrap();
     assert_eq!(row(&ct, "Type").as_deref(), Some("Container (LXC)"));
     assert_eq!(status(props(&fs, "777").unwrap()), abi::NOT_FOUND);
@@ -1365,6 +1399,179 @@ fn dir_sizes_and_properties() {
         assert_eq!(row(&f, "Size").as_deref(), Some("5 bytes"));
         assert!(props(&fs, &format!("{base}/none")).unwrap().is_err());
     }
+}
+
+/// A whole listing with each entry's icon hint (`Fs::icon`, what the glue puts in attrs).
+fn listed(fs: &Arc<Pve>, d: &str) -> Vec<(Item, u32)> {
+    let mut l = Fs::list(fs, d).unwrap();
+    let v = <Pve as Fs>::next_batch(&mut l, 1000, &|| false).unwrap();
+    v.into_iter()
+        .map(|i| {
+            let icon = <Pve as Fs>::icon(&l, &i);
+            (i, icon)
+        })
+        .collect()
+}
+
+/// Guest-folder Properties after a listing come from its `/cluster/resources` snapshot: no
+/// extra API call per row (the host's property columns ask for every row); HA list once.
+#[test]
+fn guest_properties_cached() {
+    let Env {
+        fs,
+        root: _root,
+        log,
+        ..
+    } = env();
+    let n = |what: &str| log.lock().unwrap().iter().filter(|l| *l == what).count();
+    listed(&fs, "");
+    assert_eq!(n("GET resources"), 1);
+    for g in ["100-web", "102-vm", "201-ct1", "666", "102-vm"] {
+        props(&fs, g).unwrap().unwrap();
+    }
+    assert_eq!((n("GET resources"), n("GET ha")), (1, 1));
+}
+
+/// Icons and the guest columns at the top and in `_storage`.
+#[test]
+fn icons_and_columns() {
+    let Env {
+        fs, root: _root, ..
+    } = env();
+    let items = |d: &str| listed(&fs, d);
+    let top = items("");
+    let get = |v: &[(Item, u32)], n: &str| v.iter().find(|(i, _)| i.name == n).cloned().unwrap();
+    assert_eq!(get(&top, "_storage").1, abi::ICON_STORAGE);
+    let (vm, vm_icon) = get(&top, "102-vm");
+    assert_eq!(
+        (vm_icon, vm.cols.as_str()),
+        (abi::ICON_VM, "running\t50.00\t100/200\t60\t1\t2")
+    );
+    let (ct, ct_icon) = get(&top, "201-ct1");
+    assert_eq!(
+        (ct_icon, ct.cols.as_str()),
+        (abi::ICON_CONTAINER, "running\t\t\t\t\t")
+    );
+    assert_eq!(get(&top, "666").0.cols, "stopped\t\t\t\t\t");
+    assert!(get(&items("_storage"), "pve").1 == abi::ICON_SERVER);
+    assert!(get(&items("_storage/pve/storage"), "local").1 == abi::ICON_STORAGE);
+    assert!(get(&items("_storage/pve/storage/lvm/images"), "vm-100-disk-0").1 == abi::ICON_DISK);
+    assert!(get(&items("_storage/pve/storage/local/iso"), "a.iso").1 == 0);
+    assert!(get(&items("_storage/pve/qemu"), "100-web").1 == abi::ICON_VM);
+    assert!(get(&items("_storage/pve/lxc"), "101-ct").1 == abi::ICON_CONTAINER);
+    assert!(get(&items("_storage/pve/qemu/100-web"), "scsi0.raw").1 == abi::ICON_DISK);
+    // stat never carries cols.
+    assert_eq!(Fs::stat(&*fs, "102-vm").unwrap().kind, abi::KIND_DIR);
+}
+
+/// Power actions (by status, task waited for) and the per-container SSH login.
+#[test]
+fn guest_actions_and_logins() {
+    let Env { fs, root, log, .. } = env();
+    let mut fs = Arc::into_inner(fs).unwrap();
+    let file = root.path().join("cfg").join("pve-logins.toml");
+    fs.conn_mut().unwrap().logins = Some(crate::logins::Logins::at(file.clone()));
+    let fs = Arc::new(fs);
+    let ids = |p: &str| -> Vec<String> {
+        Fs::actions(&*fs, p)
+            .unwrap()
+            .into_iter()
+            .map(|a| a.id)
+            .collect()
+    };
+    assert_eq!(ids("102-vm"), ["shutdown", "reboot", "stop", "hibernate"]);
+    assert_eq!(ids("103-off"), ["start"]);
+    assert_eq!(ids("666"), ["start", "ssh_login"]);
+    assert_eq!(ids("201-ct1"), ["shutdown", "reboot", "stop", "ssh_login"]);
+    for p in ["", "_storage", "_storage/pve/qemu/100-web", "102-vm/etc"] {
+        assert!(ids(p).is_empty(), "{p}");
+    }
+    assert_eq!(status(Fs::actions(&*fs, "777")), abi::NOT_FOUND);
+    let never = &|| false;
+    let run = |p: &str, id: &str, args: &[&str]| Fs::run_action(&*fs, p, id, args, never);
+    run("102-vm", "hibernate", &[]).unwrap().unwrap();
+    run("103-off", "start", &[]).unwrap().unwrap();
+    let power: Vec<String> = log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|l| l.contains(" status "))
+        .cloned()
+        .collect();
+    assert_eq!(
+        power,
+        ["qemu 102 status suspend todisk=1", "qemu 103 status start "]
+    );
+    let e = run("102-vm", "start", &[]).unwrap().unwrap_err();
+    assert!(
+        e.status == abi::INVALID && e.msg.contains("VM 102 is running"),
+        "{}",
+        e.msg
+    );
+    assert!(run("102-vm", "bogus", &[]).is_none());
+    assert!(run("_storage/pve", "stop", &[]).is_none());
+    assert!(run("102-vm/etc", "stop", &[]).is_none());
+    assert_eq!(status(run("777", "stop", &[]).unwrap()), abi::NOT_FOUND);
+    // SSH login: saved per bookmark + vmid, then the CT's own sshd is used (here: no address).
+    assert_eq!(
+        status(run("102-vm", "ssh_login", &["u", "p"]).unwrap()),
+        abi::UNSUPPORTED
+    );
+    assert_eq!(
+        status(run("201-ct1", "ssh_login", &["-x", "p"]).unwrap()),
+        abi::INVALID
+    );
+    assert_eq!(
+        status(run("201-ct1", "ssh_login", &["u"]).unwrap()),
+        abi::INVALID
+    );
+    run("201-ct1", "ssh_login", &["cmdr", "s3cret"])
+        .unwrap()
+        .unwrap();
+    let saved = crate::logins::Logins::at(file.clone())
+        .get("lab", 201)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (saved.user.as_str(), saved.password.as_str()),
+        ("cmdr", "s3cret")
+    );
+    assert_eq!(
+        ids("201-ct1"),
+        ["shutdown", "reboot", "stop", "ssh_login", "ssh_logout"]
+    );
+    let e = Fs::list(&fs, "201-ct1/etc").err().unwrap();
+    assert!(e.msg.contains("CT 201 has no IPv4 address"), "{}", e.msg);
+    run("201-ct1", "ssh_logout", &[]).unwrap().unwrap();
+    assert_eq!(
+        crate::logins::Logins::at(file).get("lab", 201).unwrap(),
+        None
+    );
+    // A connection test has no bookmark: no logins.
+    let e2 = env();
+    let url = fake(e2.root.path().to_owned(), Log::default());
+    let t = Arc::new(
+        Pve::open_with(
+            "pve://@test\nhost = \"h\"\npassword = \"pw\"\n",
+            marks,
+            Some(url),
+        )
+        .unwrap(),
+    );
+    let tid: Vec<String> = Fs::actions(&*t, "201-ct1")
+        .unwrap()
+        .into_iter()
+        .map(|a| a.id)
+        .collect();
+    assert_eq!(tid, ["shutdown", "reboot", "stop"]);
+    let e = Fs::run_action(&*t, "201-ct1", "ssh_login", &["u", "p"], never)
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(e.status, abi::UNSUPPORTED);
+    // The bookmark list: nothing.
+    let top = Arc::new(Pve::open_with("pve://", marks, None).unwrap());
+    assert!(Fs::actions(&*top, "lab").unwrap().is_empty());
+    assert!(Fs::run_action(&*top, "lab", "stop", &[], never).is_none());
 }
 
 /// An agent exec that never ends: the wait gives up at the deadline, or on cancel.
@@ -1452,6 +1659,13 @@ fn live_cluster() {
     };
     let node = take(&mut t, "node");
     let sid = take(&mut t, "iso_storage");
+    // Container login (sshd in CT 201), optional.
+    let ct_user = t
+        .remove("ct_user")
+        .and_then(|v| v.as_str().map(str::to_owned));
+    let ct_password = t
+        .remove("ct_password")
+        .and_then(|v| v.as_str().map(str::to_owned));
     let fs =
         Arc::new(Pve::open(&format!("pve://@test\n{}", toml::to_string(&t).unwrap())).unwrap());
     let pid = std::process::id();
@@ -1613,6 +1827,179 @@ fn live_cluster() {
         ran.push(vmid);
     }
     assert!(ran.contains(&201), "the CT half must run");
+
+    // ---- columns, power actions ----
+    let top = listed(&fs, "");
+    let row = |id: &str| top.iter().find(|(i, _)| i.name.starts_with(id)).cloned();
+    let (ct, ct_icon) = row("201-").expect("CT 201");
+    assert_eq!(ct_icon, abi::ICON_CONTAINER);
+    assert!(
+        ct.cols.starts_with("running\t") && ct.cols.split('\t').count() == 6,
+        "{:?}",
+        ct.cols
+    );
+    eprintln!("columns {}: {:?}", ct.name, ct.cols);
+    let cp = props(&fs, &ct.name).unwrap().unwrap();
+    let opt = |k: &str| {
+        cp.iter()
+            .find(|(n, _)| n == k)
+            .map_or_else(|| "-".into(), |(_, v)| v.clone())
+    };
+    assert_eq!(opt("VMID"), "201", "{cp:?}");
+    eprintln!(
+        "properties {}: pool {} / HA group {} / HA state {}",
+        ct.name,
+        opt("Pool"),
+        opt("HA group"),
+        opt("HA state")
+    );
+    let never = &|| false;
+    let status_of = |vmid: u32| fs.guest(vmid).unwrap().status;
+    let wait_status = |vmid: u32, want: &str| {
+        for _ in 0..60 {
+            if status_of(vmid) == want {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+        panic!("{vmid} never became {want}");
+    };
+    if let Some((vm, vm_icon)) = row("110") {
+        assert_eq!(vm_icon, abi::ICON_VM);
+        let act = |id: &str| {
+            Fs::run_action(&*fs, &vm.name, id, &[], never)
+                .unwrap()
+                .unwrap_or_else(|e| panic!("{id}: {}", e.msg))
+        };
+        if status_of(110) == "running" {
+            act("stop");
+            wait_status(110, "stopped");
+        }
+        let ids: Vec<String> = Fs::actions(&*fs, &vm.name)
+            .unwrap()
+            .into_iter()
+            .map(|a| a.id)
+            .collect();
+        assert_eq!(ids, ["start"], "stopped VM");
+        act("start");
+        wait_status(110, "running");
+        act("stop");
+        wait_status(110, "stopped");
+        eprintln!("VM 110: start / stop ok");
+    } else {
+        eprintln!("SKIPPED VM 110: not in the cluster");
+    }
+    Fs::run_action(&*fs, &ct.name, "reboot", &[], never)
+        .unwrap()
+        .unwrap_or_else(|e| panic!("reboot: {}", e.msg));
+    wait_status(201, "running");
+    eprintln!("CT 201: reboot ok");
+
+    // ---- per-container SSH login (CT 201's own sshd through the node) ----
+    let (Some(user), Some(password)) = (ct_user, ct_password) else {
+        eprintln!("SKIPPED CT login: no ct_user / ct_password");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    // The node key from a path with a space (and a %), owner-only (Windows OpenSSH checks the
+    // ACL): the ProxyCommand line must quote / escape it.
+    let mut bm_table = t.clone();
+    if let Some(key) = t.get("identity").and_then(|v| v.as_str()) {
+        let kdir = dir.path().join("key dir 100%");
+        std::fs::create_dir_all(&kdir).unwrap();
+        let copy = kdir.join("id node");
+        std::fs::copy(key, &copy).unwrap();
+        #[cfg(windows)]
+        {
+            let user = std::env::var("USERNAME").unwrap();
+            let ok = std::process::Command::new("icacls")
+                .arg(&copy)
+                .args(["/inheritance:r", "/grant:r", &format!("{user}:F")])
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "icacls");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        bm_table.insert(
+            "identity".into(),
+            copy.to_string_lossy().into_owned().into(),
+        );
+        eprintln!("node key copied to {}", copy.display());
+    }
+    let mut marks = toml::Table::new();
+    marks.insert("live".into(), bm_table.into());
+    std::fs::write(
+        dir.path().join("pve.toml"),
+        toml::to_string(&marks).unwrap(),
+    )
+    .unwrap();
+    // SAFETY: an ignored live test; nothing else in it reads the env concurrently.
+    unsafe {
+        std::env::set_var("COMMANDER_PVE_CONFIG", dir.path().join("pve.toml"));
+        std::env::set_var("COMMANDER_PVE_LOGINS", dir.path().join("pve-logins.toml"));
+    }
+    let bm = Arc::new(Pve::open("pve://live").unwrap_or_else(|e| panic!("{}", e.msg)));
+    // The CT may still be booting after the reboot: its sshd answers a bit later.
+    let run = |id: &str, args: &[&str]| Fs::run_action(&*bm, &ct.name, id, args, never).unwrap();
+    run("ssh_login", &[&user, &password]).unwrap();
+    let mut etc = Vec::new();
+    for _ in 0..30 {
+        match Fs::list(&bm, &format!("{}/etc", ct.name)) {
+            Ok(mut l) => {
+                etc = l
+                    .next_batch(usize::MAX)
+                    .into_iter()
+                    .map(|i| i.name)
+                    .collect();
+                break;
+            }
+            Err(e) => {
+                eprintln!("waiting for the CT's sshd: {}", e.msg);
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+        }
+    }
+    assert!(etc.iter().any(|n| n == "passwd"), "{etc:?}");
+    let f = format!("{}/tmp/cmdr-ctlogin-{pid}.txt", ct.name);
+    let mut w = Fs::writer(&bm, &f, false, 0).unwrap();
+    <Pve as Fs>::write(&mut w, b"as the container user").unwrap();
+    <Pve as Fs>::finish(w).unwrap();
+    let rows = <Pve as Fs>::properties(&bm, &f, never).unwrap().unwrap();
+    let owner = rows
+        .iter()
+        .find(|(k, _)| k == "Owner")
+        .map(|(_, v)| v.clone())
+        .unwrap();
+    assert!(owner.starts_with(&format!("{user}:")), "written as {owner}");
+    let mut back = String::new();
+    Fs::reader(&*bm, &f, 0)
+        .unwrap()
+        .read_to_string(&mut back)
+        .unwrap();
+    assert_eq!(back, "as the container user");
+    Fs::remove_file(&*bm, &f).unwrap();
+    eprintln!("CT login {user}: list / write / read / delete through the node ok");
+    run("ssh_login", &[&user, "definitely-wrong"]).unwrap();
+    let e = Fs::list(&bm, &format!("{}/etc", ct.name)).err().unwrap();
+    assert_eq!(e.status, abi::AUTH_EXPIRED, "{}", e.msg);
+    let x = Expired::parse(&e.msg);
+    assert!(
+        x.msg.starts_with("The container login") && x.edit.is_none(),
+        "{}",
+        x.msg
+    );
+    eprintln!("wrong CT password: {}", x.msg);
+    run("ssh_logout", &[]).unwrap();
+    assert!(
+        Fs::list(&bm, &format!("{}/etc", ct.name)).is_ok(),
+        "pct exec again"
+    );
 }
 
 /// Live, SSH by password only: `COMMANDER_PVE_TEST_SSHPW` = a TOML file with one bookmark

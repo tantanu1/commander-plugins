@@ -42,6 +42,21 @@ Inside a server:
   48 KB per write step).
 - Linux guests only (they need `/bin/sh`; busybox is fine). Windows VMs are not supported.
 
+## Status at a glance, power, container logins
+
+- The guest folders show a VM or container icon and, in the Full view, columns: status, CPU,
+  memory used / allocated, uptime, network received / sent (Commander 0.0.55 or newer).
+- Right-click a guest folder: Start, Shutdown, Reboot, Stop (asks first), and for VMs
+  Hibernate (asks first) and Resume, whichever fits its current state. Commander waits until
+  Proxmox has done it, then refreshes the list.
+- Containers: `SSH login...` asks for a user (letters, digits, `.`, `_`, `-`) and password of
+  the container itself. From then on
+  Commander opens that container's files as that user over its own SSH server, reached through
+  the cluster node (the container's address doesn't need to be reachable from your PC). The
+  container needs a running sshd. `Clear SSH login` goes back to the default (root via
+  `pct exec`). Logins are kept in `pve-logins.toml` next to your Commander settings (readable only
+  by you on Linux / macOS). A refused login says so; use `SSH login...` again.
+
 ## What works
 
 - **F3 / F5 out (read)**: any file or disk. Disk images are the raw bytes of the volume

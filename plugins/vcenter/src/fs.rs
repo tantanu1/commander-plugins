@@ -83,6 +83,7 @@ fn file(name: String, size: u64, mtime: Option<i64>) -> Item {
         size,
         mtime,
         link: false,
+        ..Default::default()
     }
 }
 

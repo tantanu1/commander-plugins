@@ -1,7 +1,7 @@
 # Windows only: no linux/macos library (scripts/package.sh skips it there).
 id = "registry"
 name = "Windows Registry"
-version = "0.1.1"
+version = "0.1.2"
 abi = 1
 transport = "dylib"
 kinds = ["vfs"]

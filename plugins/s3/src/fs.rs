@@ -339,6 +339,7 @@ impl S3 {
                     .chain(self.profiles.iter().map(String::as_str))
                     .map(|p| Item::dir(p, None))
                     .collect(),
+                abi::ICON_ACCOUNT,
             )),
             At::Buckets(st) => st.buckets(),
             At::Obj(st, b, k) => checked(&b, st.list(&b, &k)),
@@ -576,7 +577,7 @@ impl Store {
             .filter(|o| valid_name(&o.key))
             .map(|o| Item::dir(o.key, o.mtime))
             .collect();
-        Ok(Lister::items(items))
+        Ok(Lister::items(items, abi::ICON_BUCKET))
     }
 
     /// First page fetched now (so a missing dir fails here), the rest lazily.
@@ -592,6 +593,7 @@ impl Store {
         let token = page.next.clone();
         Ok(Lister {
             s3: Some(Arc::clone(self)),
+            icon: 0,
             bucket: b.to_owned(),
             queue: items_of(&prefix, page).into(),
             prefix,
@@ -888,6 +890,8 @@ fn object_props(b: &str, k: &str, h: &ureq::http::HeaderMap) -> Vec<(String, Str
 pub struct Lister {
     /// None: a fixed list (profiles, buckets).
     s3: Option<Arc<Store>>,
+    /// `abi::ICON_*` of the listed dirs (profiles, buckets), 0 inside a bucket.
+    pub icon: u32,
     bucket: String,
     prefix: String,
     token: Option<String>,
@@ -895,9 +899,10 @@ pub struct Lister {
 }
 
 impl Lister {
-    fn items(items: Vec<Item>) -> Self {
+    fn items(items: Vec<Item>, icon: u32) -> Self {
         Self {
             s3: None,
+            icon,
             bucket: String::new(),
             prefix: String::new(),
             token: None,
@@ -1686,6 +1691,9 @@ mod tests {
             [NEW_CONNECTION, "default", "bare", "dev", "none"]
         );
         assert!(l.next_batch(10, &|| false).unwrap().is_empty());
+        // Profiles get the account icon; `<New connection>` stays a plain folder.
+        let icon = |n: &str| <S3 as abi::glue::Fs>::icon(&l, &abi::glue::Item::dir(n));
+        assert_eq!((icon("dev"), icon(NEW_CONNECTION)), (abi::ICON_ACCOUNT, 0));
         assert!(fs.stat("").unwrap().dir && fs.stat("dev").unwrap().dir);
         // A profile / bucket is not an object.
         for p in ["", "dev", "dev/b"] {
@@ -1851,6 +1859,10 @@ mod tests {
         };
         assert_eq!(names(fs.list("dev").unwrap()), ["b"]);
         assert_eq!(names(fs.list("dev/b").unwrap()), ["d", "f"]);
+        // Buckets get the bucket icon, folders inside a bucket none.
+        let icon =
+            |p: &str| <S3 as abi::glue::Fs>::icon(&fs.list(p).unwrap(), &abi::glue::Item::dir("x"));
+        assert_eq!((icon("dev"), icon("dev/b")), (abi::ICON_BUCKET, 0));
         assert!(!fs.stat("dev/b/f").unwrap().dir);
         assert!(fs.stat("dev/b").unwrap().dir);
         let mut s = String::new();

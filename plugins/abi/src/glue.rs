@@ -29,7 +29,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub type Cancel = Box<dyn Fn() -> bool + Send>;
 
 /// Listing / stat item (`name` empty for stat).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Item {
     pub name: String,
     /// `abi::KIND_*`.
@@ -39,6 +39,9 @@ pub struct Item {
     pub mtime: Option<i64>,
     /// A link (`kind` = its target's): sent as `abi::ATTR_LINK`.
     pub link: bool,
+    /// Plugin column raw values, TAB-separated in manifest `[[vfs.columns]]` order ("" = none;
+    /// [`cols`] builds it). Listing only: stat never sends it.
+    pub cols: String,
 }
 
 impl Item {
@@ -46,12 +49,11 @@ impl Item {
         Self {
             name: name.into(),
             kind: abi::KIND_DIR,
-            size: 0,
-            mtime: None,
-            link: false,
+            ..Self::default()
         }
     }
 
+    /// Borrows `name` / `cols`: valid while `self` is.
     fn entry(&self) -> Entry {
         Entry {
             name: Str::new(&self.name),
@@ -59,8 +61,63 @@ impl Item {
             file_size: self.size,
             mtime_ns: self.mtime.unwrap_or(abi::MTIME_UNKNOWN),
             attrs: if self.link { abi::ATTR_LINK } else { 0 },
+            cols: Str::new(&self.cols),
             ..Entry::default()
         }
+    }
+}
+
+/// [`Item::cols`] from raw values in manifest order (TABs / control chars become spaces).
+pub fn cols<S: AsRef<str>>(values: &[S]) -> String {
+    let clean = |s: &str| s.replace(char::is_control, " ");
+    let v: Vec<String> = values.iter().map(|s| clean(s.as_ref())).collect();
+    v.join("\t")
+}
+
+/// One plugin action for the host's right-click menu (C ABI `cmdr_commands.list` line).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Action {
+    pub id: String,
+    pub label: String,
+    /// The host asks Yes/No first.
+    pub confirm: bool,
+    /// Fields the host asks for first (a `password` / `*password` one is masked); their values
+    /// reach [`Fs::run_action`] as `args`, in this order.
+    pub prompt: Vec<String>,
+    /// A separator line before it.
+    pub sep: bool,
+}
+
+impl Action {
+    pub fn new(id: impl Into<String>, label: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            ..Self::default()
+        }
+    }
+
+    /// `id<TAB>label[<TAB>flag...]` (control chars in id / label / fields become spaces;
+    /// `,` in a field name too).
+    pub fn line(&self) -> String {
+        let clean = |s: &str| s.replace(char::is_control, " ");
+        let mut l = format!("{}\t{}", clean(&self.id), clean(&self.label));
+        if self.confirm {
+            l.push_str("\tconfirm");
+        }
+        if !self.prompt.is_empty() {
+            let f: Vec<String> = self
+                .prompt
+                .iter()
+                .map(|f| clean(f).replace(',', " "))
+                .collect();
+            l.push_str("\tprompt=");
+            l.push_str(&f.join(","));
+        }
+        if self.sep {
+            l.push_str("\tsep");
+        }
+        l
     }
 }
 
@@ -177,6 +234,10 @@ pub trait Fs: Send + Sync + Sized + 'static {
         cap: usize,
         cancelled: &dyn Fn() -> bool,
     ) -> std::result::Result<Vec<Item>, Self::Error>;
+    /// Icon hint `abi::ICON_*` for a listed `item` (sent in `attrs`); 0 = plain.
+    fn icon(_l: &Self::Lister, _item: &Item) -> u32 {
+        0
+    }
     fn stat(&self, path: &str) -> std::result::Result<Item, Self::Error>;
     fn reader(
         &self,
@@ -250,6 +311,22 @@ pub trait Fs: Send + Sync + Sized + 'static {
     ) -> Option<std::result::Result<Props, Self::Error>> {
         None
     }
+    /// Right-click actions valid for `path` now (C ABI `cmdr_commands.list`, exported by
+    /// [`commands`] + `export_vfs!(T, vtable, commands)`). Default: none.
+    fn actions(&self, _path: &str) -> std::result::Result<Vec<Action>, Self::Error> {
+        Ok(Vec::new())
+    }
+    /// Run action `id` on `path` (`args` = the prompt values in field order; may hold secrets:
+    /// never log them). Default: `None` = unknown action (UNSUPPORTED).
+    fn run_action(
+        &self,
+        _path: &str,
+        _id: &str,
+        _args: &[&str],
+        _cancelled: &dyn Fn() -> bool,
+    ) -> Option<std::result::Result<(), Self::Error>> {
+        None
+    }
 }
 
 /// Properties dialog rows: (name, value) in display order.
@@ -261,6 +338,8 @@ thread_local! {
     static URL: RefCell<String> = const { RefCell::new(String::new()) };
     /// Last `properties` answer (valid until the next call on this thread).
     static PROPS: RefCell<String> = const { RefCell::new(String::new()) };
+    /// Last `cmdr_commands.list` answer (valid until the next call on this thread).
+    static ACTIONS: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
 /// Runs `f`, mapping errors and panics to a status (+ `last_error` text).
@@ -431,7 +510,10 @@ unsafe extern "C" fn list_next<F: Fs>(
             batch.truncate(cap);
             it.cur = batch;
             for (i, item) in it.cur.iter().enumerate() {
-                item.entry().write_to(buf, entry_size, i);
+                let mut e = item.entry();
+                e.attrs |=
+                    (F::icon(&it.lister, item) << abi::ATTR_ICON_SHIFT) & abi::ATTR_ICON_MASK;
+                e.write_to(buf, entry_size, i);
             }
             out(n, it.cur.len())
         }
@@ -459,6 +541,7 @@ unsafe extern "C" fn stat<F: Fs>(
             let item = fs_of::<F>(fs)?.stat(path(p)?).map_err(Into::into)?;
             Entry {
                 name: Str::EMPTY,
+                cols: Str::EMPTY,
                 ..item.entry()
             }
             .write_to(o, entry_size, 0);
@@ -674,6 +757,54 @@ unsafe extern "C" fn properties<F: Fs>(fs: Handle, p: Str, job: *const Job, o: *
     })
 }
 
+unsafe extern "C" fn actions_list<F: Fs>(fs: Handle, p: Str, o: *mut Str) -> Status {
+    guard::<F>(|| {
+        // SAFETY: host contract.
+        let list = unsafe { fs_of::<F>(fs)?.actions(path(p)?) }.map_err(Into::into)?;
+        ACTIONS.with(|t| {
+            let mut t = t.borrow_mut();
+            *t = list.iter().map(|a| a.line() + "\n").collect();
+            // SAFETY: host out pointer; the text lives in the thread-local until the next call.
+            unsafe { out(o, Str::new(t.as_str())) }
+        })
+    })
+}
+
+unsafe extern "C" fn actions_run<F: Fs>(
+    fs: Handle,
+    p: Str,
+    id: Str,
+    args: Str,
+    job: *const Job,
+) -> Status {
+    let job = JobRef(job);
+    guard::<F>(|| {
+        job.check()?;
+        let utf8 = |s: Str| {
+            // SAFETY: host strings, borrowed for the call.
+            unsafe { s.as_str() }.ok_or_else(|| Error::new(abi::INVALID, "not UTF-8"))
+        };
+        let (id, args) = (utf8(id)?, utf8(args)?);
+        let args: Vec<&str> = match args {
+            "" => Vec::new(),
+            a => a.split('\t').collect(),
+        };
+        // SAFETY: host contract.
+        unsafe { fs_of::<F>(fs)?.run_action(path(p)?, id, &args, &|| job.cancelled()) }
+            .ok_or_else(|| Error::new(abi::UNSUPPORTED, format!("no action {id:?}")))?
+            .map_err(Into::into)
+    })
+}
+
+/// The actions vtable for `F` (`export_vfs!(T, vtable, glue::commands::<T>())`).
+pub const fn commands<F: Fs>() -> abi::Commands {
+    abi::Commands {
+        size: size_of::<abi::Commands>() as u32,
+        list: Some(actions_list::<F>),
+        run: Some(actions_run::<F>),
+    }
+}
+
 /// [`vtable`] + the optional `dir_size` / `properties` (for an `F` that implements them).
 /// Separate so the other plugins' vtables (and behaviour) stay exactly as they were.
 pub const fn vtable_ext<F: Fs>() -> abi::Vfs {
@@ -730,6 +861,13 @@ impl PluginRef {
         })
     }
 
+    /// [`Self::new`] with plugin actions.
+    pub const fn with_commands(vfs: &'static abi::Vfs, cmds: &'static abi::Commands) -> Self {
+        let mut p = Self::new(vfs);
+        p.0.commands = cmds;
+        p
+    }
+
     /// The `cmdr_plugin_entry` answer: NULL unless the host speaks our ABI.
     pub fn entry(&'static self, host_abi: u32) -> *const abi::Plugin {
         match host_abi == abi::CMDR_ABI {
@@ -748,7 +886,17 @@ macro_rules! export_vfs {
     ($t:ty, $vfs:expr) => {
         static CMDR_VFS: $crate::Vfs = $vfs;
         static CMDR_PLUGIN: $crate::glue::PluginRef = $crate::glue::PluginRef::new(&CMDR_VFS);
-
+        $crate::export_vfs!(@entry);
+    };
+    // With right-click actions: `export_vfs!(T, glue::vtable::<T>(), glue::commands::<T>())`.
+    ($t:ty, $vfs:expr, $cmds:expr) => {
+        static CMDR_VFS: $crate::Vfs = $vfs;
+        static CMDR_CMDS: $crate::Commands = $cmds;
+        static CMDR_PLUGIN: $crate::glue::PluginRef =
+            $crate::glue::PluginRef::with_commands(&CMDR_VFS, &CMDR_CMDS);
+        $crate::export_vfs!(@entry);
+    };
+    (@entry) => {
         /// # Safety
         /// Called by the host per the C ABI.
         #[unsafe(no_mangle)]
@@ -818,6 +966,7 @@ mod tests {
                     size: d.len() as u64,
                     mtime: Some(7),
                     link: false,
+                    ..Default::default()
                 })
                 .collect())
         }
@@ -835,6 +984,7 @@ mod tests {
                 size: size as u64,
                 mtime: None,
                 link: false,
+                ..Default::default()
             })
         }
         fn reader(&self, p: &str, off: u64) -> Result<Box<dyn Read + Send>> {
@@ -913,9 +1063,114 @@ mod tests {
                 ])
             })
         }
+        fn actions(&self, p: &str) -> Result<Vec<Action>> {
+            Self::check(p)?;
+            Ok(match p {
+                "a" => vec![
+                    Action::new("start", "Start"),
+                    Action {
+                        confirm: true,
+                        sep: true,
+                        ..Action::new("stop", "Stop\tnow")
+                    },
+                    Action {
+                        prompt: vec!["user".into(), "pass,word".into()],
+                        ..Action::new("login", "SSH login...")
+                    },
+                ],
+                _ => Vec::new(),
+            })
+        }
+        fn run_action(
+            &self,
+            p: &str,
+            id: &str,
+            args: &[&str],
+            c: &dyn Fn() -> bool,
+        ) -> Option<Result<()>> {
+            match (id, c()) {
+                (_, true) => Some(Err(Error::new(abi::CANCELLED, "cancelled"))),
+                ("start", _) => Some(Self::check(p)),
+                ("login", _) => {
+                    let f = format!("{p}:{}", args.join("|"));
+                    self.files().insert(f, Vec::new());
+                    Some(Ok(()))
+                }
+                _ => None,
+            }
+        }
     }
 
     static VX: abi::Vfs = vtable_ext::<Mem>();
+    static CX: abi::Commands = commands::<Mem>();
+
+    #[test]
+    fn items_cols_and_actions() {
+        assert_eq!(cols(&["running", "12.5", "a\tb"]), "running\t12.5\ta b");
+        assert_eq!(cols::<&str>(&[]), "");
+        let it = Item {
+            cols: cols(&["x", "1"]),
+            ..Item::dir("vm")
+        };
+        let e = it.entry();
+        // SAFETY: borrows `it`, alive here.
+        unsafe {
+            assert_eq!(e.cols.as_str(), Some("x\t1"));
+        }
+        assert_eq!(Item::dir("d").kind, abi::KIND_DIR);
+        assert_eq!(CX.size as usize, size_of::<abi::Commands>());
+        // SAFETY: test drives the vtables exactly like the host.
+        unsafe {
+            let mut fs: Handle = core::ptr::null_mut();
+            assert_eq!(VX.open.unwrap()(s("ok"), &mut fs), abi::OK);
+            let (list, run) = (CX.list.unwrap(), CX.run.unwrap());
+            let mut out = Str::EMPTY;
+            assert_eq!(list(fs, s("a"), &mut out), abi::OK);
+            assert_eq!(
+                out.as_str(),
+                Some(
+                    "start\tStart\nstop\tStop now\tconfirm\tsep\n\
+                     login\tSSH login...\tprompt=user,pass word\n"
+                )
+            );
+            assert_eq!(list(fs, s("b"), &mut out), abi::OK);
+            assert_eq!(out.as_str(), Some(""));
+            assert_eq!(list(fs, s("deny"), &mut out), abi::DENIED);
+            assert_eq!(list(fs, s("../x"), &mut out), abi::INVALID);
+            let none = core::ptr::null();
+            assert_eq!(run(fs, s("a"), s("start"), s(""), none), abi::OK);
+            assert_eq!(run(fs, s("deny"), s("start"), s(""), none), abi::DENIED);
+            assert_eq!(run(fs, s("a"), s("nope"), s(""), none), abi::UNSUPPORTED);
+            assert_eq!(run(fs, s("a"), s("login"), s("u\tpw"), none), abi::OK);
+            let job = Job {
+                size: size_of::<Job>() as u32,
+                cancel: (&raw const YES).cast(),
+                ctx: core::ptr::null_mut(),
+                progress: None,
+            };
+            assert_eq!(run(fs, s("a"), s("start"), s(""), &job), abi::CANCELLED);
+            let bad = Str {
+                ptr: [0xffu8].as_ptr(),
+                len: 1,
+            };
+            assert_eq!(run(fs, s("a"), bad, s(""), none), abi::INVALID);
+            let mut it: Handle = core::ptr::null_mut();
+            assert_eq!(VX.list_begin.unwrap()(fs, s(""), none, &mut it), abi::OK);
+            let mut buf = [Entry::default(); 4];
+            let mut n = 0;
+            let next = VX.list_next.unwrap();
+            assert_eq!(
+                next(it, buf.as_mut_ptr(), size_of::<Entry>(), 4, &mut n),
+                abi::OK
+            );
+            assert!(buf[..n].iter().any(|e| e.name.as_str() == Some("a:u|pw")));
+            VX.list_end.unwrap()(it);
+            VX.close.unwrap()(fs);
+        }
+        let plain = PluginRef::new(&VX);
+        let with = PluginRef::with_commands(&VX, &CX);
+        assert!(plain.0.commands.is_null() && !with.0.commands.is_null());
+    }
 
     #[test]
     fn optional_dir_size_and_properties() {

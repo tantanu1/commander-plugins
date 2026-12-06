@@ -25,6 +25,7 @@ pub fn item(name: String, size: i64, flags: i32, mtime_s: i64) -> Item {
         },
         mtime: mtime_s.checked_mul(1_000_000_000),
         link: flags & ATTR_SYMLINK != 0,
+        ..Default::default()
     }
 }
 

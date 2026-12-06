@@ -11,18 +11,20 @@
 //! waits at most 120 s and stops on cancel (the started command still finishes in the guest). Linux guests only
 //! (`/bin/sh`, `stat -c`, `base64`, `mktemp`; busybox is fine): a Windows VM has no `/bin/sh`
 //! and is UNSUPPORTED. The guest is looked up in `/cluster/resources` on every op (no cache:
-//! guests migrate).
+//! guests migrate); only guest-folder Properties reuse a 10 s snapshot.
 use crate::api::Api;
 use crate::fs::{
-    GuestInfo, Lister, Pve, Writer, dirs, is_new_connection, new_connection_error, no_folders,
-    not_found, unsupported,
+    GuestInfo, Listed, Lister, Pve, Writer, is_new_connection, new_connection_error, no_folders,
+    not_found, plain, unsupported,
 };
+use crate::guests;
+use crate::logins::{self, Login};
 use crate::path::{self, Guest, enc};
 use crate::ssh::{FOR_CONTAINERS, Ssh, SshCtx, flag, shq, ssh_io_error};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use commander_plugin_abi as abi;
-use commander_plugin_abi::glue::{Cancel, Error, Item, Result};
+use commander_plugin_abi::glue::{Action, Cancel, Error, Item, Result, valid_name};
 use commander_plugin_abi::iofs::{self, Flag, PluginFs, SharedFlag, cancelled};
 use commander_plugin_abi::shfs::{
     self, APPEND_B64_SH, ChildRead, ChildSink, PART_B64_SH, Shell, ShellFs, Sink, script_error,
@@ -32,6 +34,7 @@ use std::process::{Child, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+use zeroize::Zeroizing;
 
 /// The node / storage view's folder at the top.
 pub(crate) const STORAGE: &str = "_storage";
@@ -66,6 +69,13 @@ pub(crate) fn guest_error(e: io::Error, ctx: &SshCtx) -> Error {
     ctx.error(&e, FOR_CONTAINERS).unwrap_or_else(|| io_error(e))
 }
 
+fn guest_icon(g: Guest) -> u32 {
+    match g {
+        Guest::Qemu => abi::ICON_VM,
+        Guest::Lxc => abi::ICON_CONTAINER,
+    }
+}
+
 fn kind_name(g: Guest) -> &'static str {
     match g {
         Guest::Qemu => "VM",
@@ -76,14 +86,18 @@ fn kind_name(g: Guest) -> &'static str {
 /// A container: `pct exec <vmid> -- sh -c <script> sh <args...>` over SSH to its node.
 struct Lxc {
     ssh: Ssh,
-    vmid: u32,
+    /// `Some` = `pct exec` on the node; `None` = the container's own sshd (a saved login).
+    vmid: Option<u32>,
     /// Kills a running command (cleanup of a part file excepted).
     cancel: SharedFlag,
 }
 
 impl Lxc {
     fn spawn(&self, script: &str, args: &[&str], stdin: Stdio, stdout: Stdio) -> io::Result<Child> {
-        let mut remote = format!("pct exec {} -- sh -c {} sh", self.vmid, shq(script));
+        let mut remote = match self.vmid {
+            Some(id) => format!("pct exec {id} -- sh -c {} sh", shq(script)),
+            None => format!("sh -c {} sh", shq(script)),
+        };
         for a in args {
             remote.push(' ');
             remote.push_str(&shq(a));
@@ -443,8 +457,40 @@ impl Pve {
         self.conn.as_ref().map(|c| c.ssh_ctx()).unwrap_or_default()
     }
 
-    fn guest_err(&self, e: io::Error) -> Error {
-        guest_error(e, &self.ssh_ctx())
+    /// [`Pve::ssh_ctx`] + the container login target of `vmid` (if its shell used one).
+    fn ssh_ctx_for(&self, vmid: u32) -> SshCtx {
+        let mut ctx = self.ssh_ctx();
+        if let Some(c) = &self.conn {
+            ctx.ct_target = c.ct_target(vmid);
+        }
+        ctx
+    }
+
+    fn guest_err(&self, vmid: u32, e: io::Error) -> Error {
+        guest_error(e, &self.ssh_ctx_for(vmid))
+    }
+
+    /// The saved SSH login of container `vmid` (bookmark mounts only).
+    fn ct_login(&self, vmid: u32) -> Result<Option<Login>> {
+        let c = self.conn()?;
+        match (&c.bookmark, &c.logins) {
+            (Some(b), Some(l)) => l.get(b, vmid).map_err(|m| Error::new(abi::IO, m)),
+            _ => Ok(None),
+        }
+    }
+
+    /// A container's IPv4 for SSH (`/nodes/{n}/lxc/{id}/interfaces`).
+    fn ct_ip(&self, node: &str, vmid: u32) -> Result<String> {
+        let v = self
+            .conn()?
+            .api
+            .get(&format!("/nodes/{}/lxc/{vmid}/interfaces", enc(node)))?;
+        guests::ct_ipv4(&v).ok_or_else(|| {
+            Error::new(
+                abi::IO,
+                format!("pve: CT {vmid} has no IPv4 address to SSH to (is its network up?)"),
+            )
+        })
     }
 
     /// Where `p` goes; without a connection everything is the bookmark list.
@@ -490,11 +536,30 @@ impl Pve {
         let g = self.running(vmid)?;
         let c = self.conn()?;
         Ok(match g.kind {
-            Guest::Lxc => Box::new(Lxc {
-                ssh: c.ssh(&g.node)?,
-                vmid,
-                cancel,
-            }),
+            Guest::Lxc => match self.ct_login(vmid)? {
+                // Its own sshd as that user, through the node (CT IPs are often unreachable).
+                Some(l) => {
+                    let ip = self.ct_ip(&g.node, vmid)?;
+                    let ssh = c
+                        .ssh(&g.node)?
+                        .via_jump(&l.user, &ip, l.password)
+                        .map_err(|m| Error::new(abi::UNSUPPORTED, format!("pve: {m}")))?;
+                    c.set_ct_target(vmid, Some(format!("{}@{ip}", l.user)));
+                    Box::new(Lxc {
+                        ssh,
+                        vmid: None,
+                        cancel,
+                    })
+                }
+                None => {
+                    c.set_ct_target(vmid, None);
+                    Box::new(Lxc {
+                        ssh: c.ssh(&g.node)?,
+                        vmid: Some(vmid),
+                        cancel,
+                    })
+                }
+            },
             Guest::Qemu => Box::new(Agent {
                 api: Arc::clone(&c.api),
                 node: g.node,
@@ -531,7 +596,7 @@ impl Pve {
                 // `timeout 600` in the guest; the agent wait by 6x its deadline; cancel works).
                 let sh = self.guest_shell_waiting(vmid, cancel, 6)?;
                 let abs = shfs::abs(rest).map_err(io_error)?;
-                shfs::dir_size(&sh, &abs).map_err(|e| self.guest_err(e))
+                shfs::dir_size(&sh, &abs).map_err(|e| self.guest_err(vmid, e))
             })()),
         }
     }
@@ -551,20 +616,127 @@ impl Pve {
             Ok(Route::Guest(vmid, dir, rest)) => Some((|| {
                 let sh = self.guest_shell(vmid, cancel)?;
                 let abs = shfs::abs(rest).map_err(io_error)?;
-                let mut rows = shfs::properties(&sh, &abs).map_err(|e| self.guest_err(e))?;
+                let mut rows = shfs::properties(&sh, &abs).map_err(|e| self.guest_err(vmid, e))?;
                 rows.insert(0, ("Guest".into(), dir.into()));
                 Ok(rows)
             })()),
         }
     }
 
-    fn top_items(&self) -> Result<Vec<Item>> {
+    /// `_storage` + one folder per guest (VM / container icon, the status / CPU / memory /
+    /// uptime / network columns), from one `/cluster/resources` call.
+    fn top_items(&self) -> Result<Listed> {
         let mut gs: Vec<GuestInfo> = self.guests()?.into_iter().filter(|g| !g.template).collect();
         gs.sort_by_key(|g| g.vmid);
-        let names: Vec<String> = std::iter::once(STORAGE.to_owned())
-            .chain(gs.iter().map(GuestInfo::dir))
-            .collect();
-        Ok(dirs(names.iter().map(String::as_str)))
+        let storage = (Item::dir(STORAGE), abi::ICON_STORAGE);
+        let rows = gs
+            .iter()
+            .map(|g| {
+                let it = Item {
+                    cols: guests::cols(g),
+                    ..Item::dir(g.dir())
+                };
+                (it, guest_icon(g.kind))
+            })
+            .filter(|(i, _)| valid_name(&i.name));
+        Ok(std::iter::once(storage).chain(rows).collect())
+    }
+
+    /// Right-click actions: a guest folder's power actions for its status (+ a container's SSH
+    /// login); nothing elsewhere.
+    pub fn actions(&self, p: &str) -> Result<Vec<Action>> {
+        if self.conn.is_none() {
+            return Ok(Vec::new());
+        }
+        let Ok(Route::Guest(vmid, _, "")) = self.route(p) else {
+            return Ok(Vec::new());
+        };
+        let g = self.guest(vmid)?;
+        let login = g.kind == Guest::Lxc && self.ct_login(vmid)?.is_some();
+        let mut v = guests::actions(&g, login);
+        if self.conn.as_ref().is_some_and(|c| c.bookmark.is_none()) {
+            v.retain(|a| a.id != guests::SSH_LOGIN && a.id != guests::SSH_LOGOUT);
+        }
+        Ok(v)
+    }
+
+    pub(crate) fn guest(&self, vmid: u32) -> Result<GuestInfo> {
+        self.guests()?
+            .into_iter()
+            .find(|g| g.vmid == vmid)
+            .ok_or_else(|| not_found(&vmid.to_string()))
+    }
+
+    /// Run action `id` on a guest folder: a power action (if valid for its status now; waits
+    /// for the Proxmox task) or the container SSH login (`args` = user, password) / clearing
+    /// it. `None` = unknown action.
+    pub fn run_action(
+        &self,
+        p: &str,
+        id: &str,
+        args: &[&str],
+        cancelled: &dyn Fn() -> bool,
+    ) -> Option<Result<()>> {
+        let vmid = match self.route(p) {
+            Ok(Route::Guest(vmid, _, "")) if self.conn.is_some() => vmid,
+            Ok(_) => return None,
+            Err(e) => return Some(Err(e)),
+        };
+        if id == guests::SSH_LOGIN || id == guests::SSH_LOGOUT {
+            return Some(self.set_ct_login(vmid, id, args));
+        }
+        let (cmd, params) = guests::power_call(id)?;
+        Some((|| {
+            let g = self.guest(vmid)?;
+            if !guests::actions(&g, false).iter().any(|a| a.id == id) {
+                return Err(Error::new(
+                    abi::INVALID,
+                    format!(
+                        "pve: {} {vmid} is {}: can't {id} it now",
+                        kind_name(g.kind),
+                        g.status
+                    ),
+                ));
+            }
+            let api = &self.conn()?.api;
+            let path = format!(
+                "/nodes/{}/{}/{vmid}/status/{cmd}",
+                enc(&g.node),
+                g.kind.api()
+            );
+            let task = api.post(&path, params)?;
+            api.wait(&task, cancelled)
+        })())
+    }
+
+    /// Save (`args` = user, password) or clear a container's SSH login.
+    fn set_ct_login(&self, vmid: u32, id: &str, args: &[&str]) -> Result<()> {
+        let c = self.conn()?;
+        let (Some(b), Some(l)) = (&c.bookmark, &c.logins) else {
+            return Err(unsupported(
+                "pve: container logins are kept per saved server (not for a connection test)",
+            ));
+        };
+        let g = self.guest(vmid)?;
+        if g.kind != Guest::Lxc {
+            return Err(unsupported("pve: SSH logins are for containers"));
+        }
+        let login = match (id, args) {
+            (guests::SSH_LOGOUT, _) => None,
+            (_, [user, password]) if logins::valid_user(user) => Some(Login {
+                user: (*user).to_owned(),
+                password: Zeroizing::new((*password).to_owned()),
+            }),
+            _ => {
+                return Err(Error::new(
+                    abi::INVALID,
+                    "pve: an SSH user (no spaces, @ or leading -) and a password",
+                ));
+            }
+        };
+        c.set_ct_target(vmid, None);
+        l.set(b, vmid, login.as_ref())
+            .map_err(|m| Error::new(abi::IO, format!("pve: {m}")))
     }
 
     pub fn list(&self, dir: &str) -> Result<Lister> {
@@ -576,11 +748,11 @@ impl Pve {
                 let no = AtomicBool::new(false);
                 self.guest_fs(vmid, flag(None))?
                     .list_links(rest, &no, &mut |e, l| v.extend(iofs::item(e, l)))
-                    .map_err(|e| self.guest_err(e))?;
-                v
+                    .map_err(|e| self.guest_err(vmid, e))?;
+                plain(v)
             }
         };
-        Ok(items.into_iter())
+        Ok(Lister::new(items))
     }
 
     pub fn stat(&self, p: &str) -> Result<Item> {
@@ -590,13 +762,14 @@ impl Pve {
             Route::Guest(_, dir, "") => self
                 .top_items()?
                 .into_iter()
+                .map(|(i, _)| i)
                 .find(|i| i.name == dir)
                 .ok_or_else(|| not_found(p)),
             Route::Guest(vmid, _, rest) => {
                 let (e, l) = self
                     .guest_fs(vmid, flag(None))?
                     .stat_link(rest)
-                    .map_err(|e| self.guest_err(e))?;
+                    .map_err(|e| self.guest_err(vmid, e))?;
                 iofs::item(e, l).ok_or_else(|| not_found(p))
             }
         }
@@ -614,7 +787,7 @@ impl Pve {
                 let cancel = flag(cancel);
                 self.guest_fs(vmid, Arc::clone(&cancel))?
                     .reader(rest, offset, &cancel)
-                    .map_err(|e| self.guest_err(e))
+                    .map_err(|e| self.guest_err(vmid, e))
             }
             _ => Err(unsupported(format!("pve: {p} is a folder"))),
         }
@@ -627,8 +800,8 @@ impl Pve {
                 let cancel = flag(Some(cancel));
                 self.guest_fs(vmid, Arc::clone(&cancel))?
                     .writer(rest, overwrite, None, &cancel)
-                    .map(|w| Writer::Guest(w, self.ssh_ctx()))
-                    .map_err(|e| self.guest_err(e))
+                    .map(|w| Writer::Guest(w, self.ssh_ctx_for(vmid)))
+                    .map_err(|e| self.guest_err(vmid, e))
             }
             _ => Err(unsupported(
                 "pve: files go inside a guest folder or into _storage",
@@ -641,7 +814,7 @@ impl Pve {
             Route::Guest(vmid, _, rest) if !rest.is_empty() => self
                 .guest_fs(vmid, flag(None))?
                 .mkdir(rest)
-                .map_err(|e| self.guest_err(e)),
+                .map_err(|e| self.guest_err(vmid, e)),
             _ => Err(no_folders()),
         }
     }
@@ -651,7 +824,7 @@ impl Pve {
             Route::Guest(vmid, _, rest) if !rest.is_empty() => self
                 .guest_fs(vmid, flag(None))?
                 .remove_dir(rest)
-                .map_err(|e| self.guest_err(e)),
+                .map_err(|e| self.guest_err(vmid, e)),
             _ => Err(no_folders()),
         }
     }
@@ -662,7 +835,7 @@ impl Pve {
             Route::Guest(vmid, _, rest) if !rest.is_empty() => self
                 .guest_fs(vmid, flag(None))?
                 .remove_file(rest)
-                .map_err(|e| self.guest_err(e)),
+                .map_err(|e| self.guest_err(vmid, e)),
             _ => Err(unsupported("pve: only files can be deleted here")),
         }
     }
@@ -675,7 +848,7 @@ impl Pve {
             {
                 self.guest_fs(x, flag(None))?
                     .rename(a, b)
-                    .map_err(|e| self.guest_err(e))
+                    .map_err(|e| self.guest_err(x, e))
             }
             _ => Err(unsupported(
                 "pve: rename works inside one guest, or inside _storage",
@@ -715,7 +888,7 @@ mod tests {
         let yes: SharedFlag = Arc::new(AtomicBool::new(true));
         let ct = Lxc {
             ssh: Ssh::local_pct(),
-            vmid: 1,
+            vmid: Some(1),
             cancel: Arc::clone(&yes),
         };
         if ct.run("true", &[]).is_ok() {

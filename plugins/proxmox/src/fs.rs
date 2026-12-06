@@ -31,7 +31,38 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use zeroize::Zeroizing;
 
-pub type Lister = std::vec::IntoIter<Item>;
+/// Listed entries with their icon hints (`abi::ICON_*`, 0 = plain).
+pub(crate) type Listed = Vec<(Item, u32)>;
+
+/// A listing: items handed out in batches, each one's icon hint kept beside it.
+pub struct Lister {
+    items: std::vec::IntoIter<Item>,
+    icons: HashMap<String, u32>,
+}
+
+impl Lister {
+    pub(crate) fn new(v: Listed) -> Self {
+        let icons = v
+            .iter()
+            .filter(|(_, i)| *i != 0)
+            .map(|(it, i)| (it.name.clone(), *i))
+            .collect();
+        let items: Vec<Item> = v.into_iter().map(|(it, _)| it).collect();
+        Self {
+            items: items.into_iter(),
+            icons,
+        }
+    }
+
+    pub(crate) fn next_batch(&mut self, cap: usize) -> Vec<Item> {
+        self.items.by_ref().take(cap).collect()
+    }
+
+    /// The icon hint of a listed item (0 = plain).
+    pub(crate) fn icon(&self, item: &Item) -> u32 {
+        self.icons.get(&item.name).copied().unwrap_or(0)
+    }
+}
 
 type Marks = fn() -> std::result::Result<Bookmarks, String>;
 
@@ -52,6 +83,42 @@ pub(crate) struct Conn {
     pub(crate) ssh: Mutex<HashMap<String, Ssh>>,
     /// Longest wait for one guest agent exec.
     pub(crate) agent_deadline: std::time::Duration,
+    /// The bookmark name (`None` for `@test`): key of the container logins.
+    pub(crate) bookmark: Option<String>,
+    /// Per-container SSH logins (`pve-logins.toml`).
+    pub(crate) logins: Option<crate::logins::Logins>,
+    /// vmid -> `user@ip` of the container login its last shell used (to tell a refused
+    /// container login from a refused node login when the error reaches the top).
+    // ponytail: shared per vmid, not carried per op: two concurrent ops on one CT while its
+    // login is changed could name the old target in a refusal message (cosmetic).
+    ct_targets: Mutex<HashMap<u32, String>>,
+    /// The last `/cluster/resources` guests: guest-folder Properties (one per row when the
+    /// host shows property columns) reuse them for [`SNAP_TTL`].
+    guests_snap: Snap<Vec<GuestInfo>>,
+    /// HA sid (`vm:100`) -> group, from `/cluster/ha/resources`, for [`SNAP_TTL`].
+    ha_snap: Snap<HashMap<String, String>>,
+}
+
+/// How long a cluster snapshot serves Properties.
+// ponytail: fixed 10 s; a guest's Properties can lag a change made elsewhere by that much.
+const SNAP_TTL: std::time::Duration = std::time::Duration::from_secs(10);
+
+type Snap<T> = Mutex<Option<(std::time::Instant, T)>>;
+
+/// `m`'s value if younger than [`SNAP_TTL`], else `f()` (stored).
+fn cached<T: Clone>(m: &Snap<T>, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    if let Some((at, v)) = &*m.lock().unwrap_or_else(PoisonError::into_inner)
+        && at.elapsed() < SNAP_TTL
+    {
+        return Ok(v.clone());
+    }
+    let v = f()?;
+    store(m, v.clone());
+    Ok(v)
+}
+
+fn store<T>(m: &Snap<T>, v: T) {
+    *m.lock().unwrap_or_else(PoisonError::into_inner) = Some((std::time::Instant::now(), v));
 }
 
 impl Conn {
@@ -65,7 +132,27 @@ impl Conn {
                 .as_ref()
                 .map(|p| p.to_string_lossy().into_owned()),
             password: self.ssh_pass.is_some(),
+            ct_target: None,
         }
+    }
+
+    pub(crate) fn ct_target(&self, vmid: u32) -> Option<String> {
+        self.ct_targets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&vmid)
+            .cloned()
+    }
+
+    pub(crate) fn set_ct_target(&self, vmid: u32, t: Option<String>) {
+        let mut m = self
+            .ct_targets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match t {
+            Some(t) => m.insert(vmid, t),
+            None => m.remove(&vmid),
+        };
     }
 
     fn new_ssh(&self, host: &str) -> Ssh {
@@ -187,6 +274,16 @@ pub(crate) fn new_connection_error() -> Error {
     )
 }
 
+/// `items`, all with `icon`.
+fn iconed(items: Vec<Item>, icon: u32) -> Listed {
+    items.into_iter().map(|i| (i, icon)).collect()
+}
+
+/// `items` without an icon hint.
+pub(crate) fn plain(items: Vec<Item>) -> Listed {
+    iconed(items, 0)
+}
+
 /// `<n> bytes`.
 fn bytes(n: u64) -> String {
     format!("{n} bytes")
@@ -215,6 +312,7 @@ fn file(name: String, size: u64, mtime: Option<i64>) -> Item {
         size,
         mtime,
         link: false,
+        ..Default::default()
     }
 }
 
@@ -457,6 +555,11 @@ impl Pve {
                 edit: (!test).then(|| format!("pve://{name}")),
                 ssh: Mutex::default(),
                 agent_deadline: crate::top::AGENT_DEADLINE,
+                bookmark: (!test).then(|| name.to_owned()),
+                logins: crate::logins::Logins::default_file(),
+                ct_targets: Mutex::default(),
+                guests_snap: Mutex::default(),
+                ha_snap: Mutex::default(),
             }),
             marks,
         })
@@ -522,10 +625,10 @@ impl Pve {
             .ok_or_else(|| not_found(file))
     }
 
-    /// Every guest of the cluster (templates included).
+    /// Every guest of the cluster (templates included), fresh (also refreshes the snapshot).
     pub(crate) fn guests(&self) -> Result<Vec<GuestInfo>> {
         let all = arr(self.api()?.get("/cluster/resources?type=vm")?);
-        Ok(all
+        let v: Vec<GuestInfo> = all
             .iter()
             .filter_map(|r| {
                 let kind = match r["type"].as_str()? {
@@ -543,7 +646,26 @@ impl Pve {
                     raw: r.clone(),
                 })
             })
-            .collect())
+            .collect();
+        store(&self.conn()?.guests_snap, v.clone());
+        Ok(v)
+    }
+
+    /// HA sid -> group (`/cluster/ha/resources`; empty if unreadable or groupless, PVE 9 has
+    /// rules instead of groups).
+    fn ha_groups(&self) -> Result<HashMap<String, String>> {
+        cached(&self.conn()?.ha_snap, || {
+            Ok(match self.api()?.get("/cluster/ha/resources") {
+                Ok(v) => arr(v)
+                    .iter()
+                    .filter_map(|r| {
+                        let g = r["group"].as_str().filter(|g| !g.is_empty())?;
+                        Some((r["sid"].as_str()?.to_owned(), g.to_owned()))
+                    })
+                    .collect(),
+                Err(_) => HashMap::new(),
+            })
+        })
     }
 
     /// Node and kind of guest `vmid`, anywhere in the cluster (`/cluster/resources`).
@@ -617,7 +739,7 @@ impl Pve {
     }
 
     /// Entries of a `_storage` folder (the bookmark list without a connection).
-    pub(crate) fn items(&self, dir: &str) -> Result<Vec<Item>> {
+    pub(crate) fn items(&self, dir: &str) -> Result<Listed> {
         if self.conn.is_none() {
             return match dir {
                 "" => {
@@ -626,7 +748,7 @@ impl Pve {
                         .keys()
                         .map(String::as_str)
                         .filter(|n| *n != NEW_CONNECTION);
-                    Ok(dirs(std::iter::once(NEW_CONNECTION).chain(names)))
+                    Ok(plain(dirs(std::iter::once(NEW_CONNECTION).chain(names))))
                 }
                 _ => Err(not_found(dir)),
             };
@@ -638,27 +760,33 @@ impl Pve {
                 let mut names: Vec<&str> =
                     nodes.iter().filter_map(|n| n["node"].as_str()).collect();
                 names.sort_unstable();
-                dirs(names)
+                iconed(dirs(names), abi::ICON_SERVER)
             }
-            Loc::Node(_) => dirs(path::SECTIONS),
+            Loc::Node(_) => plain(dirs(path::SECTIONS)),
             Loc::Storages(n) => {
                 let st = arr(api.get(&format!("/nodes/{}/storage", enc(n)))?);
                 let mut names: Vec<&str> =
                     st.iter().filter_map(|s| s["storage"].as_str()).collect();
                 names.sort_unstable();
-                dirs(names)
+                iconed(dirs(names), abi::ICON_STORAGE)
             }
-            Loc::Storage(n, s) => dirs(self.storage_types(n, s)?),
-            Loc::Content(n, s, c) => self
-                .volumes(n, s, c)?
-                .iter()
-                .map(|e| {
-                    let name = path::vol_name(e["volid"].as_str().unwrap_or(""));
-                    let mtime = e["ctime"].as_i64().map(|t| t.saturating_mul(1_000_000_000));
-                    file(name.to_owned(), e["size"].as_u64().unwrap_or(0), mtime)
-                })
-                .filter(|i| valid_name(&i.name))
-                .collect(),
+            Loc::Storage(n, s) => plain(dirs(self.storage_types(n, s)?)),
+            Loc::Content(n, s, c) => {
+                let files = self
+                    .volumes(n, s, c)?
+                    .iter()
+                    .map(|e| {
+                        let name = path::vol_name(e["volid"].as_str().unwrap_or(""));
+                        let mtime = e["ctime"].as_i64().map(|t| t.saturating_mul(1_000_000_000));
+                        file(name.to_owned(), e["size"].as_u64().unwrap_or(0), mtime)
+                    })
+                    .filter(|i| valid_name(&i.name))
+                    .collect();
+                match is_disk_ctype(c) {
+                    true => iconed(files, abi::ICON_DISK),
+                    false => plain(files),
+                }
+            }
             Loc::Guests(n, g) => {
                 let mut gs: Vec<(u32, String)> =
                     arr(api.get(&format!("/nodes/{}/{}", enc(n), g.api()))?)
@@ -672,13 +800,19 @@ impl Pve {
                         })
                         .collect();
                 gs.sort_unstable();
-                dirs(gs.iter().map(|(_, n)| n.as_str()))
+                let icon = match g {
+                    Guest::Qemu => abi::ICON_VM,
+                    Guest::Lxc => abi::ICON_CONTAINER,
+                };
+                iconed(dirs(gs.iter().map(|(_, n)| n.as_str())), icon)
             }
-            Loc::GuestDir(n, g, vmid) => self
-                .guest_disks(n, g, vmid)?
-                .into_iter()
-                .map(|d| file(d.file(), d.size, None))
-                .collect(),
+            Loc::GuestDir(n, g, vmid) => iconed(
+                self.guest_disks(n, g, vmid)?
+                    .into_iter()
+                    .map(|d| file(d.file(), d.size, None))
+                    .collect(),
+                abi::ICON_DISK,
+            ),
             Loc::Volume(_) | Loc::Disk(..) => return Err(not_found(dir)),
         })
     }
@@ -800,10 +934,10 @@ impl Pve {
         })
     }
 
-    /// Properties rows of guest `vmid` (`/cluster/resources`).
+    /// Properties rows of guest `vmid` (the `/cluster/resources` snapshot; the HA group list
+    /// only for an HA-managed guest).
     pub(crate) fn guest_rows(&self, vmid: u32) -> Result<glue::Props> {
-        let g = self
-            .guests()?
+        let g = cached(&self.conn()?.guests_snap, || self.guests())?
             .into_iter()
             .find(|g| g.vmid == vmid)
             .ok_or_else(|| not_found(&vmid.to_string()))?;
@@ -838,6 +972,16 @@ impl Pve {
             "Tags",
             r["tags"].as_str().filter(|t| !t.is_empty()).map(Into::into),
         );
+        let text = |k: &str| r[k].as_str().filter(|t| !t.is_empty()).map(String::from);
+        rows.add("Pool", text("pool"));
+        if let Some(state) = text("hastate") {
+            let sid = match g.kind {
+                Guest::Qemu => format!("vm:{vmid}"),
+                Guest::Lxc => format!("ct:{vmid}"),
+            };
+            rows.add("HA group", self.ha_groups()?.remove(&sid));
+            rows.add("HA state", Some(state));
+        }
         Ok(rows.0)
     }
 
@@ -848,6 +992,7 @@ impl Pve {
         let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
         self.items(parent)?
             .into_iter()
+            .map(|(i, _)| i)
             .find(|i| i.name == name)
             .ok_or_else(|| not_found(path))
     }

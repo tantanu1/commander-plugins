@@ -33,6 +33,7 @@ impl From<Item> for glue::Item {
             size: it.size,
             mtime: it.mtime,
             link: false,
+            ..Default::default()
         }
     }
 }
@@ -60,6 +61,14 @@ impl glue::Fs for S3 {
             .into_iter()
             .map(Into::into)
             .collect())
+    }
+
+    fn icon(l: &Lister, it: &glue::Item) -> u32 {
+        // `<New connection>` stays a plain folder.
+        match it.kind == abi::KIND_DIR && it.name != fs::NEW_CONNECTION {
+            true => l.icon,
+            false => 0,
+        }
     }
 
     fn stat(&self, path: &str) -> Result<glue::Item> {

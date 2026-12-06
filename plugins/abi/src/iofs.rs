@@ -200,6 +200,7 @@ pub fn item(e: Entry, link: bool) -> Option<Item> {
         size: e.size,
         mtime,
         link,
+        ..Default::default()
     })
 }
 

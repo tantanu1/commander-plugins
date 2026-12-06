@@ -100,6 +100,7 @@ fn item(name: String, m: &Metadata) -> Item {
         mtime: m.mtime.map(|s| i64::from(s) * 1_000_000_000),
         // The host never recurses through a link (delete would empty its target).
         link: ty.is_symlink(),
+        ..Default::default()
     }
 }
 

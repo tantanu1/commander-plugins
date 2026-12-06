@@ -73,6 +73,17 @@ extern "C" {
 #define CMDR_ATTR_LINK 1u /* the entry is a link (kind = what it points at): the host browses
                            * into a linked dir, but delete removes only the link and
                            * copy/move never recurse through it */
+/* attrs bits 8..15: icon hint; 0 or an unknown value = the usual folder / file icon.
+ * ACCOUNT / BUCKET: dirs only. VM..DISK (Commander 0.0.55+): dirs and files. */
+#define CMDR_ATTR_ICON_SHIFT 8u
+#define CMDR_ATTR_ICON_MASK (0xffu << CMDR_ATTR_ICON_SHIFT)
+#define CMDR_ICON_ACCOUNT 1u /* a login / profile / connection */
+#define CMDR_ICON_BUCKET 2u  /* a bucket / container */
+#define CMDR_ICON_VM 3u        /* a virtual machine */
+#define CMDR_ICON_CONTAINER 4u /* a container (LXC, docker, ...) */
+#define CMDR_ICON_SERVER 5u    /* a node / host */
+#define CMDR_ICON_STORAGE 6u   /* a storage / datastore */
+#define CMDR_ICON_DISK 7u      /* a disk image / volume */
 
 /* write_open flags */
 #define CMDR_WRITE_OVERWRITE 1u /* replace an existing file; without it: CMDR_EXISTS */
@@ -93,6 +104,12 @@ typedef struct cmdr_entry {
     int64_t mtime_ns;   /* unix ns; INT64_MIN = unknown */
     uint32_t attrs;     /* os-ish bits, 0 = none */
     uint32_t reserved;  /* 0 */
+    /* append-only below (Commander 0.0.55+; older hosts pass a smaller entry_size) */
+    /* Plugin columns: TAB-separated RAW values in plugin.toml [[vfs.columns]] order, "" = none:
+     * text as is; bytes = integer; percent = decimal 0..100; duration = seconds; ratio_bytes =
+     * "used/total" (integers). The host formats and sorts them. list_next only (stat: ignored);
+     * valid like `name`. */
+    cmdr_str cols;
 } cmdr_entry;
 
 /* Long-call context (may be NULL). `cancel` points at a byte the host sets to nonzero when the
@@ -185,13 +202,28 @@ typedef struct cmdr_vfs {
     int32_t (*properties)(void* fs, cmdr_str path, const cmdr_job* job, cmdr_str* out);
 } cmdr_vfs;
 
+/* Plugin actions (Commander 0.0.55+; older hosts never call them): the host's right-click menu on
+ * an entry of this plugin. Both run on a worker thread, serial lock as usual.
+ * list: *out = UTF-8 lines "id\tlabel[\tflag...]\n" for `path`, in menu order, valid until the
+ *   next call on this thread; "" = none. Flags: "confirm" (the host asks Yes/No first),
+ *   "prompt=<field>[,<field>...]" (the host asks for those values first; a field named
+ *   "password" or ending in "password" is masked), "sep" (a separator line before it). ids and
+ *   labels: no TAB / control chars. Only actions valid now (e.g. for the item's state).
+ * run: run action `id` on `path`; args = the prompt values TAB-separated in field order ("" if
+ *   none; secrets: never log them). Poll job->cancel. The host rereads the panel after CMDR_OK. */
+typedef struct cmdr_commands {
+    uint32_t size;
+    int32_t (*list)(void* fs, cmdr_str path, cmdr_str* out);
+    int32_t (*run)(void* fs, cmdr_str path, cmdr_str id, cmdr_str args, const cmdr_job* job);
+} cmdr_commands;
+
 typedef struct cmdr_plugin {
     uint32_t size;
     uint32_t abi; /* must equal CMDR_ABI */
     const cmdr_vfs* vfs; /* NULL = kind absent */
     const void* viewer;   /* reserved, NULL */
-    const void* columns;  /* reserved, NULL */
-    const void* commands; /* reserved, NULL */
+    const void* columns;  /* reserved, NULL (columns: plugin.toml [[vfs.columns]] + entry.cols) */
+    const cmdr_commands* commands; /* NULL = no actions (Commander 0.0.55+) */
 } cmdr_plugin;
 
 /* `host` stays valid until the library is unloaded. */

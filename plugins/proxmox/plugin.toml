@@ -1,6 +1,6 @@
 id = "proxmox"
 name = "Proxmox VE"
-version = "0.1.0"
+version = "0.1.1"
 abi = 1
 transport = "dylib"
 kinds = ["vfs"]
@@ -11,6 +11,32 @@ linux = "libcommander_proxmox.so"
 macos = "libcommander_proxmox.dylib"
 [vfs]
 scheme = "pve"
+# Guest rows at pve://<server>/ (Commander 0.0.55+; older hosts ignore them). Order = the
+# plugin's cols values (guests.rs COLUMNS).
+[[vfs.columns]]
+key = "status"
+label = "Status"
+type = "text"
+[[vfs.columns]]
+key = "cpu"
+label = "CPU"
+type = "percent"
+[[vfs.columns]]
+key = "memory"
+label = "Memory"
+type = "ratio_bytes"
+[[vfs.columns]]
+key = "uptime"
+label = "Uptime"
+type = "duration"
+[[vfs.columns]]
+key = "net_rx"
+label = "Net RX"
+type = "bytes"
+[[vfs.columns]]
+key = "net_tx"
+label = "Net TX"
+type = "bytes"
 [drive]
 label = "pve"
 root = "pve://"

@@ -1,6 +1,6 @@
 id = "sevenzip"
 name = "7-Zip archives"
-version = "0.1.3"
+version = "0.1.4"
 abi = 1
 transport = "dylib"
 kinds = ["vfs"]

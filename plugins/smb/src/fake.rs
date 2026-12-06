@@ -120,6 +120,7 @@ impl Session for Fake {
                     size: d.len() as u64,
                     mtime: Some(0),
                     link: false,
+                    ..Default::default()
                 }),
                 (_, None) => Err(err(abi::NOT_FOUND, share, p)),
             }

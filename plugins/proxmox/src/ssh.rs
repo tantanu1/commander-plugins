@@ -49,16 +49,29 @@ pub(crate) fn ssh_expired(reason: &str, purpose: &str, edit: Option<String>) -> 
 
 /// The helper's text: prints `$CMDR_SSH_PASS` (Windows: UTF-8 code page, delayed expansion so
 /// `& | < > ^ !` stay literal).
+/// With `CMDR_SSH_CT_PROMPT` set (a container login through the node: `<user>@<ip>'s password`,
+/// `CMDR_SSH_CT_PROMPT_LEN` its length) a prompt STARTING with exactly that gets
+/// `CMDR_SSH_CT_PASS`, any other (the node's) `CMDR_SSH_PASS`. User names are portable
+/// ([`crate::logins::valid_user`]) and IPs plain, so the text is safe in cmd.
 #[cfg(windows)]
 const ASKPASS: (&str, &str) = (
     "askpass.cmd",
-    "@echo off\r\nchcp 65001>nul\r\nsetlocal EnableDelayedExpansion\r\necho(!CMDR_SSH_PASS!\r\n",
+    "@echo off\r\nchcp 65001>nul\r\nsetlocal EnableDelayedExpansion\r\nset \"p=%~1\"\r\n\
+     if defined CMDR_SSH_CT_PROMPT (\r\n  set \"h=!p:~0,%CMDR_SSH_CT_PROMPT_LEN%!\"\r\n\
+     if \"!h!\"==\"!CMDR_SSH_CT_PROMPT!\" (\r\n    echo(!CMDR_SSH_CT_PASS!\r\n    exit /b 0\r\n  )\r\n)\r\n\
+     echo(!CMDR_SSH_PASS!\r\n",
 );
 #[cfg(not(windows))]
 const ASKPASS: (&str, &str) = (
     "askpass.sh",
-    "#!/bin/sh\nprintf '%s\\n' \"$CMDR_SSH_PASS\"\n",
+    "#!/bin/sh\nif [ -n \"$CMDR_SSH_CT_PROMPT\" ]; then case \"$1\" in \"$CMDR_SSH_CT_PROMPT\"*) \
+     printf '%s\\n' \"$CMDR_SSH_CT_PASS\"; exit 0;; esac; fi\nprintf '%s\\n' \"$CMDR_SSH_PASS\"\n",
 );
+
+/// The password prompt ssh shows for `target` (`user@host`).
+fn password_prompt(target: &str) -> String {
+    format!("{target}'s password")
+}
 
 /// The `SSH_ASKPASS` helper in one fixed per-user dir (`<temp>/commander-pve-<user>`, 0700 on
 /// unix; refused when it is a link or open to others), (re)written once per process.
@@ -255,6 +268,8 @@ pub(crate) struct SshCtx {
     pub(crate) identity: Option<String>,
     /// A password is configured (used or not).
     pub(crate) password: bool,
+    /// A container login (`user@ip`) whose refusal means "set the login again", not the node's.
+    pub(crate) ct_target: Option<String>,
 }
 
 impl SshCtx {
@@ -263,6 +278,16 @@ impl SshCtx {
     pub(crate) fn error(&self, e: &io::Error, purpose: &str) -> Option<Error> {
         let x = e.get_ref()?;
         if let Some(a) = x.downcast_ref::<SshAuth>() {
+            if let Some(t) = self.ct_target.as_deref().filter(|t| a.0.contains(t)) {
+                let x = Expired {
+                    msg: format!(
+                        "The container login {t} was refused ({}): set it again with SSH login... on the container.",
+                        a.0.trim_end_matches('.')
+                    ),
+                    ..Expired::default()
+                };
+                return Some(Error::new(abi::AUTH_EXPIRED, x.detail()));
+            }
             let reason = noted(self.note.as_deref(), &a.0);
             return Some(ssh_expired(&reason, purpose, self.edit.clone()));
         }
@@ -280,6 +305,34 @@ impl SshCtx {
         let reason = noted(self.note.as_deref(), &reason);
         Some(ssh_expired(&reason, purpose, self.edit.clone()))
     }
+}
+
+/// A `ProxyCommand` line of `args`: unix = single-quoted for the shell ssh runs it with;
+/// Windows = double-quoted where needed (OpenSSH starts it without a shell). `%h:%p` stays for
+/// ssh to fill in.
+fn proxy_command(args: &[OsString]) -> String {
+    let quote = |a: &OsString| {
+        // ssh expands %-tokens in the whole line: a literal % (a key path) must be %%.
+        let a = match a.to_string_lossy() {
+            a if a == "%h:%p" => a,
+            a => a.replace('%', "%%").into(),
+        };
+        if cfg!(windows) {
+            match a.contains([' ', '"', '\t']) || a.is_empty() {
+                true => format!("\"{}\"", a.replace('"', "\\\"")),
+                false => a.into_owned(),
+            }
+        } else {
+            match a
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"/._-=:,%@+".contains(&b))
+            {
+                true => a.into_owned(),
+                false => shq(&a),
+            }
+        }
+    };
+    args.iter().map(quote).collect::<Vec<_>>().join(" ")
 }
 
 /// `OpenSSH_9.5p1, ...` / `OpenSSH_for_Windows_9.5p1, ...` -> (9, 5).
@@ -451,6 +504,9 @@ pub struct Ssh {
     who: String,
     /// Password for the askpass helper (child env only).
     pass: Option<Arc<Zeroizing<String>>>,
+    /// A container login through the node: its `user@ip` and password (askpass picks it for a
+    /// prompt naming that target).
+    ct: Option<(String, Arc<Zeroizing<String>>)>,
     /// How refusals explain themselves.
     ctx: SshCtx,
 }
@@ -499,6 +555,8 @@ impl Ssh {
                 .map(OsString::from),
         );
         if let Some(key) = identity {
+            // ssh expands %-tokens in IdentityFile: a literal % is %%.
+            let key = key.to_string_lossy().replace('%', "%%");
             argv.extend([
                 "-i".into(),
                 key.into(),
@@ -511,11 +569,13 @@ impl Ssh {
             argv,
             who,
             pass: pass.map(Arc::new),
+            ct: None,
             ctx: SshCtx {
                 edit: None,
                 note,
                 identity: identity.map(|p| p.to_string_lossy().into_owned()),
                 password,
+                ct_target: None,
             },
         }
     }
@@ -567,6 +627,7 @@ impl Ssh {
             argv: argv.iter().map(OsString::from).collect(),
             who: "test@local".into(),
             pass: None,
+            ct: None,
             ctx: SshCtx::default(),
         }
     }
@@ -602,13 +663,67 @@ impl Ssh {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             c.creation_flags(CREATE_NO_WINDOW);
         }
-        if let (Some(pass), Some(helper)) = (&self.pass, askpass()) {
+        if let (true, Some(helper)) = (self.pass.is_some() || self.ct.is_some(), askpass()) {
             c.env("SSH_ASKPASS", helper)
                 .env("SSH_ASKPASS_REQUIRE", "force")
-                .env("DISPLAY", "x")
-                .env("CMDR_SSH_PASS", pass.as_str());
+                .env("DISPLAY", "x");
+            if let Some(pass) = &self.pass {
+                c.env("CMDR_SSH_PASS", pass.as_str());
+            }
+            if let Some((target, pass)) = &self.ct {
+                let prompt = password_prompt(target);
+                c.env("CMDR_SSH_CT_PROMPT_LEN", prompt.chars().count().to_string())
+                    .env("CMDR_SSH_CT_PROMPT", prompt)
+                    .env("CMDR_SSH_CT_PASS", pass.as_str());
+            }
         }
         c
+    }
+
+    /// SSH to a container's own sshd as `user@ip`, reached through this (node) ssh as a
+    /// `ProxyCommand` (`ssh <node opts> -W %h:%p <node>`): the node keeps its key / password,
+    /// the container gets `pass` (askpass answers per prompt). Needs password mode (OpenSSH
+    /// 8.4+ and the helper).
+    pub fn via_jump(
+        &self,
+        user: &str,
+        ip: &str,
+        pass: Zeroizing<String>,
+    ) -> std::result::Result<Ssh, String> {
+        if let Some(n) = password_note() {
+            return Err(format!("container SSH login: {n}"));
+        }
+        let target = format!("{user}@{ip}");
+        let n = self.argv.len().saturating_sub(2);
+        let mut proxy: Vec<OsString> = self.argv[..n].to_vec();
+        proxy.extend(["-W".into(), "%h:%p".into(), OsString::from(&self.who)]);
+        let mut argv: Vec<OsString> = vec![ssh_program().into()];
+        argv.extend(
+            [
+                "-o",
+                "NumberOfPasswordPrompts=1",
+                "-o",
+                "PreferredAuthentications=publickey,password",
+                "-o",
+                "StrictHostKeyChecking=accept-new",
+                "-o",
+                "ConnectTimeout=15",
+                "-o",
+            ]
+            .map(OsString::from),
+        );
+        argv.push(format!("ProxyCommand={}", proxy_command(&proxy)).into());
+        argv.extend([OsString::from(&target), "--".into()]);
+        Ok(Ssh {
+            argv,
+            who: target.clone(),
+            pass: self.pass.clone(),
+            ct: Some((target.clone(), Arc::new(pass))),
+            ctx: SshCtx {
+                ct_target: Some(target),
+                ..self.ctx.clone()
+            },
+        })
     }
 
     pub(crate) fn spawn_error(&self, e: io::Error) -> Error {
@@ -1133,6 +1248,134 @@ mod tests {
 
     /// A password: no BatchMode, keys then one password prompt; the password only in the
     /// child's env, handed out by the askpass helper (Windows: `& | < > ^ !` intact).
+    #[test]
+    fn container_login_via_the_node() {
+        let node = Ssh::new("root", "pve1", Some(Path::new("/k id")), None);
+        let ct = node
+            .via_jump("cmdr", "10.0.0.5", Zeroizing::new("ctpw".into()))
+            .unwrap_or_else(|e| panic!("{e}"));
+        let argv: Vec<String> = ct
+            .argv
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            argv.ends_with(&["cmdr@10.0.0.5".into(), "--".into()]),
+            "{argv:?}"
+        );
+        let proxy = argv
+            .iter()
+            .find_map(|a| a.strip_prefix("ProxyCommand="))
+            .unwrap();
+        assert!(
+            proxy.contains("-W %h:%p root@pve1") && proxy.contains("BatchMode=yes"),
+            "{proxy}"
+        );
+        let pct = proxy_command(&["a%b".into(), "%h:%p".into()]);
+        assert_eq!(pct, "a%%b %h:%p");
+        // A key path with a %: %% for the node's own ssh, %%%% inside the ProxyCommand line
+        // (expanded once there, once more by the inner ssh).
+        let pk = Ssh::new("root", "n", Some(Path::new("/k/100%")), None);
+        assert!(pk.argv.contains(&"/k/100%%".into()), "{:?}", pk.argv);
+        let pj = pk
+            .via_jump("u", "1.2.3.4", Zeroizing::new("p".into()))
+            .unwrap();
+        assert!(
+            pj.argv
+                .iter()
+                .any(|a| a.to_string_lossy().contains("/k/100%%%%")),
+            "{:?}",
+            pj.argv
+        );
+        let quoted = if cfg!(windows) {
+            "\"/k id\""
+        } else {
+            "'/k id'"
+        };
+        assert!(proxy.contains(quoted), "{proxy}");
+        assert!(!argv.iter().any(|a| a.contains("ctpw")), "never in argv");
+        let envs: Vec<(String, String)> = ct
+            .command("x")
+            .get_envs()
+            .filter_map(|(k, v)| {
+                Some((
+                    k.to_string_lossy().into_owned(),
+                    v?.to_string_lossy().into_owned(),
+                ))
+            })
+            .collect();
+        let get = |k: &str| envs.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+        assert_eq!(
+            get("CMDR_SSH_CT_PROMPT").as_deref(),
+            Some("cmdr@10.0.0.5's password")
+        );
+        assert_eq!(get("CMDR_SSH_CT_PROMPT_LEN").as_deref(), Some("24"));
+        assert_eq!(get("CMDR_SSH_CT_PASS").as_deref(), Some("ctpw"));
+        assert_eq!(get("CMDR_SSH_PASS"), None, "the node uses its key");
+        // A refused container login: AUTH_EXPIRED without a Configure link.
+        let io = ssh_io_error(Some(255), b"cmdr@10.0.0.5: Permission denied (password).");
+        let e = ct.expired_or(io, FOR_CONTAINERS);
+        assert_eq!(e.status, abi::AUTH_EXPIRED);
+        let x = Expired::parse(&e.msg);
+        assert!(
+            x.msg
+                .starts_with("The container login cmdr@10.0.0.5 was refused"),
+            "{}",
+            x.msg
+        );
+        assert_eq!(x.edit, None);
+        // The node refusing still points at the bookmark.
+        let io = ssh_io_error(Some(255), b"root@pve1: Permission denied (publickey).");
+        let e = ct
+            .clone()
+            .with_edit(Some("pve://lab".into()))
+            .expired_or(io, FOR_CONTAINERS);
+        assert_eq!(Expired::parse(&e.msg).edit.as_deref(), Some("pve://lab"));
+    }
+
+    /// The helper answers per prompt: the container's password for its `user@ip`, else the
+    /// node's.
+    #[test]
+    fn askpass_per_prompt() {
+        let Some(helper) = askpass() else { return };
+        let ask = |prompt: &str| {
+            let want = password_prompt("root@10.0.0.5");
+            let out = Command::new(helper)
+                .arg(prompt)
+                .env("CMDR_SSH_PASS", "node&pw")
+                .env("CMDR_SSH_CT_PROMPT_LEN", want.len().to_string())
+                .env("CMDR_SSH_CT_PROMPT", want)
+                .env("CMDR_SSH_CT_PASS", "ct|pw!")
+                .output()
+                .unwrap();
+            String::from_utf8(out.stdout)
+                .unwrap()
+                .trim_end_matches(['\r', '\n'])
+                .to_owned()
+        };
+        assert_eq!(ask("root@10.0.0.5's password: "), "ct|pw!");
+        assert_eq!(
+            ask("root@10.0.0.50's password: "),
+            "node&pw",
+            "a longer IP"
+        );
+        assert_eq!(
+            ask("xroot@10.0.0.5's password: "),
+            "node&pw",
+            "a longer user"
+        );
+        assert_eq!(
+            ask("Enter passphrase for key 'root@10.0.0.5's password': "),
+            "node&pw"
+        );
+        let plain = Command::new(helper)
+            .arg("root@h's password: ")
+            .env("CMDR_SSH_PASS", "only")
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&plain.stdout).trim_end(), "only");
+    }
+
     #[test]
     fn password_login() {
         let pw = r#"a&b|c<d>e^f!g %x% 'q" z pässwört€"#;

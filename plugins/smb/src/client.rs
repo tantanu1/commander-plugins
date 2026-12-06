@@ -168,6 +168,7 @@ fn item(name: String, dir: bool, size: u64, modified: smb2::pack::FileTime, link
         mtime: unix_ns(modified.0),
         // A junction / symlink: the host never recurses through it.
         link,
+        ..Default::default()
     }
 }
 

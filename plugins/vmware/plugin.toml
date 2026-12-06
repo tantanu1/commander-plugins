@@ -1,6 +1,6 @@
 id = "vmware-vms-disk"
 name = "VMware VMs"
-version = "0.2.2"
+version = "0.2.3"
 abi = 1
 transport = "dylib"
 kinds = ["vfs"]
