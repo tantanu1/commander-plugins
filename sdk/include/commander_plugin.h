@@ -63,6 +63,11 @@ extern "C" {
                                  * an account password for "key=user@host" instead. The host asks
                                  * the user and reopens with open(mount + "\n" + passphrase).
                                  * Never the passphrase itself. */
+#define CMDR_UNKNOWN_HOST_KEY 13 /* the server host key is not trusted yet (first connect;
+                                  * hosts before it: INTERNAL). last_error: line 1 = message,
+                                  * then "host=", "type=", "fp=SHA256:...". The host asks the
+                                  * user; yes = open(mount + "\n" + "\x01trust-host-key=" + fp),
+                                  * the plugin records the key. A CHANGED key is AUTH, never this. */
 
 /* cmdr_entry.kind */
 #define CMDR_FILE 0u
@@ -217,11 +222,29 @@ typedef struct cmdr_commands {
     int32_t (*run)(void* fs, cmdr_str path, cmdr_str id, cmdr_str args, const cmdr_job* job);
 } cmdr_commands;
 
+/* Document viewer (Commander 0.0.56+; plugin.toml kinds = ["viewer"], [viewer] extensions).
+ * The host opens a local file and draws its pages in the Lister (F3) and quick view (Ctrl+Q).
+ * One document handle is used by one thread at a time (any thread); different documents may
+ * be used at once from different threads. All fns required.
+ * open: `path` = a local file; *pages_out = page count (>= 1).
+ * page_size: page `page` (0-based) in points (1/72 in), rotation applied.
+ * render: page `page` scaled to `w` x `h` pixels, RGBA8 straight alpha, rows of w*4 bytes, into
+ *   `buf` (`cap` >= w*h*4). Poll job->cancel; return CMDR_CANCELLED when set. */
+typedef struct cmdr_viewer {
+    uint32_t size;
+    int32_t (*open)(cmdr_str path, void** doc_out, uint32_t* pages_out);
+    void (*close)(void* doc);
+    cmdr_str (*last_error)(void);
+    int32_t (*page_size)(void* doc, uint32_t page, float* w, float* h);
+    int32_t (*render)(void* doc, uint32_t page, uint32_t w, uint32_t h, uint8_t* buf, size_t cap,
+                      const cmdr_job* job);
+} cmdr_viewer;
+
 typedef struct cmdr_plugin {
     uint32_t size;
     uint32_t abi; /* must equal CMDR_ABI */
     const cmdr_vfs* vfs; /* NULL = kind absent */
-    const void* viewer;   /* reserved, NULL */
+    const cmdr_viewer* viewer; /* NULL = kind absent (Commander 0.0.56+) */
     const void* columns;  /* reserved, NULL (columns: plugin.toml [[vfs.columns]] + entry.cols) */
     const cmdr_commands* commands; /* NULL = no actions (Commander 0.0.55+) */
 } cmdr_plugin;

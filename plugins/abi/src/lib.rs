@@ -44,6 +44,11 @@ pub const AUTH_EXPIRED: Status = 11;
 /// and reopens with the passphrase as the `open` secret (`archive_url::SECRET_SEP`). Older
 /// hosts see an unknown status (= INTERNAL error with the message), so it is backward compatible.
 pub const NEED_PASSPHRASE: Status = 12;
+/// The server host key is not trusted yet (first connect); detail = [`auth::HostKey::detail`].
+/// The host asks the user and, on yes, reopens with [`auth::HostKey::trust_secret`] as the
+/// `open` secret; the plugin then records the key. A CHANGED key is never this (it is `AUTH`).
+/// Older hosts see an unknown status (= INTERNAL error with the message): backward compatible.
+pub const UNKNOWN_HOST_KEY: Status = 13;
 
 pub const KIND_FILE: u32 = 0;
 pub const KIND_DIR: u32 = 1;
@@ -345,13 +350,40 @@ pub struct Commands {
     pub run: Option<CmdRunFn>,
 }
 
+pub type ViewOpenFn =
+    unsafe extern "C" fn(path: Str, doc_out: *mut Handle, pages: *mut u32) -> Status;
+pub type PageSizeFn =
+    unsafe extern "C" fn(doc: Handle, page: u32, w: *mut f32, h: *mut f32) -> Status;
+pub type RenderFn = unsafe extern "C" fn(
+    doc: Handle,
+    page: u32,
+    w: u32,
+    h: u32,
+    buf: *mut u8,
+    cap: usize,
+    job: *const Job,
+) -> Status;
+
+/// Document viewer vtable (0.0.56+; rules in the header). Append-only.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Viewer {
+    pub size: u32,
+    pub open: Option<ViewOpenFn>,
+    pub close: Option<CloseFn>,
+    pub last_error: Option<LastErrorFn>,
+    pub page_size: Option<PageSizeFn>,
+    pub render: Option<RenderFn>,
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct Plugin {
     pub size: u32,
     pub abi: u32,
     pub vfs: *const Vfs,
-    pub viewer: *const c_void,
+    /// NULL = no viewer kind.
+    pub viewer: *const Viewer,
     pub columns: *const c_void,
     /// NULL = no actions.
     pub commands: *const Commands,
@@ -396,6 +428,8 @@ const _: () = {
     assert!(offset_of!(Vfs, dir_size) == 20 * P);
     assert!(offset_of!(Vfs, properties) == 21 * P);
     assert!(size_of::<Vfs>() == 22 * P);
+    assert!(offset_of!(Viewer, render) == 5 * P);
+    assert!(size_of::<Viewer>() == 6 * P);
     assert!(offset_of!(Plugin, vfs) == 8);
     assert!(size_of::<Plugin>() == 8 + 4 * P);
     assert!(size_of::<Option<OpenFn>>() == P);

@@ -23,6 +23,7 @@ or special file system shows up as a normal panel (copy, move, view, edit, delet
 | Android (ADB) | [plugins/adb](plugins/adb) | Files on Android devices over adb as `adb://` |
 | Video preview (libVLC) | [plugins/videopreview](plugins/videopreview) | Videos and audio in the Lister (F3) and quick view (Ctrl+Q); bundles libVLC (LGPL-2.1+) from VideoLAN (Windows only) |
 | Proxmox VE | [plugins/proxmox](plugins/proxmox) | Files inside running Proxmox VE VMs (guest agent) and containers, plus storage files (ISOs, templates, backups) and VM / container disks, as `pve://` |
+| PDF viewer | [plugins/pdfview](plugins/pdfview) | PDF pages in the Lister (F3) and quick view (Ctrl+Q): page up/down, fit width / fit page, zoom; pure Rust (hayro) |
 | VMware vCenter | [plugins/vcenter](plugins/vcenter) | Datastore files (ISOs, VM folders, disks), each VM's files and, with VMware Tools running, the files inside VMs on vCenter / ESXi, as `vc://` |
 
 [plugins/abi](plugins/abi) is the shared Rust crate (`commander_plugin_abi`): the ABI types and

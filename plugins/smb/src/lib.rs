@@ -7,6 +7,7 @@ mod config;
 #[cfg(test)]
 mod fake;
 mod fs;
+mod settings;
 
 use commander_plugin_abi::glue::{self, Item, Result};
 use fs::{Listing, Smb, Writer};
@@ -39,8 +40,22 @@ impl glue::Fs for Smb {
         Smb::reader(self, path, offset)
     }
 
+    fn reader_job(&self, path: &str, offset: u64, c: glue::Cancel) -> Result<Box<dyn Read + Send>> {
+        Smb::reader_job(self, path, offset, c)
+    }
+
     fn writer(self: &Arc<Self>, path: &str, overwrite: bool, _hint: u64) -> Result<Writer> {
         Smb::writer(self, path, overwrite)
+    }
+
+    fn writer_job(
+        self: &Arc<Self>,
+        path: &str,
+        overwrite: bool,
+        _hint: u64,
+        c: glue::Cancel,
+    ) -> Result<Writer> {
+        Smb::writer_job(self, path, overwrite, c)
     }
 
     fn write(w: &mut Writer, data: &[u8]) -> Result<()> {

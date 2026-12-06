@@ -1,0 +1,16 @@
+# A document viewer (kind "viewer", Commander 0.0.56+; older hosts never call it): PDF pages in
+# the Lister (F3) and quick view (Ctrl+Q), rendered by hayro (pure Rust, no native library).
+id = "pdfview"
+name = "PDF viewer"
+description = "Shows PDF pages in the Lister (F3) and quick view (Ctrl+Q): page up/down, fit width / fit page, zoom."
+version = "0.1.0"
+abi = 1
+transport = "dylib"
+kinds = ["viewer"]
+threading = "concurrent"
+[entry]
+windows = "commander_pdfview.dll"
+linux = "libcommander_pdfview.so"
+macos = "libcommander_pdfview.dylib"
+[viewer]
+extensions = ["pdf"]

@@ -1,6 +1,6 @@
 id = "smb"
 name = "SMB"
-version = "0.1.5"
+version = "0.1.6"
 abi = 1
 transport = "dylib"
 kinds = ["vfs"]
@@ -11,3 +11,48 @@ linux = "libcommander_smb.so"
 macos = "libcommander_smb.dylib"
 [vfs]
 scheme = "smb"
+# Options > Plugins > Settings. A file of its own (bookmarks stay in smb.toml); read when a file
+# copy starts, so a change applies to the next file.
+[settings]
+file = "smb.transfer.toml"
+env = "COMMANDER_SMB_TRANSFER_CONFIG"    # when set, the plugin (and the page) use that path
+
+[[settings.items]]
+key = "download_parallel"
+type = "int"
+group = "Copy from SMB"
+label = "Parallel reads per file"
+min = 1
+max = 16
+default = 4
+help = "Ranged READs at once per file read (F5, F3, quick view; the first read of a file fetches one chunk); 1 = one after the other. Memory per file is about parallel x chunk, lowered so that stays <= 256 MiB."
+
+[[settings.items]]
+key = "download_chunk_mib"
+type = "int"
+group = "Copy from SMB"
+label = "Chunk size (MiB)"
+min = 1
+max = 64
+default = 4
+help = "Bytes per ranged READ; a file of up to one chunk is one READ."
+
+[[settings.items]]
+key = "upload_parallel"
+type = "int"
+group = "Copy to SMB"
+label = "WRITEs in flight per file"
+min = 0
+max = 64
+default = 0
+help = "0 = sized to the link (measured as the copy runs; usually best); N = exactly N WRITEs on the wire at once, 1 = one after the other."
+
+[[settings.items]]
+key = "retries"
+type = "int"
+group = "Connection"
+label = "Reconnect attempts"
+min = 0
+max = 20
+default = 5
+help = "After a dropped connection, expired session or timeout mid-copy: wait (5, 10, 20, 40, then 60 s), reconnect and carry on from the last confirmed byte, this many times in a row. Never for denied / not found / exists, a refused sign-in, or a file changed meanwhile. Copies to SMB flush every 32 MiB to have a point to resume from and keep those bytes in memory (0 = no retries, no extra flushes)."

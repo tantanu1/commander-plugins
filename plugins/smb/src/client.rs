@@ -2,26 +2,23 @@
 //! encryption) on one small tokio runtime. Metadata calls share one client behind a lock;
 //! readers and writers own clones of the connection, so transfers run in parallel.
 use crate::config::Target;
-use crate::fs::{Batches, Session, Upload};
+use crate::fs::{Batches, Fail, ReadAt, Session, Upload, Xfer};
 use commander_plugin_abi::auth::Passphrase;
 use commander_plugin_abi::glue::{Error, Item, Result};
 use commander_plugin_abi::{self as abi, Status};
 use smb2::types::status::NtStatus;
 use smb2::{
     ClientConfig, DirectoryReader, ErrorKind, FileReader, FileWriter, RenameOptions, SmbClient,
-    Tree,
+    Tree, WriteBehind, WriteCheckpoint,
 };
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::io::Read;
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 use tokio::runtime::Runtime;
 
 /// TCP connect + negotiate bound (each later request: smb2's 30 s response timeout).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// Bytes fetched per READ round trip by a reader (smb2 splits it by the server's max).
-const CHUNK: usize = 1 << 20;
 
 pub fn rt() -> Result<&'static Runtime> {
     static RT: OnceLock<std::result::Result<Runtime, String>> = OnceLock::new();
@@ -59,6 +56,38 @@ fn status(kind: ErrorKind, nt: Option<NtStatus>) -> Status {
 /// `e` as a plugin error about `what` (smb2 messages never hold the password).
 fn ferr(e: &smb2::Error, what: &str) -> Error {
     Error::new(status(e.kind(), e.status()), format!("smb: {what}: {e}"))
+}
+
+/// The connection, session or handle went away or timed out: reconnecting may help. A revival
+/// refused at sign-in is final (each retry would be more failed logins: account lockout).
+fn lost(e: &smb2::Error) -> bool {
+    if let smb2::Error::ReconnectFailed { cause, .. } = e
+        && status(*cause, None) != abi::IO
+    {
+        return false;
+    }
+    e.is_retryable()
+        || matches!(
+            e.kind(),
+            ErrorKind::ConnectionLost | ErrorKind::TimedOut | ErrorKind::SessionExpired
+        )
+        || matches!(
+            e.status(),
+            Some(
+                NtStatus::NETWORK_NAME_DELETED
+                    | NtStatus::USER_SESSION_DELETED
+                    | NtStatus::NETWORK_SESSION_EXPIRED
+                    | NtStatus::FILE_CLOSED
+            )
+        )
+}
+
+/// A transfer error about `what`.
+fn fail(e: &smb2::Error, what: &str) -> Fail {
+    Fail {
+        err: ferr(e, what),
+        lost: lost(e),
+    }
 }
 
 /// `user@host` as the password prompt names the account.
@@ -139,10 +168,10 @@ pub fn dial(t: &Target) -> Result<Box<dyn Session>> {
         .block_on(SmbClient::connect(cfg))
         .map_err(|e| refused(t, &e))?;
     Ok(Box::new(Real {
-        st: Mutex::new(State {
+        st: Arc::new(Mutex::new(State {
             client,
             trees: HashMap::new(),
-        }),
+        })),
     }))
 }
 
@@ -178,29 +207,41 @@ struct State {
     trees: HashMap<String, Tree>,
 }
 
+/// Shared by the session and its open files (which reopen through it after a reconnect).
+type Shared = Arc<Mutex<State>>;
+
 struct Real {
-    st: Mutex<State>,
+    st: Shared,
+}
+
+/// Run `f` with the client and share `share` (connected on first use).
+fn run<T>(
+    st: &Shared,
+    share: &str,
+    what: &str,
+    f: impl AsyncFnOnce(&mut SmbClient, &mut Tree) -> smb2::Result<T>,
+) -> Xfer<T> {
+    let rt = rt()?;
+    let mut g = st.lock().unwrap_or_else(PoisonError::into_inner);
+    let State { client, trees } = &mut *g;
+    rt.block_on(async {
+        let tree = match trees.entry(share.to_owned()) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(v) => v.insert(client.connect_share(share).await?),
+        };
+        f(client, tree).await
+    })
+    .map_err(|e| fail(&e, &format!("{share}/{what}")))
 }
 
 impl Real {
-    /// Run `f` with the client and share `share` (connected on first use).
     fn run<T>(
         &self,
         share: &str,
         what: &str,
         f: impl AsyncFnOnce(&mut SmbClient, &mut Tree) -> smb2::Result<T>,
     ) -> Result<T> {
-        let rt = rt()?;
-        let mut g = self.st.lock().unwrap_or_else(PoisonError::into_inner);
-        let State { client, trees } = &mut *g;
-        rt.block_on(async {
-            let tree = match trees.entry(share.to_owned()) {
-                Entry::Occupied(e) => e.into_mut(),
-                Entry::Vacant(v) => v.insert(client.connect_share(share).await?),
-            };
-            f(client, tree).await
-        })
-        .map_err(|e| ferr(&e, &format!("{share}/{what}")))
+        run(&self.st, share, what, f).map_err(|f| f.err)
     }
 }
 
@@ -240,23 +281,32 @@ impl Session for Real {
         ))
     }
 
-    fn reader(&self, share: &str, path: &str, offset: u64) -> Result<Box<dyn Read + Send>> {
+    fn open(&self, share: &str, path: &str) -> Result<Box<dyn ReadAt>> {
         let r = self.run(share, path, async |c, t| c.open_file_reader(t, path).await)?;
         Ok(Box::new(Download {
             r: Some(r),
-            pos: offset,
-            buf: Vec::new(),
-            at: 0,
+            st: Arc::clone(&self.st),
+            share: share.into(),
             what: format!("{share}/{path}"),
         }))
     }
 
-    fn create(&self, share: &str, path: &str) -> Result<Box<dyn Upload>> {
+    fn create(&self, share: &str, path: &str, inflight: usize) -> Result<Box<dyn Upload>> {
         let w = self.run(share, path, async |c, t| {
             c.create_file_writer_exclusive(t, path).await
         })?;
+        let behind = match inflight {
+            0 => WriteBehind::Adaptive,
+            n => WriteBehind::Fixed(n),
+        };
         Ok(Box::new(Up {
-            w: Some(w),
+            // Nothing written yet: a resume before the first checkpoint starts over at 0.
+            ck: WriteCheckpoint::new(0, w.identity()),
+            w: Some(w.with_write_behind(behind)),
+            behind,
+            st: Arc::clone(&self.st),
+            share: share.into(),
+            path: path.into(),
             what: format!("{share}/{path}"),
         }))
     }
@@ -273,9 +323,9 @@ impl Session for Real {
         self.run(share, path, async |c, t| c.delete_directory(t, path).await)
     }
 
-    fn rename(&self, share: &str, from: &str, to: &str, replace: bool) -> Result<()> {
+    fn rename(&self, share: &str, from: &str, to: &str, replace: bool) -> Xfer<()> {
         let opts = RenameOptions::new().replace_if_exists(replace);
-        self.run(share, from, async |c, t| {
+        run(&self.st, share, from, async |c, t| {
             c.rename_with(t, from, to, opts).await
         })
     }
@@ -317,34 +367,46 @@ impl Drop for DirList {
     }
 }
 
-/// Positioned reads in [`CHUNK`]s over one open handle (closed on drop).
+/// One open file for positioned reads (closed on drop).
 struct Download {
     r: Option<FileReader>,
-    pos: u64,
-    buf: Vec<u8>,
-    at: usize,
+    st: Shared,
+    share: String,
     what: String,
 }
 
-impl Read for Download {
-    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-        if self.at == self.buf.len() {
-            let r = self
-                .r
-                .as_ref()
-                .ok_or_else(|| std::io::Error::other("smb: closed"))?;
-            let rt = rt().map_err(|e| std::io::Error::other(e.msg))?;
-            let want = out.len().max(CHUNK) as u64;
-            self.buf = rt
-                .block_on(r.read_at(self.pos, want))
-                .map_err(|e| std::io::Error::other(format!("smb: {}: {e}", self.what)))?;
-            self.pos += self.buf.len() as u64;
-            self.at = 0;
-        }
-        let n = out.len().min(self.buf.len() - self.at);
-        out[..n].copy_from_slice(&self.buf[self.at..self.at + n]);
-        self.at += n;
-        Ok(n)
+impl Download {
+    fn r(&self) -> Xfer<&FileReader> {
+        Ok(self
+            .r
+            .as_ref()
+            .ok_or_else(|| Error::new(abi::INTERNAL, "smb: closed"))?)
+    }
+}
+
+impl ReadAt for Download {
+    fn size(&self) -> u64 {
+        self.r.as_ref().map_or(0, FileReader::size)
+    }
+
+    fn read_at(&self, off: u64, len: u64) -> Xfer<Vec<u8>> {
+        rt()?
+            .block_on(self.r()?.read_at(off, len))
+            .map_err(|e| fail(&e, &self.what))
+    }
+
+    fn reopen(&self) -> Xfer<Box<dyn ReadAt>> {
+        let prev = self.r()?;
+        // smb2 revives the session and share first, and refuses a file that changed.
+        let r = run(&self.st, &self.share, &self.what, async |c, t| {
+            c.reopen_file_reader(t, prev).await
+        })?;
+        Ok(Box::new(Download {
+            r: Some(r),
+            st: Arc::clone(&self.st),
+            share: self.share.clone(),
+            what: self.what.clone(),
+        }))
     }
 }
 
@@ -359,30 +421,68 @@ impl Drop for Download {
 /// A new file being written (abandoned on drop).
 struct Up {
     w: Option<FileWriter>,
+    /// The last checkpoint: what a resume carries on from.
+    ck: WriteCheckpoint,
+    behind: WriteBehind,
+    st: Shared,
+    share: String,
+    path: String,
     what: String,
 }
 
+impl Up {
+    /// The open writer and what to call it in errors.
+    fn w(&mut self) -> Xfer<(&mut FileWriter, &str)> {
+        let w = self.w.as_mut();
+        let w = w.ok_or_else(|| Error::new(abi::INTERNAL, "smb: closed"))?;
+        Ok((w, &self.what))
+    }
+}
+
 impl Upload for Up {
-    fn write(&mut self, data: &[u8]) -> Result<()> {
-        let w = self
-            .w
-            .as_mut()
-            .ok_or_else(|| Error::new(abi::INTERNAL, "smb: closed"))?;
-        rt()?
-            .block_on(w.write_chunk(data))
-            .map_err(|e| ferr(&e, &self.what))
+    fn write(&mut self, data: &[u8]) -> Xfer<()> {
+        let rt = rt()?;
+        let (w, what) = self.w()?;
+        rt.block_on(w.write_chunk(data)).map_err(|e| fail(&e, what))
     }
 
-    fn finish(mut self: Box<Self>) -> Result<()> {
-        let w = self
-            .w
-            .take()
-            .ok_or_else(|| Error::new(abi::INTERNAL, "smb: closed"))?;
+    fn checkpoint(&mut self) -> Xfer<()> {
+        let rt = rt()?;
+        let (w, what) = self.w()?;
+        let ck = rt
+            .block_on(w.flush_checkpoint())
+            .map_err(|e| fail(&e, what))?;
+        self.ck = ck;
+        Ok(())
+    }
+
+    fn resume(&mut self) -> Xfer<()> {
+        if let Some(w) = self.w.take() {
+            let _ = rt()?.block_on(w.abort()); // drains in-flight WRITEs before reopening
+        }
+        let (path, ck) = (&self.path, &self.ck);
+        let w = run(&self.st, &self.share, path, async |c, t| {
+            // A stat revives the session and share (smb2 replays reads after a reconnect);
+            // the resume then proves the file is the one written and long enough.
+            c.stat(t, path).await?;
+            c.resume_file_writer(t, path, ck).await
+        })?;
+        self.w = Some(w.with_write_behind(self.behind));
+        Ok(())
+    }
+
+    fn resumable(&self) -> bool {
+        self.ck.identity.is_some()
+    }
+
+    fn finish(&mut self) -> Xfer<()> {
+        let rt = rt()?;
+        let w = self.w.take();
+        let w = w.ok_or_else(|| Error::new(abi::INTERNAL, "smb: closed"))?;
         // Flushes to stable storage, then closes.
-        rt()?
-            .block_on(w.finish())
+        rt.block_on(w.finish())
             .map(drop)
-            .map_err(|e| ferr(&e, &self.what))
+            .map_err(|e| fail(&e, &self.what))
     }
 }
 
@@ -577,7 +677,7 @@ mod tests {
         assert_eq!(get("s/d/a b.txt", 6), "world");
         put("s/d/a b.txt", b"new", true).unwrap();
         assert_eq!(get("s/d/a b.txt", 0), "new");
-        let big = vec![7u8; CHUNK + 5];
+        let big: Vec<u8> = (0..(5 << 20) + 5).map(|i| (i % 251) as u8).collect();
         put("s/big", &big, false).unwrap();
         let mut l = fs.list("s").unwrap();
         assert_eq!(l.next_batch(1, &|| false).unwrap().len(), 1);

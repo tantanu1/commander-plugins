@@ -45,6 +45,9 @@ pub struct Target {
     pub identities_only: bool,
     /// Passphrase the user just typed for the key file the last try asked about.
     pub passphrase: Option<Zeroizing<String>>,
+    /// Host key fingerprint (`SHA256:...`) the user just trusted after an `UNKNOWN_HOST_KEY`:
+    /// an unknown key with exactly this fingerprint is accepted and recorded in known_hosts.
+    pub trust: Option<String>,
 }
 
 impl fmt::Debug for Target {
@@ -141,6 +144,7 @@ pub fn finish(s: Spec, ssh: &str) -> Result<Target, String> {
         identities,
         identities_only: c.identities_only.unwrap_or(false),
         passphrase: None,
+        trust: None,
         host,
         user,
     })

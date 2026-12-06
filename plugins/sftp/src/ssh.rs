@@ -4,7 +4,7 @@
 use crate::config::{self, Target};
 use crate::known_hosts;
 use commander_plugin_abi as abi;
-use commander_plugin_abi::auth::Passphrase;
+use commander_plugin_abi::auth::{HostKey, Passphrase};
 use commander_plugin_abi::glue::{Error, Result};
 use commander_plugin_abi::url;
 use data_encoding::BASE64;
@@ -81,26 +81,80 @@ impl Env {
     }
 }
 
-/// Host-key gate. The refusal text is kept for the error (russh only says "unknown key").
+/// Host-key gate. The refusal is kept for the error (russh only says "unknown key").
 pub struct Client {
     name: String,
-    /// known_hosts text (read once per dial) and its path for messages.
+    /// known_hosts text (read once per dial) and its path.
     known: String,
-    file: String,
-    refused: Arc<Mutex<Option<String>>>,
+    file: PathBuf,
+    /// Fingerprint the user trusted (`Target::trust`).
+    trust: Option<String>,
+    refused: Arc<Mutex<Option<Error>>>,
 }
 
 impl Client {
-    fn verify(&self, key: &PublicKey) -> std::result::Result<(), String> {
-        let blob = key.to_bytes().map_err(|e| format!("sftp: host key: {e}"))?;
+    fn verify(&self, key: &PublicKey) -> Result<()> {
+        let blob = key
+            .to_bytes()
+            .map_err(|e| Error::new(abi::IO, format!("sftp: host key: {e}")))?;
         let ty = recorded_as(&key.algorithm()).to_owned();
         let v = known_hosts::check(&self.known, &self.name, &ty, &blob);
         let fp = key.fingerprint(HashAlg::Sha256).to_string();
         let entry = format!("{ty} {}", BASE64.encode(&blob));
-        match known_hosts::refusal(v, &self.name, &fp, &entry, &self.file) {
-            None => Ok(()),
-            Some(m) => Err(m),
+        let file = self.file.display().to_string();
+        let unknown = v == known_hosts::Verdict::Unknown;
+        let Some(m) = known_hosts::refusal(v, &self.name, &fp, &entry, &file) else {
+            return Ok(());
+        };
+        // Only a key nothing is recorded for may be trusted; a changed / revoked / other-type
+        // key stays refused whatever the user said.
+        if !unknown {
+            return Err(Error::new(abi::AUTH, m));
         }
+        if self.trust.as_deref() == Some(fp.as_str()) {
+            return self.remember(&entry);
+        }
+        let x = HostKey {
+            msg: m,
+            host: self.name.clone(),
+            key_type: ty,
+            fingerprint: fp,
+        };
+        Err(Error::new(abi::UNKNOWN_HOST_KEY, x.detail()))
+    }
+
+    /// Append `<name> <entry>` to known_hosts (made if missing), like ssh after "yes". Blocking
+    /// file IO on the runtime thread: once per trusted key, small. Two first dials at once may
+    /// both append the line (harmless duplicate).
+    fn remember(&self, entry: &str) -> Result<()> {
+        use std::io::Write;
+        let gap = match self.known.is_empty() || self.known.ends_with('\n') {
+            true => "",
+            false => "\n",
+        };
+        let line = format!("{gap}{} {entry}\n", self.name);
+        let save = || -> std::io::Result<()> {
+            if let Some(d) = self.file.parent() {
+                let mut b = std::fs::DirBuilder::new();
+                b.recursive(true);
+                // Like OpenSSH: a new ~/.ssh is private.
+                #[cfg(unix)]
+                std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+                b.create(d)?;
+            }
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.file)?
+                .write_all(line.as_bytes())
+        };
+        save().map_err(|e| {
+            let f = self.file.display();
+            Error::new(
+                abi::IO,
+                format!("sftp: could not save the host key to {f}: {e}"),
+            )
+        })
     }
 }
 
@@ -367,7 +421,8 @@ pub fn connect(t: &Target, env: &Env) -> Result<Conn> {
     let h = Client {
         name: name.clone(),
         known,
-        file: file.display().to_string(),
+        file: file.clone(),
+        trust: t.trust.clone(),
         refused: Arc::clone(&refused),
     };
     let dial = async {
@@ -387,7 +442,7 @@ pub fn connect(t: &Target, env: &Env) -> Result<Conn> {
                     }
                 );
                 return Err(match why {
-                    Some(m) => Error::new(abi::AUTH, m),
+                    Some(e) => e,
                     // The server lacks every recorded key type: never fall back to another.
                     None if no_host_key && !recorded.is_empty() => Error::new(
                         abi::AUTH,
@@ -430,6 +485,7 @@ mod tests {
             identities: identity.into_iter().map(Into::into).collect(),
             identities_only: false,
             passphrase: None,
+            trust: None,
         }
     }
 
@@ -495,6 +551,7 @@ mod tests {
             identities: identity.into_iter().map(Into::into).collect(),
             identities_only: false,
             passphrase: None,
+            trust: None,
         }
     }
 
@@ -641,18 +698,69 @@ mod tests {
         let port = fake::ssh_server(served(), "pw");
         let d = scratch("hk");
         let t = local(port, Some("pw"), None);
+        // Unknown: UNKNOWN_HOST_KEY with what the host shows in its "trust it?" prompt.
         let err = connect(&t, &env(&d, port, "")).err().unwrap();
-        assert_eq!(err.status, abi::AUTH);
-        assert!(err.msg.contains("unknown host key SHA256:"), "{}", err.msg);
+        assert_eq!(err.status, abi::UNKNOWN_HOST_KEY, "{}", err.msg);
+        let x = HostKey::parse(&err.msg);
+        assert!(x.msg.contains("unknown host key SHA256:"), "{}", x.msg);
         let want = format!("[127.0.0.1]:{port} {}", fake::HOST_PUB);
+        assert!(x.msg.contains(&want), "suggests the line to add: {}", x.msg);
+        assert_eq!(x.host, format!("[127.0.0.1]:{port}"));
+        assert_eq!(x.key_type, "ssh-ed25519");
+        assert!(x.fingerprint.starts_with("SHA256:"), "{}", x.fingerprint);
+        // Another fingerprint trusted: still asks; nothing written.
+        let kh = d.join("known_hosts");
+        let wrong = Target {
+            trust: Some("SHA256:nope".into()),
+            ..local(port, Some("pw"), None)
+        };
+        let err = connect(&wrong, &env(&d, port, "# mine")).err().unwrap();
+        assert_eq!(err.status, abi::UNKNOWN_HOST_KEY);
+        assert_eq!(std::fs::read_to_string(&kh).unwrap(), "# mine");
+        // That fingerprint trusted: connects and records the key (after the last line).
+        let yes = Target {
+            trust: Some(x.fingerprint.clone()),
+            ..local(port, Some("pw"), None)
+        };
+        let e = env(&d, port, "# mine");
+        let c = connect(&yes, &e).unwrap();
+        assert!(list(&c).contains(&"hello".to_string()));
+        let saved = std::fs::read_to_string(&kh).unwrap();
+        assert_eq!(saved, format!("# mine\n{want}\n"));
+        // Remembered: no trust needed any more (a fresh known_hosts read).
+        assert!(connect(&t, &e).is_ok());
+        // A CHANGED key is refused loudly, even with its fingerprint "trusted"; nothing written.
+        let other = format!("{{name}} ssh-ed25519 {}\n", fake::USER_PUB);
+        let err = connect(&yes, &env(&d, port, &other)).err().unwrap();
+        assert_eq!(err.status, abi::AUTH);
+        assert!(err.msg.contains("HOST KEY CHANGED"), "{}", err.msg);
+        let kept = std::fs::read_to_string(&kh).unwrap();
+        assert_eq!(kept, other.replace("{name}", &x.host));
+        // Revoked / another key type recorded (refused at algorithm choice): refused too, trust
+        // or not; nothing written.
+        let revoked = format!("@revoked {{name}} {}\n", fake::HOST_PUB);
+        let rsa = "{name} ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ\n";
+        for text in [revoked.as_str(), rsa] {
+            let err = connect(&yes, &env(&d, port, text)).err().unwrap();
+            assert_eq!(err.status, abi::AUTH, "{text}: {}", err.msg);
+            let kept = std::fs::read_to_string(&kh).unwrap();
+            assert_eq!(kept, text.replace("{name}", &x.host));
+        }
+        // known_hosts can't be written (its dir is a file): a clear error, no connection.
+        let blocker = d.join("blocker");
+        std::fs::write(&blocker, "").unwrap();
+        let dir = Env {
+            known_hosts: Some(blocker.join("known_hosts")),
+            ..env(&d, port, "")
+        };
+        let err = connect(&yes, &dir).err().unwrap();
+        // Unix fails already reading it (ENOTDIR); Windows reads "not found", then can't save.
+        assert!(err.msg.contains("blocker"), "{}", err.msg);
         assert!(
-            err.msg.contains(&want),
-            "suggests the line to add: {}",
+            !cfg!(windows) || err.msg.contains("could not save the host key"),
+            "{}",
             err.msg
         );
-        let other = format!("{{name}} ssh-ed25519 {}\n", fake::USER_PUB);
-        let err = connect(&t, &env(&d, port, &other)).err().unwrap();
-        assert!(err.msg.contains("HOST KEY CHANGED"), "{}", err.msg);
         let no_home = Env {
             known_hosts: None,
             default_keys: Vec::new(),

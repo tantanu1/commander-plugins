@@ -79,6 +79,32 @@ mod tests {
     use commander_plugin_abi as abi;
     use glue::Fs;
 
+    /// The host's "trust this host key" secret reaches the dial as `trust`, never as a
+    /// passphrase; any other secret is the passphrase.
+    #[test]
+    fn open_secret_is_trust_or_passphrase() {
+        fn trusting(t: &config::Target) -> glue::Result<ssh::Conn> {
+            assert_eq!(t.trust.as_deref(), Some("SHA256:x"));
+            assert!(t.passphrase.is_none());
+            fake::dial(t)
+        }
+        fn locked(t: &config::Target) -> glue::Result<ssh::Conn> {
+            assert!(t.trust.is_none());
+            assert_eq!(t.passphrase.as_deref().map(String::as_str), Some("sesame"));
+            fake::dial(t)
+        }
+        let auth = fake::start(fake::Shared::default());
+        let marks = || Ok(config::Bookmarks::new());
+        let secret = abi::auth::HostKey {
+            fingerprint: "SHA256:x".into(),
+            ..Default::default()
+        }
+        .trust_secret();
+        let url = |s: &str| format!("sftp://{auth}{}{s}", abi::archive_url::SECRET_SEP);
+        assert!(Sftp::open_with(&url(&secret), marks, String::new, trusting).is_ok());
+        assert!(Sftp::open_with(&url("sesame"), marks, String::new, locked).is_ok());
+    }
+
     /// The glue::Fs mapping, end to end against the in-memory server.
     #[test]
     fn fs_trait_over_fake_server() {

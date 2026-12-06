@@ -1,0 +1,17 @@
+[package]
+name = "commander_pdfview"
+description = "PDF viewer: renders PDF pages in the Lister (F3) and quick view (Ctrl+Q) with hayro (pure Rust)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+commander_plugin_abi = { path = "../abi" }
+hayro = "0.9"
+
+[dev-dependencies]
+tempfile = "3"

@@ -131,10 +131,101 @@ impl core::fmt::Display for Passphrase {
 
 impl core::error::Error for Passphrase {}
 
+/// Parsed `UNKNOWN_HOST_KEY` detail: a server host key nobody trusted yet (first connect).
+/// The host asks "trust it?"; yes = reopen with [`HostKey::trust_secret`] as the `open` secret.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HostKey {
+    pub msg: String,
+    /// The server as its known-hosts entry names it (`host`, `[host]:port`).
+    pub host: String,
+    /// Key type (`ssh-ed25519`, ...).
+    pub key_type: String,
+    /// `SHA256:<base64>`.
+    pub fingerprint: String,
+}
+
+/// `open` secret prefix: "the user trusts this fingerprint". Starts with a control char no
+/// typed passphrase has (the prompts take one line of text).
+const TRUST: &str = "\u{1}trust-host-key=";
+
+impl HostKey {
+    /// Plugin side: the detail text.
+    pub fn detail(&self) -> String {
+        alloc::format!(
+            "{}\nhost={}\ntype={}\nfp={}",
+            clean(&self.msg),
+            clean(&self.host),
+            clean(&self.key_type),
+            clean(&self.fingerprint)
+        )
+    }
+
+    /// Host side: parse a detail text.
+    pub fn parse(detail: &str) -> Self {
+        let mut lines = detail.lines();
+        let mut k = Self {
+            msg: lines.next().unwrap_or("").into(),
+            ..Self::default()
+        };
+        for l in lines {
+            match l.split_once('=') {
+                Some(("host", v)) => k.host = v.into(),
+                Some(("type", v)) => k.key_type = v.into(),
+                Some(("fp", v)) => k.fingerprint = v.into(),
+                _ => {}
+            }
+        }
+        k
+    }
+
+    /// Host side: the `open` secret saying the user trusts this key.
+    pub fn trust_secret(&self) -> String {
+        alloc::format!("{TRUST}{}", self.fingerprint)
+    }
+
+    /// Plugin side: the fingerprint an `open` secret trusts (None: a passphrase / password).
+    pub fn trusted(secret: &str) -> Option<&str> {
+        secret.strip_prefix(TRUST)
+    }
+}
+
+impl core::fmt::Display for HostKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(&self.msg)
+    }
+}
+
+impl core::error::Error for HostKey {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use alloc::vec;
+
+    #[test]
+    fn host_key_round_trip() {
+        let k = HostKey {
+            msg: "unknown\thost key".into(),
+            host: "[h]:2222".into(),
+            key_type: "ssh-ed25519".into(),
+            fingerprint: "SHA256:abc\n".into(),
+        };
+        let d = k.detail();
+        assert_eq!(
+            d,
+            "unknown host key\nhost=[h]:2222\ntype=ssh-ed25519\nfp=SHA256:abc "
+        );
+        let back = HostKey::parse(&d);
+        assert_eq!(back.fingerprint, "SHA256:abc ");
+        assert_eq!(alloc::format!("{back}"), "unknown host key");
+        assert_eq!(HostKey::trusted(&back.trust_secret()), Some("SHA256:abc "));
+        assert_eq!(HostKey::trusted("my passphrase"), None);
+        let plain = HostKey {
+            msg: "m".into(),
+            ..HostKey::default()
+        };
+        assert_eq!(HostKey::parse("m\nx=1"), plain);
+    }
 
     #[test]
     fn round_trip_and_plain() {

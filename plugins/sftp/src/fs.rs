@@ -5,6 +5,7 @@
 use crate::config::{self, Target};
 use crate::ssh::{self, Conn};
 use crate::ssh_config;
+use commander_plugin_abi::auth::HostKey;
 use commander_plugin_abi::glue::{Error, Item, PART_TRIES, Result, part_name, valid_name};
 use commander_plugin_abi::{self as abi, archive_url};
 use russh_sftp::client::SftpSession;
@@ -151,7 +152,7 @@ pub struct Sftp {
 impl Sftp {
     /// `config` = `sftp://<authority>` (empty = bookmark list).
     /// A secret after `archive_url::SECRET_SEP` = the key passphrase the user typed after a
-    /// `NEED_PASSPHRASE`.
+    /// `NEED_PASSPHRASE`, or the host key fingerprint trusted after an `UNKNOWN_HOST_KEY`.
     pub fn open(config: &str) -> Result<Self> {
         Self::open_with(config, config::bookmarks, ssh_config::user_text, dial_user)
     }
@@ -177,7 +178,11 @@ impl Sftp {
         if !auth.is_empty() {
             let mut t =
                 config::resolve_in(auth, marks, &ssh()).map_err(|m| Error::new(abi::INVALID, m))?;
-            t.passphrase = secret.map(|s| Zeroizing::new(s.to_owned()));
+            match secret.map(|s| (HostKey::trusted(s), s)) {
+                Some((Some(fp), _)) => t.trust = Some(fp.to_owned()),
+                Some((None, s)) => t.passphrase = Some(Zeroizing::new(s.to_owned())),
+                None => {}
+            }
             // Connect now: a wrong host/key fails the mount, not the first listing.
             let c = dial(&t)?;
             // Best effort: a server without realpath only loses `~` and drive mapping.
