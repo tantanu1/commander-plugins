@@ -771,7 +771,9 @@ fn glue_delegates() {
     <OneDrive as Fs>::rename(d, "me@example.com/m", "me@example.com/k", &|| false).unwrap();
 }
 
-/// The real ureq transport against a one-shot local HTTP server.
+/// The real ureq transport against a one-shot local HTTP server. Each answer closes its
+/// socket (`connection: close`), and the server drains what the client sent before the drop:
+/// closing with unread bytes makes Windows send RST (flaky ConnectionAborted on CI).
 #[test]
 fn ureq_transport() {
     use crate::http::{Transport, Ureq};
@@ -780,14 +782,18 @@ fn ureq_transport() {
     let h = std::thread::spawn(move || {
         let mut reqs = Vec::new();
         for answer in [
-            "HTTP/1.1 302 Found\r\nlocation: https://dl.test/x\r\nretry-after: 3\r\ncontent-length: 0\r\n\r\n",
-            "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok",
+            "HTTP/1.1 302 Found\r\nlocation: https://dl.test/x\r\nretry-after: 3\r\n\
+             connection: close\r\ncontent-length: 0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 2\r\n\r\nok",
         ] {
             let (mut s, _) = l.accept().unwrap();
             let mut buf = vec![0; 4096];
             let n = s.read(&mut buf).unwrap();
             reqs.push(String::from_utf8_lossy(&buf[..n]).into_owned());
             s.write_all(answer.as_bytes()).unwrap();
+            s.shutdown(std::net::Shutdown::Write).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let _ = s.read_to_end(&mut Vec::new()); // until the client closes
         }
         reqs
     });
@@ -805,6 +811,7 @@ fn ureq_transport() {
         (r.status, r.retry_after, r.location.as_deref()),
         (302, Some(3), Some("https://dl.test/x"))
     );
+    drop(r); // closes that socket: the server stops draining it
     let r = t
         .send(&Req {
             method: "POST",
