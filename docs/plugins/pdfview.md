@@ -8,7 +8,7 @@ to install. Windows, Linux and macOS, Commander 0.0.56 or newer.
 
 | | |
 |---|---|
-| Next / previous page | **PgDn / PgUp**, or the `>` / `<` buttons |
+| Next / previous page | **PgDn / PgUp**, **Right / Left**, **Ctrl+Right/Down / Ctrl+Left/Up**, or the `>` / `<` buttons |
 | First / last page | **Home / End**, or `\|<` / `>\|` |
 | Fit width / fit page | the buttons, or **F** (switches between them) |
 | Zoom | **+ / -**, the buttons (the percent is shown between them), or pinch on the touchpad / **Ctrl+mouse wheel** over the page (zooms around the pointer; also in the quick view) |

@@ -1,0 +1,38 @@
+id = "onedrive"
+name = "OneDrive"
+description = "Your OneDrive (personal, work or school) as a drive: onedrive://<account>/path."
+version = "0.1.0"
+abi = 1
+transport = "dylib"
+kinds = ["vfs"]
+threading = "concurrent"
+[entry]
+windows = "commander_onedrive.dll"
+linux = "libcommander_onedrive.so"
+macos = "libcommander_onedrive.dylib"
+[vfs]
+scheme = "onedrive"
+[drive]
+label = "onedrive"
+root = "onedrive://"
+
+# Options > Plugins > onedrive > Settings. Read at every sign-in / token refresh.
+[settings]
+file = "onedrive.toml"
+env = "COMMANDER_ONEDRIVE_CONFIG"
+
+[[settings.items]]
+key = "client_id"
+type = "string"
+group = "Microsoft sign-in"
+label = "Application (client) ID"
+default = ""
+help = "The Application (client) ID of your own Azure app registration (Mobile and desktop app, redirect URI http://localhost, public client flows on, delegated Files.ReadWrite + offline_access). See the plugin README."
+
+[[settings.items]]
+key = "tenant"
+type = "string"
+group = "Microsoft sign-in"
+label = "Tenant"
+default = "common"
+help = "common = personal and work/school accounts; consumers = personal only; organizations = work/school only; or your tenant ID / domain."

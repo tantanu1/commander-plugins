@@ -1,4 +1,4 @@
-# Installing plugins (S3, FTP/FTPS, SFTP, SMB, 7-Zip, VMware VMs, WSL, Docker, System, Registry, ADB, Video preview, PDF viewer)
+# Installing plugins (S3, FTP/FTPS, SFTP, SMB, 7-Zip, VMware VMs, WSL, Docker, System, Registry, ADB, Video preview, PDF viewer, PdfCraft editor)
 
 Commander has these plugins: **S3** (`s3://`, Amazon S3 and S3-compatible storage),
 **FTP** (`ftp://`), **FTPS** (`ftps://`, explicit TLS), **SFTP** (`sftp://`), **SMB** (`smb://`,
@@ -7,8 +7,8 @@ Windows shares), **VMware VMs** (`vmware://`, files inside running VMware VMs), 
 or `7zz` / `7z` on PATH), **WSL** (`wsl://`, Windows only), **Docker** (`docker://`), **System**
 (`sys://`: processes, services, installed programs), **Registry** (`reg://`, Windows only),
 **Android** (`adb://`) and **Video preview (libVLC)** (videos and audio in F3 / Ctrl+Q, Windows
-only; libVLC is bundled, no VLC install needed) and **PDF viewer** (PDF pages in F3 / Ctrl+Q,
-all platforms). Developer guide (writing your own):
+only; libVLC is bundled, no VLC install needed), **PDF viewer** (PDF pages in F3 / Ctrl+Q,
+all platforms) and **PdfCraft editor** (F4 on a PDF opens it in PdfCraft, installed separately). Developer guide (writing your own):
 [PLUGIN-DEV.md](PLUGIN-DEV.md).
 
 The installers (`.msi`, `.deb`, `.rpm`, `.AppImage`, `.dmg`) contain **only the app**. Plugins are a
@@ -49,7 +49,8 @@ page instead.
 | Registry (Windows) | The `reg` drive or type `reg://` (hives; values as text) |
 | Android | The `adb` drive or type `adb://` (connected devices; needs `adb`) |
 | Video preview (Windows) | F3 or Ctrl+Q on a video / audio file (mp4, mkv, webm, mp3, ...): plays it with play/pause, seek and volume |
-| PDF viewer | F3 or Ctrl+Q on a .pdf file: its pages, PgUp/PgDn, fit width / fit page (F), zoom +/- |
+| PDF viewer | F3 or Ctrl+Q on a .pdf file: its pages, PgUp/PgDn / Left/Right / Ctrl+arrows, fit width / fit page (F), zoom +/- |
+| PdfCraft editor | F4 on a .pdf file: opens it in PdfCraft (installed separately) |
 
 **Configuration > Options > Plugins** shows which plugins loaded.
 
@@ -345,11 +346,21 @@ Settings (autoplay, sound off at first in quick view / Lister): Options > Plugin
 ## PDF viewer
 
 Windows, Linux and macOS, Commander 0.0.56+. F3 (Lister) or Ctrl+Q (quick view) on a local .pdf
-file shows its pages: PgDn / PgUp next / previous page, Home / End first / last, F fit width /
-fit page, +/- zoom (the toolbar has the same as buttons plus the page counter); touchpad pinch
+file shows its pages: PgDn / PgUp, Right / Left, Ctrl+Right/Down / Ctrl+Left/Up next /
+previous page, Home / End first / last, F fit width / fit page, +/- zoom (the toolbar has the same as buttons plus the page counter); touchpad pinch
 or Ctrl+mouse wheel over the page zooms around the pointer, in the Lister and the quick view.
 Rendered by hayro (pure Rust, compiled in: nothing to install). Encrypted PDFs are not supported.
 Key 5 in the Lister still shows the built-in text preview. Details: the plugin's `README.md`.
+
+## PdfCraft editor
+
+Windows, Linux and macOS, Commander 0.0.59+. F4 on a .pdf file opens it for editing in
+[PdfCraft](https://github.com/storytold/pdfcraft) (a free PDF editor by storytold, MIT /
+Apache-2.0). The plugin has no code; **PdfCraft itself is a separate install** from its
+[releases](https://github.com/storytold/pdfcraft/releases/latest) (MSI on Windows, .deb / .rpm
+on Linux, .dmg on macOS). Not found: F4 says so, with an Open download page button. Portable
+zip: add its folder to your PATH. Turn the plugin off in Options > Plugins to edit PDFs with
+your usual editor again. Details: the plugin's `README.md`.
 
 ## 7-Zip (RAR, ISO, CAB, encrypted archives, ...)
 

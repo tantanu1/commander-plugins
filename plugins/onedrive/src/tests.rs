@@ -1,0 +1,878 @@
+//! The drive against a fake Graph + token endpoint (no network).
+use crate::auth::{self, Settings};
+use crate::drive::{self, At, CHUNK, OneDrive, SIGN_IN};
+use crate::http::{Req, Resp};
+use commander_plugin_abi::{self as abi, glue};
+use std::cell::RefCell;
+use std::io::{self, Read, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const G: &str = "https://g.test";
+
+#[derive(Debug, Clone)]
+struct Rec {
+    method: &'static str,
+    url: String,
+    headers: Vec<(&'static str, String)>,
+    body: Vec<u8>,
+}
+
+impl Rec {
+    fn h(&self, k: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(n, _)| *n == k)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+type Log = Arc<Mutex<Vec<Rec>>>;
+
+fn resp(status: u16, body: impl Into<Vec<u8>>) -> Resp {
+    Resp {
+        status,
+        retry_after: None,
+        location: None,
+        body: Box::new(io::Cursor::new(body.into())),
+    }
+}
+
+thread_local! {
+    static SLEPT: RefCell<Vec<Duration>> = const { RefCell::new(Vec::new()) };
+}
+
+fn settings() -> Settings {
+    Settings::parse("client_id = \"cid\"")
+}
+
+struct Fake {
+    d: Arc<OneDrive>,
+    log: Log,
+    tokens: PathBuf,
+    /// Token endpoint calls so far.
+    refreshes: Arc<AtomicU32>,
+}
+
+impl Drop for Fake {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.tokens);
+    }
+}
+
+impl Fake {
+    fn graph(&self) -> Vec<Rec> {
+        self.log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| !r.url.contains("login.test"))
+            .cloned()
+            .collect()
+    }
+}
+
+/// Account `me@example.com` (refresh token `rt0`); the token endpoint answers `at<n>` / `rt<n>`;
+/// every other request goes to `graph`.
+fn fake(name: &str, graph: impl Fn(&Rec) -> Resp + Send + Sync + 'static) -> Fake {
+    let tokens = std::env::temp_dir().join(format!("cmdr-od-{name}-{}.toml", std::process::id()));
+    auth::save_accounts(
+        &tokens,
+        &[("me@example.com".to_owned(), "rt0".to_owned())].into(),
+    )
+    .unwrap();
+    let log = Log::default();
+    let refreshes = Arc::new(AtomicU32::new(0));
+    let (l, n) = (log.clone(), refreshes.clone());
+    let http = move |r: &Req| -> io::Result<Resp> {
+        let rec = Rec {
+            method: r.method,
+            url: r.url.to_owned(),
+            headers: r.headers.clone(),
+            body: r.body.to_vec(),
+        };
+        l.lock().unwrap().push(rec.clone());
+        if r.url.starts_with("https://login.test/") {
+            let i = n.fetch_add(1, SeqCst) + 1;
+            return Ok(resp(
+                200,
+                format!(r#"{{"access_token":"at{i}","refresh_token":"rt{i}","expires_in":3600}}"#),
+            ));
+        }
+        Ok(graph(&rec))
+    };
+    let d = OneDrive::with(
+        Arc::new(http),
+        G,
+        "https://login.test",
+        Some(tokens.clone()),
+    )
+    .testing(settings, |_| Ok(()));
+    let mut d = d;
+    d.set_sleep(|t| SLEPT.with(|s| s.borrow_mut().push(t)));
+    Fake {
+        d: Arc::new(d),
+        log,
+        tokens,
+        refreshes,
+    }
+}
+
+fn all(d: &Arc<OneDrive>, dir: &str) -> glue::Result<Vec<Vec<String>>> {
+    let mut l = d.list(dir)?;
+    let mut batches = Vec::new();
+    loop {
+        let b = l.next_batch(100, &|| false)?;
+        if b.is_empty() {
+            return Ok(batches);
+        }
+        batches.push(b.into_iter().map(|i| i.name).collect());
+    }
+}
+
+#[test]
+fn paths_and_times() {
+    assert_eq!(drive::at(""), At::Accounts);
+    assert_eq!(drive::at(SIGN_IN), At::SignIn);
+    assert_eq!(drive::at("a@b"), At::Drive("a@b", ""));
+    assert_eq!(drive::at("a@b/x/y"), At::Drive("a@b", "x/y"));
+    assert_eq!(
+        drive::parse_time("1970-01-01T00:00:01Z"),
+        Some(1_000_000_000)
+    );
+    assert_eq!(
+        drive::parse_time("2024-02-29T12:00:00.5Z"),
+        Some(1_709_208_000_500_000_000)
+    );
+    assert_eq!(drive::parse_time("bad"), None);
+}
+
+#[test]
+fn listing_pages_and_refresh_token_rotation() {
+    let f = fake("list", |r| {
+        assert_eq!(r.h("authorization"), Some("Bearer at1"));
+        match r.url.as_str() {
+            u if u.starts_with("https://g.test/me/drive/root:/a%20b:/children?$top=") => resp(
+                200,
+                r#"{"value":[{"name":"f.txt","size":5,"lastModifiedDateTime":"1970-01-01T00:00:02Z","file":{}},
+                   {"name":"sub","size":99,"folder":{"childCount":1}}],
+                   "@odata.nextLink":"https://g.test/next?token=1"}"#,
+            ),
+            "https://g.test/next?token=1" => resp(200, r#"{"value":[{"name":"g","size":1}]}"#),
+            u => panic!("{u}"),
+        }
+    });
+    let root = all(&f.d, "").unwrap();
+    assert_eq!(root, [[SIGN_IN, "me@example.com"]]);
+    assert_eq!(
+        all(&f.d, "me@example.com/a b").unwrap(),
+        [vec!["f.txt", "sub"], vec!["g"]]
+    );
+    let mut l = f.d.list("me@example.com/a b").unwrap();
+    let items = l.next_batch(100, &|| false).unwrap();
+    assert_eq!(
+        (items[0].kind, items[0].size, items[0].mtime),
+        (abi::KIND_FILE, 5, Some(2_000_000_000))
+    );
+    assert_eq!((items[1].kind, items[1].size), (abi::KIND_DIR, 0));
+    // one refresh for all of it; the rotated refresh token is saved
+    assert_eq!(f.refreshes.load(SeqCst), 1);
+    let first = &f.log.lock().unwrap()[0];
+    let body = String::from_utf8(first.body.clone()).unwrap();
+    assert!(
+        body.contains("grant_type=refresh_token&refresh_token=rt0"),
+        "{body}"
+    );
+    assert_eq!(
+        auth::load_accounts(&f.tokens).unwrap()["me@example.com"],
+        "rt1"
+    );
+}
+
+#[test]
+fn expired_token_is_refreshed_once_then_auth_expired() {
+    let f = fake("401", |r| match r.h("authorization") {
+        Some("Bearer at1") => resp(401, r#"{"error":{"code":"InvalidAuthenticationToken"}}"#),
+        _ => resp(200, r#"{"name":"x","size":3,"file":{}}"#),
+    });
+    assert_eq!(f.d.stat("me@example.com/x").unwrap().size, 3);
+    assert_eq!(
+        f.refreshes.load(SeqCst),
+        2,
+        "refused token: refreshed and retried"
+    );
+    // an account without a sign-in: AUTH_EXPIRED, no request
+    let e = f.d.stat("nobody@example.com/x").unwrap_err();
+    assert_eq!(e.status, abi::AUTH_EXPIRED);
+    // two refused tokens in a row: AUTH_EXPIRED
+    let g = fake("401b", |_| resp(401, ""));
+    assert_eq!(
+        g.d.stat("me@example.com/x").unwrap_err().status,
+        abi::AUTH_EXPIRED
+    );
+    assert_eq!(g.refreshes.load(SeqCst), 2);
+}
+
+#[test]
+fn throttling_waits_retry_after_then_gives_up() {
+    SLEPT.with(|s| s.borrow_mut().clear());
+    let n = AtomicU32::new(0);
+    let f = fake("429", move |_| match n.fetch_add(1, SeqCst) {
+        0 => Resp {
+            retry_after: Some(7),
+            ..resp(429, "")
+        },
+        1 => resp(503, ""),
+        _ => resp(200, r#"{"name":"x","folder":{}}"#),
+    });
+    assert_eq!(f.d.stat("me@example.com/x").unwrap().kind, abi::KIND_DIR);
+    let slept: Duration = SLEPT.with(|s| s.borrow().iter().sum());
+    assert_eq!(
+        slept,
+        Duration::from_secs(9),
+        "Retry-After 7 s, then backoff 2 s"
+    );
+    // a cancel during the backoff wait stops it (cancel turns true after the first sleep step)
+    SLEPT.with(|s| s.borrow_mut().clear());
+    let h = fake("429c", |r| match r.method {
+        "POST" => resp(200, r#"{"uploadUrl":"https://up.test/c"}"#),
+        _ => Resp {
+            retry_after: Some(60),
+            ..resp(429, "")
+        },
+    });
+    let cancel = Box::new(|| SLEPT.with(|s| !s.borrow().is_empty()));
+    let mut w =
+        h.d.writer("me@example.com/s", false, CHUNK as u64 * 2, Some(cancel))
+            .unwrap();
+    assert_eq!(w.write(&vec![0; CHUNK]).unwrap_err().status, abi::CANCELLED);
+    assert_eq!(
+        SLEPT.with(|s| s.borrow().len()),
+        1,
+        "stopped after one 250 ms step"
+    );
+    assert_eq!(h.graph().iter().filter(|r| r.method == "PUT").count(), 1);
+    let g = fake("429b", |_| {
+        resp(429, r#"{"error":{"code":"activityLimitReached"}}"#)
+    });
+    let e = g.d.stat("me@example.com/x").unwrap_err();
+    assert_eq!(e.status, abi::IO);
+    assert_eq!(g.graph().len(), 5, "TRIES attempts");
+}
+
+#[test]
+fn upload_session_chunks_and_commit() {
+    let total = CHUNK as u64 * 2 + 5;
+    let f = fake("upload", move |r| match (r.method, r.url.as_str()) {
+        ("POST", "https://g.test/me/drive/root:/d/big.bin:/createUploadSession") => {
+            let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+            assert_eq!(v["item"]["@microsoft.graph.conflictBehavior"], "fail");
+            resp(200, r#"{"uploadUrl":"https://up.test/s1"}"#)
+        }
+        ("PUT", "https://up.test/s1") => {
+            assert_eq!(
+                r.h("authorization"),
+                None,
+                "upload URLs carry their own auth"
+            );
+            let range = r.h("content-range").unwrap();
+            match range.ends_with(&format!("-{}/{total}", total - 1)) {
+                true => resp(201, r#"{"id":"1"}"#),
+                false => resp(202, r#"{"nextExpectedRanges":[]}"#),
+            }
+        }
+        ("DELETE", "https://up.test/s2") => resp(204, ""),
+        (m, u) => panic!("{m} {u}"),
+    });
+    let mut w =
+        f.d.writer("me@example.com/d/big.bin", false, total, None)
+            .unwrap();
+    let piece = vec![7u8; 1 << 20];
+    let mut left = total as usize;
+    while left > 0 {
+        let n = left.min(piece.len());
+        w.write(&piece[..n]).unwrap();
+        left -= n;
+    }
+    w.finish().unwrap();
+    let ranges: Vec<(String, usize)> = f
+        .graph()
+        .iter()
+        .filter(|r| r.method == "PUT")
+        .map(|r| (r.h("content-range").unwrap().to_owned(), r.body.len()))
+        .collect();
+    let c = CHUNK as u64;
+    assert_eq!(
+        ranges,
+        [
+            (format!("bytes 0-{}/{total}", c - 1), CHUNK),
+            (format!("bytes {c}-{}/{total}", 2 * c - 1), CHUNK),
+            (format!("bytes {}-{}/{total}", 2 * c, total - 1), 5),
+        ]
+    );
+    // more than announced: refused; dropped unfinished: the session is deleted
+    let g = fake("upload2", |r| match r.method {
+        "POST" => resp(200, r#"{"uploadUrl":"https://up.test/s2"}"#),
+        "DELETE" => resp(204, ""),
+        _ => resp(202, "{}"),
+    });
+    let mut w =
+        g.d.writer("me@example.com/big", true, drive::SIMPLE_MAX + 1, None)
+            .unwrap();
+    assert_eq!(
+        w.write(&vec![0; drive::SIMPLE_MAX as usize + 2])
+            .unwrap_err()
+            .status,
+        abi::IO
+    );
+    drop(w);
+    let last = g.graph().pop().unwrap();
+    assert_eq!(
+        (last.method, last.url.as_str()),
+        ("DELETE", "https://up.test/s2")
+    );
+}
+
+#[test]
+fn small_and_unknown_size_uploads_are_one_put() {
+    let f = fake("put", |r| {
+        assert_eq!(r.method, "PUT");
+        resp(201, "{}")
+    });
+    let mut w = f.d.writer("me@example.com/a.txt", true, 3, None).unwrap();
+    w.write(b"abc").unwrap();
+    w.finish().unwrap();
+    let mut w =
+        f.d.writer("me@example.com/b.txt", false, u64::MAX, None)
+            .unwrap();
+    w.write(b"hello").unwrap();
+    w.finish().unwrap();
+    let puts = f.graph();
+    assert_eq!(
+        puts[0].url,
+        "https://g.test/me/drive/root:/a.txt:/content?@microsoft.graph.conflictBehavior=replace"
+    );
+    assert_eq!(
+        (puts[0].body.as_slice(), puts[1].body.as_slice()),
+        (&b"abc"[..], &b"hello"[..])
+    );
+    assert!(puts[1].url.ends_with("conflictBehavior=fail"));
+    // cancelled job
+    let mut w =
+        f.d.writer("me@example.com/c", false, 1, Some(Box::new(|| true)))
+            .unwrap();
+    assert_eq!(w.write(b"x").unwrap_err().status, abi::CANCELLED);
+}
+
+#[test]
+fn unknown_size_big_upload_goes_through_a_session() {
+    let total = CHUNK as u64 + 10;
+    let f = fake("spool", move |r| match r.method {
+        "POST" => resp(200, r#"{"uploadUrl":"https://up.test/s"}"#),
+        _ if r.h("content-range") == Some(&format!("bytes {CHUNK}-{}/{total}", total - 1)) => {
+            resp(201, "{}")
+        }
+        _ => resp(202, "{}"),
+    });
+    let mut w =
+        f.d.writer("me@example.com/u", false, u64::MAX, None)
+            .unwrap();
+    w.write(&vec![1; total as usize]).unwrap();
+    w.finish().unwrap();
+    let puts: Vec<usize> = f
+        .graph()
+        .iter()
+        .filter(|r| r.method == "PUT")
+        .map(|r| r.body.len())
+        .collect();
+    assert_eq!(puts, [CHUNK, 10]);
+}
+
+/// A body that fails after `n` bytes.
+struct Broken(io::Cursor<Vec<u8>>, usize);
+
+impl Read for Broken {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let pos = self.0.position() as usize;
+        match pos >= self.1 && pos < self.0.get_ref().len() {
+            true => Err(io::Error::other("reset")),
+            false => {
+                let max = (self.1 - self.0.position() as usize).min(buf.len());
+                self.0.read(&mut buf[..max])
+            }
+        }
+    }
+}
+
+#[test]
+fn download_is_ranged_and_resumes() {
+    let data: Vec<u8> = (0..100u8).collect();
+    let f = fake("down", move |r| match r.url.as_str() {
+        "https://g.test/me/drive/root:/f.bin:/content" => Resp {
+            location: Some("https://dl.test/f".into()),
+            ..resp(302, "")
+        },
+        "https://dl.test/f" => {
+            assert_eq!(
+                r.h("authorization"),
+                None,
+                "the token never goes to the download host"
+            );
+            let from: usize = r
+                .h("range")
+                .unwrap()
+                .trim_start_matches("bytes=")
+                .trim_end_matches('-')
+                .parse()
+                .unwrap();
+            // the first answer breaks after 10 bytes
+            let cut = if from == 5 { 10 } else { usize::MAX };
+            Resp {
+                body: Box::new(Broken(
+                    io::Cursor::new(data[from..].to_vec()),
+                    cut.min(100 - from),
+                )),
+                ..resp(206, "")
+            }
+        }
+        u => panic!("{u}"),
+    });
+    let mut out = Vec::new();
+    f.d.reader("me@example.com/f.bin", 5)
+        .unwrap()
+        .read_to_end(&mut out)
+        .unwrap();
+    assert_eq!(out, (5..100u8).collect::<Vec<_>>());
+    let ranges: Vec<String> = f
+        .graph()
+        .iter()
+        .filter_map(|r| r.h("range").map(str::to_owned))
+        .collect();
+    assert_eq!(ranges, ["bytes=5-", "bytes=15-"]);
+}
+
+#[test]
+fn mkdir_delete_rename_and_errors() {
+    let f = fake("ops", |r| match (r.method, r.url.as_str()) {
+        ("POST", "https://g.test/me/drive/root:/a:/children") => resp(
+            409,
+            r#"{"error":{"code":"nameAlreadyExists","message":"x"}}"#,
+        ),
+        ("POST", "https://g.test/me/drive/root/children") => resp(201, "{}"),
+        ("GET", "https://g.test/me/drive/root:/full?$select=folder") => {
+            resp(200, r#"{"folder":{"childCount":2}}"#)
+        }
+        ("GET", "https://g.test/me/drive/root:/empty?$select=folder") => {
+            resp(200, r#"{"folder":{"childCount":0}}"#)
+        }
+        ("GET", "https://g.test/me/drive/root:/to?$select=id") => resp(200, r#"{"id":"P1"}"#),
+        ("GET", u) if u.contains("missing") => {
+            resp(404, r#"{"error":{"code":"itemNotFound","message":"gone"}}"#)
+        }
+        ("DELETE", _) | ("PATCH", _) => resp(204, ""),
+        (m, u) => panic!("{m} {u}"),
+    });
+    f.d.mkdir("me@example.com/new").unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&f.graph()[0].body).unwrap();
+    assert_eq!(
+        (
+            body["name"].as_str(),
+            body["@microsoft.graph.conflictBehavior"].as_str()
+        ),
+        (Some("new"), Some("fail"))
+    );
+    assert_eq!(
+        f.d.mkdir("me@example.com/a/b").unwrap_err().status,
+        abi::EXISTS
+    );
+    assert_eq!(f.d.mkdir("someone").unwrap_err().status, abi::INVALID);
+    let e = f.d.stat("me@example.com/missing").unwrap_err();
+    assert_eq!(
+        (e.status, e.msg.as_str()),
+        (
+            abi::NOT_FOUND,
+            "onedrive: GET https://g.test/me/drive/root:/missing: HTTP 404 itemNotFound gone"
+        )
+    );
+    assert_eq!(
+        f.d.remove_dir("me@example.com/full").unwrap_err().status,
+        abi::NOT_EMPTY
+    );
+    f.d.remove_dir("me@example.com/empty").unwrap();
+    f.d.remove_file("me@example.com/x y").unwrap();
+    let del = f.graph().pop().unwrap();
+    assert_eq!(
+        (del.method, del.url.as_str()),
+        ("DELETE", "https://g.test/me/drive/root:/x%20y")
+    );
+    // rename in place: name only; to another folder: its id too
+    f.d.rename("me@example.com/a", "me@example.com/b").unwrap();
+    let p = f.graph().pop().unwrap();
+    assert_eq!(
+        p.url,
+        "https://g.test/me/drive/root:/a?@microsoft.graph.conflictBehavior=fail"
+    );
+    assert_eq!(String::from_utf8(p.body).unwrap(), r#"{"name":"b"}"#);
+    f.d.rename("me@example.com/a", "me@example.com/to/c")
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&f.graph().pop().unwrap().body).unwrap();
+    assert_eq!(
+        (v["name"].as_str(), v["parentReference"]["id"].as_str()),
+        (Some("c"), Some("P1"))
+    );
+    assert_eq!(
+        f.d.rename("me@example.com/a", "other@example.com/a")
+            .unwrap_err()
+            .status,
+        abi::UNSUPPORTED
+    );
+    // F8 on an account = sign out
+    f.d.remove_dir("me@example.com").unwrap();
+    assert!(auth::load_accounts(&f.tokens).unwrap().is_empty());
+    assert_eq!(
+        f.d.remove_dir("me@example.com").unwrap_err().status,
+        abi::NOT_FOUND
+    );
+}
+
+#[test]
+fn sign_in_adds_the_account() {
+    let tokens = std::env::temp_dir().join(format!("cmdr-od-signin-{}.toml", std::process::id()));
+    let _ = std::fs::remove_file(&tokens);
+    let jwt = format!(
+        "e30.{}.s",
+        data_encoding::BASE64URL_NOPAD.encode(br#"{"preferred_username":"new@example.com"}"#)
+    );
+    let http = move |_: &Req| -> io::Result<Resp> {
+        Ok(resp(
+            200,
+            format!(r#"{{"access_token":"a","refresh_token":"r","id_token":"{jwt}"}}"#),
+        ))
+    };
+    // the fake browser goes straight to the redirect with a code and the right state
+    fn browser(url: &str) -> io::Result<()> {
+        let q = |k: &str| {
+            let v = url
+                .split(&format!("&{k}="))
+                .nth(1)
+                .unwrap()
+                .split('&')
+                .next()
+                .unwrap();
+            abi::url::pct_decode(v).unwrap()
+        };
+        let (port, state) = (
+            q("redirect_uri").rsplit(':').next().unwrap().to_owned(),
+            q("state"),
+        );
+        std::thread::spawn(move || {
+            let mut s = std::net::TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+            write!(s, "GET /?code=c&state={state} HTTP/1.1\r\n\r\n").unwrap();
+            let _ = s.read_to_end(&mut Vec::new());
+        });
+        Ok(())
+    }
+    let d = Arc::new(
+        OneDrive::with(
+            Arc::new(http),
+            G,
+            "https://login.test",
+            Some(tokens.clone()),
+        )
+        .testing(settings, browser),
+    );
+    assert_eq!(glue::Fs::actions(&*d, SIGN_IN).unwrap()[0].id, "sign-in");
+    assert!(glue::Fs::actions(&*d, "me@example.com").unwrap().is_empty());
+    glue::Fs::run_action(&*d, SIGN_IN, "sign-in", &[], &|| false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(all(&d, "").unwrap(), [[SIGN_IN, "new@example.com"]]);
+    // entering <Sign in> signs in too (a second time: same account, folder stays empty)
+    assert!(all(&d, SIGN_IN).unwrap().is_empty());
+    std::fs::remove_file(&tokens).unwrap();
+    assert_eq!(OneDrive::open("s3://x").err().unwrap().status, abi::INVALID);
+}
+
+#[test]
+fn edge_cases() {
+    // network errors are retried; a direct 200 download skips to the offset
+    let n = AtomicU32::new(0);
+    let f = fake("edge", move |r| match (r.method, r.url.as_str()) {
+        ("GET", u) if u.ends_with("/f:/content") => resp(200, "0123456789"),
+        ("GET", u) if u.contains("?$select=folder") => resp(200, r#"{"name":"file"}"#),
+        ("GET", _) => match n.fetch_add(1, SeqCst) {
+            0 => resp(403, r#"{"error":{"code":"accessDenied"}}"#),
+            1 => resp(400, "{}"),
+            _ => resp(200, r#"{"name":"x"}"#),
+        },
+        ("POST", _) => resp(200, "{}"),
+        ("PUT", _) => resp(500, ""),
+        (m, u) => panic!("{m} {u}"),
+    });
+    let mut s = String::new();
+    f.d.reader("me@example.com/f", 4)
+        .unwrap()
+        .read_to_string(&mut s)
+        .unwrap();
+    assert_eq!(s, "456789");
+    s.clear();
+    f.d.reader("me@example.com/f", 0)
+        .unwrap()
+        .read_to_string(&mut s)
+        .unwrap();
+    assert_eq!(s, "0123456789");
+    assert_eq!(
+        f.d.stat("me@example.com/a").unwrap_err().status,
+        abi::DENIED
+    );
+    assert_eq!(
+        f.d.stat("me@example.com/a").unwrap_err().status,
+        abi::INVALID
+    );
+    assert_eq!(
+        f.d.remove_dir("me@example.com/file").unwrap_err().status,
+        abi::INVALID
+    );
+    assert_eq!(
+        f.d.remove_file("me@example.com").unwrap_err().status,
+        abi::INVALID
+    );
+    assert_eq!(
+        f.d.writer("me@example.com", false, 1, None)
+            .err()
+            .unwrap()
+            .status,
+        abi::INVALID
+    );
+    assert_eq!(
+        f.d.reader(SIGN_IN, 0).err().unwrap().status,
+        abi::UNSUPPORTED
+    );
+    for p in ["", SIGN_IN, "me@example.com", "<Sign in>/x"] {
+        assert_eq!(f.d.stat(p).unwrap().kind, abi::KIND_DIR, "{p}");
+    }
+    // no uploadUrl / 5xx on every chunk / less data than announced
+    let big = drive::SIMPLE_MAX + 1;
+    assert_eq!(
+        f.d.writer("me@example.com/b", false, big, None)
+            .err()
+            .unwrap()
+            .status,
+        abi::IO
+    );
+    let w = f.d.writer("me@example.com/s", false, 2, None).unwrap();
+    assert_eq!(w.finish().unwrap_err().status, abi::IO, "PUT 500 x5");
+    let g = fake("short", |r| match r.method {
+        "POST" => resp(200, r#"{"uploadUrl":"https://up.test/x"}"#),
+        _ => resp(204, ""),
+    });
+    let mut w = g.d.writer("me@example.com/s", false, big, None).unwrap();
+    w.write(b"abc").unwrap();
+    assert_eq!(
+        w.finish().unwrap_err().msg,
+        "onedrive: less data than the announced size"
+    );
+    // cancelled before a request; the network down
+    let w =
+        g.d.writer("me@example.com/c", false, big, Some(Box::new(|| true)));
+    assert!(w.is_ok(), "the session is made before any data");
+    let down = OneDrive::with(
+        Arc::new(|_: &Req| -> io::Result<Resp> { Err(io::ErrorKind::ConnectionReset.into()) }),
+        G,
+        "https://login.test",
+        Some(g.tokens.clone()),
+    )
+    .testing(settings, |_| Ok(()));
+    let e = down.stat("me@example.com/x").unwrap_err();
+    assert_eq!(e.status, abi::IO);
+    assert!(e.msg.starts_with("onedrive: sign-in server:"), "{}", e.msg);
+}
+
+#[test]
+fn mounted_account_and_refused_refresh() {
+    let f = fake("mount", |r| {
+        assert!(r.url.starts_with("https://g.test/me/drive/root:/sub/x?"));
+        resp(200, r#"{"name":"x","size":1,"file":{}}"#)
+    });
+    let mut d = OneDrive::open("onedrive://me@example.com/").unwrap();
+    let http: Arc<dyn crate::http::Transport> = Arc::new({
+        let log = f.log.clone();
+        move |r: &Req| -> io::Result<Resp> {
+            log.lock().unwrap().push(Rec {
+                method: r.method,
+                url: r.url.to_owned(),
+                headers: r.headers.clone(),
+                body: r.body.to_vec(),
+            });
+            Ok(match r.url.starts_with("https://login.test") {
+                true => resp(
+                    400,
+                    r#"{"error":"invalid_grant","error_description":"revoked"}"#,
+                ),
+                false => resp(200, "{}"),
+            })
+        }
+    });
+    d.replace_for_test(http, G, "https://login.test", Some(f.tokens.clone()));
+    let e = d.stat("sub/x").unwrap_err();
+    assert_eq!(e.status, abi::AUTH_EXPIRED);
+    assert!(e.msg.contains("open <Sign in>"), "{}", e.msg);
+    // through the glue trait: the same calls
+    let d = f.d.clone();
+    use glue::Fs;
+    assert_eq!(
+        <OneDrive as Fs>::stat(&d, "me@example.com/sub/x")
+            .unwrap()
+            .size,
+        1
+    );
+    let l = <OneDrive as Fs>::list(&d, "").unwrap();
+    assert_eq!(
+        <OneDrive as Fs>::icon(&l, &glue::Item::dir("me@example.com")),
+        abi::ICON_ACCOUNT
+    );
+    assert_eq!(<OneDrive as Fs>::icon(&l, &glue::Item::dir(SIGN_IN)), 0);
+    assert!(<OneDrive as Fs>::run_action(&d, "", "nope", &[], &|| false).is_none());
+}
+
+#[test]
+fn glue_delegates() {
+    use glue::Fs;
+    let f = fake("glue", |r| match (r.method, r.url.as_str()) {
+        ("GET", u) if u.contains(":/children") => resp(200, r#"{"value":[{"name":"a"}]}"#),
+        ("GET", u) if u.contains("?$select=folder") => resp(200, r#"{"folder":{"childCount":0}}"#),
+        ("GET", _) => resp(200, "xyz"),
+        _ => resp(201, "{}"),
+    });
+    let d = &f.d;
+    assert!(<OneDrive as Fs>::open("onedrive://").is_ok());
+    let mut l = <OneDrive as Fs>::list(d, "me@example.com/d").unwrap();
+    assert_eq!(
+        <OneDrive as Fs>::next_batch(&mut l, 9, &|| false).unwrap()[0].name,
+        "a"
+    );
+    let mut s = String::new();
+    <OneDrive as Fs>::reader(d, "me@example.com/f", 1)
+        .unwrap()
+        .read_to_string(&mut s)
+        .unwrap();
+    assert_eq!(s, "yz");
+    let mut w = <OneDrive as Fs>::writer(d, "me@example.com/n", false, 1).unwrap();
+    <OneDrive as Fs>::write(&mut w, b"1").unwrap();
+    <OneDrive as Fs>::finish(w).unwrap();
+    let w =
+        <OneDrive as Fs>::writer_job(d, "me@example.com/n", true, 0, Box::new(|| false)).unwrap();
+    <OneDrive as Fs>::finish(w).unwrap();
+    <OneDrive as Fs>::mkdir(d, "me@example.com/m").unwrap();
+    <OneDrive as Fs>::remove_file(d, "me@example.com/m").unwrap();
+    <OneDrive as Fs>::remove_dir(d, "me@example.com/m").unwrap();
+    <OneDrive as Fs>::rename(d, "me@example.com/m", "me@example.com/k", &|| false).unwrap();
+}
+
+/// The real ureq transport against a one-shot local HTTP server.
+#[test]
+fn ureq_transport() {
+    use crate::http::{Transport, Ureq};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let h = std::thread::spawn(move || {
+        let mut reqs = Vec::new();
+        for answer in [
+            "HTTP/1.1 302 Found\r\nlocation: https://dl.test/x\r\nretry-after: 3\r\ncontent-length: 0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok",
+        ] {
+            let (mut s, _) = l.accept().unwrap();
+            let mut buf = vec![0; 4096];
+            let n = s.read(&mut buf).unwrap();
+            reqs.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+            s.write_all(answer.as_bytes()).unwrap();
+        }
+        reqs
+    });
+    let t = Ureq::default();
+    let url = format!("http://127.0.0.1:{port}/a");
+    let r = t
+        .send(&Req {
+            method: "GET",
+            url: &url,
+            headers: vec![("x-a", "1".into())],
+            body: &[],
+        })
+        .unwrap();
+    assert_eq!(
+        (r.status, r.retry_after, r.location.as_deref()),
+        (302, Some(3), Some("https://dl.test/x"))
+    );
+    let r = t
+        .send(&Req {
+            method: "POST",
+            url: &url,
+            headers: vec![],
+            body: b"hi",
+        })
+        .unwrap();
+    assert_eq!((r.status, r.text()), (200, "ok".to_owned()));
+    let reqs = h.join().unwrap();
+    assert!(
+        reqs[0].starts_with("GET /a ") && reqs[0].contains("x-a: 1"),
+        "{}",
+        reqs[0]
+    );
+    assert!(
+        reqs[1].starts_with("POST /a ") && reqs[1].contains("content-length: 2"),
+        "{}",
+        reqs[1]
+    );
+    let bad = t.send(&Req {
+        method: "GET",
+        url: "http://127.0.0.1:1/",
+        headers: vec![],
+        body: &[],
+    });
+    assert!(bad.is_err());
+}
+
+#[test]
+fn upload_url_never_in_errors_and_low_hint_spills() {
+    let f = fake("leak", |r| match (r.method, r.url.as_str()) {
+        ("POST", _) => resp(200, r#"{"uploadUrl":"https://up.test/SECRET"}"#),
+        ("PUT", u) if u.contains("SECRET") => resp(500, r#"{"error":{"code":"x"}}"#),
+        ("PUT", _) => resp(201, "{}"),
+        _ => resp(204, ""),
+    });
+    let mut w =
+        f.d.writer("me@example.com/big", false, CHUNK as u64 * 2, None)
+            .unwrap();
+    let e = w.write(&vec![0; CHUNK]).unwrap_err();
+    assert!(!e.msg.contains("SECRET"), "{}", e.msg);
+    assert_eq!(e.msg, "onedrive: PUT upload session: HTTP 500 x");
+    drop(w);
+    // hint 0, then data: one PUT with all of it (spilled past SIMPLE_MAX: a session)
+    let mut w = f.d.writer("me@example.com/a", false, 0, None).unwrap();
+    w.write(b"abc").unwrap();
+    w.finish().unwrap();
+    let put = f.graph().into_iter().rfind(|r| r.method == "PUT").unwrap();
+    assert_eq!(put.body, b"abc");
+    let mut w = f.d.writer("me@example.com/b", false, 1, None).unwrap();
+    w.write(&vec![1; drive::SIMPLE_MAX as usize + 1]).unwrap();
+    assert!(
+        w.finish().is_err(),
+        "spilled to a session: its chunk PUT fails here"
+    );
+    assert!(
+        f.graph()
+            .iter()
+            .any(|r| r.url.ends_with("/b:/createUploadSession"))
+    );
+}
+
+#[test]
+fn download_3xx_without_url_is_an_error() {
+    let f = fake("3xx", |_| resp(302, ""));
+    assert_eq!(
+        f.d.reader("me@example.com/f", 0).err().unwrap().status,
+        abi::IO
+    );
+}

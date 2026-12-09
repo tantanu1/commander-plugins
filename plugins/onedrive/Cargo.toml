@@ -1,0 +1,18 @@
+[package]
+name = "commander_onedrive"
+description = "OneDrive (Microsoft Graph) vfs plugin for Commander (C ABI v1)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+commander_plugin_abi = { path = "../abi", features = ["glue"] }
+data-encoding = "2"
+ring = "0.17"
+serde_json = "1"
+toml = "0.9"
+ureq = { version = "3", default-features = false, features = ["rustls"] }

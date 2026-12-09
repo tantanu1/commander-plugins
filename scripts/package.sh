@@ -5,7 +5,8 @@
 # targets, `bash scripts/fetch-libvlc.sh <target> <dir>`: the videopreview plugin bundles libVLC):
 #   LIBVLC_DIR=<dir> bash scripts/package.sh <target> <version> <out dir>
 # Writes to <out dir>:
-#   (only plugins whose plugin.toml has a library for <target>'s OS)
+#   (only plugins whose plugin.toml has a library for <target>'s OS, or no [entry] at all:
+#   an editor plugin like pdfcraft has no code and ships everywhere)
 #   <id>-<plugin version>-<target>.zip      ONE plugin: <id>/{plugin.toml, library, README.md};
 #                                           a plugin using another's library also gets that
 #                                           plugin's folder (ftps -> ftp/), so it installs alone
@@ -15,7 +16,7 @@
 # plain unzip into the user plugin folder expect: one `<id>/plugin.toml` folder per plugin.
 set -euo pipefail
 t=${1:?usage: package.sh <target> <version> <out dir>} v=${2:?version} out=${3:?out dir}
-PLUGINS="s3 ftp ftps sftp smb sevenzip vmware wsl docker sys reg adb videopreview proxmox vcenter pdfview" # folders under plugins/ (abi: shared crate)
+PLUGINS="s3 ftp ftps sftp smb sevenzip vmware wsl docker sys reg adb videopreview proxmox vcenter pdfview pdfcraft onedrive" # folders under plugins/ (abi: shared crate)
 libs=${CARGO_TARGET_DIR:-target}/$t/release
 case $t in *windows*) os=windows ;; *apple*) os=macos ;; *) os=linux ;; esac
 mkdir -p "$out"
@@ -36,16 +37,20 @@ src_of() {
   return 1
 }
 
+# No [entry] section: a plugin without code (kind editor).
+codeless() { ! grep -q '^\[entry\]' "plugins/$1/plugin.toml"; }
+
 # stage <src folder> <dir>: <dir>/<id>/{plugin.toml, README.md, library}.
 stage() {
   local m=plugins/$1/plugin.toml id lib owner src
   id=$(key id "$m")
   lib=$(key "$os" "$m")
-  [ -n "$lib" ] || { echo "$m: no $os library" >&2; return 1; }
+  codeless "$1" || [ -n "$lib" ] || { echo "$m: no $os library" >&2; return 1; }
   mkdir -p "$2/$id"
   cp "$m" "$2/$id/"
   cp "docs/plugins/$id.md" "$2/$id/README.md"
   case $lib in
+    "") ;; # no code
     ../*/*) # library of another plugin (ftps: ../ftp/<lib>): ship that plugin too
       owner=${lib#../}
       owner=${owner%%/*}
@@ -87,7 +92,7 @@ pack() {
 # key and is skipped there (it still builds everywhere).
 here=""
 for s in $PLUGINS; do
-  if [ -n "$(key "$os" "plugins/$s/plugin.toml")" ]; then here="$here $s"; fi
+  if [ -n "$(key "$os" "plugins/$s/plugin.toml")" ] || codeless "$s"; then here="$here $s"; fi
 done
 
 for s in $here; do

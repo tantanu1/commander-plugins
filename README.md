@@ -24,6 +24,8 @@ or special file system shows up as a normal panel (copy, move, view, edit, delet
 | Video preview (libVLC) | [plugins/videopreview](plugins/videopreview) | Videos and audio in the Lister (F3) and quick view (Ctrl+Q); bundles libVLC (LGPL-2.1+) from VideoLAN (Windows only) |
 | Proxmox VE | [plugins/proxmox](plugins/proxmox) | Files inside running Proxmox VE VMs (guest agent) and containers, plus storage files (ISOs, templates, backups) and VM / container disks, as `pve://` |
 | PDF viewer | [plugins/pdfview](plugins/pdfview) | PDF pages in the Lister (F3) and quick view (Ctrl+Q): page up/down, fit width / fit page, zoom; pure Rust (hayro) |
+| PdfCraft editor | [plugins/pdfcraft](plugins/pdfcraft) | F4 on a PDF opens it in [PdfCraft](https://github.com/storytold/pdfcraft) (installed separately); no code, just a `plugin.toml` |
+| OneDrive | [plugins/onedrive](plugins/onedrive) | Your OneDrive (personal, work or school) as `onedrive://` over Microsoft Graph; needs your own free Azure app ID (see its README) |
 | VMware vCenter | [plugins/vcenter](plugins/vcenter) | Datastore files (ISOs, VM folders, disks), each VM's files and, with VMware Tools running, the files inside VMs on vCenter / ESXi, as `vc://` |
 
 [plugins/abi](plugins/abi) is the shared Rust crate (`commander_plugin_abi`): the ABI types and
