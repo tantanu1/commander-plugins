@@ -26,7 +26,16 @@ curl -fsSL --retry 3 -o "$work/$zip" "$url"
 echo "$sha  $work/$zip" | sha256sum -c -
 list=$(tr -d '\r' < plugins/videopreview/libvlc-files.txt | grep -v '^#' | sed '/^$/d')
 mkdir -p "$out/libvlc"
-have=$(unzip -Z1 "$work/$zip")
+# Some GitHub Windows runner images lack unzip: Python's zipfile does the same two jobs.
+if command -v unzip >/dev/null; then
+  zlist() { unzip -Z1 "$1"; }
+  zget() { local z=$1 d=$2; shift 2; unzip -q "$z" "$@" -d "$d"; }
+else
+  py=$(command -v python3 || command -v python)
+  zlist() { "$py" -c 'import sys, zipfile; print(*zipfile.ZipFile(sys.argv[1]).namelist(), sep=chr(10))' "$1" | tr -d '\015'; }
+  zget() { "$py" -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2], sys.argv[3:])' "$@"; }
+fi
+have=$(zlist "$work/$zip")
 names=()
 for f in $list; do
   if grep -qxF "vlc-$VER/$f" <<<"$have"; then names+=("vlc-$VER/$f")
@@ -34,6 +43,6 @@ for f in $list; do
   else echo "fetch-libvlc: $zip has no $f" >&2; exit 1
   fi
 done
-unzip -q "$work/$zip" "${names[@]}" -d "$work/x"
+zget "$work/$zip" "$work/x" "${names[@]}"
 cp -R "$work/x/vlc-$VER/." "$out/libvlc/"
 echo "libVLC $VER ($dir): $(find "$out/libvlc" -type f | wc -l) files, $(du -sh "$out/libvlc" | cut -f1)"
