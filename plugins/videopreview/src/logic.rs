@@ -139,6 +139,137 @@ pub fn seek_pos(t: i64, len: i64) -> i32 {
     }
 }
 
+/// The control strip hides this long after the last mouse move while playing.
+pub const HIDE_AFTER_MS: u64 = 2_500;
+
+/// Whether the control strip shows: always when not playing, while the pointer is on it
+/// or a slider is dragged, and for [`HIDE_AFTER_MS`] after the mouse last moved.
+pub fn show_bar(playing: bool, idle_ms: u64, over_bar: bool, dragging: bool) -> bool {
+    !playing || over_bar || dragging || idle_ms < HIDE_AFTER_MS
+}
+
+/// What the user asked for wins over what libVLC still reports (it applies a seek or a pause
+/// asynchronously): `hold` = the wanted value and how long ago it was asked. Shows the wanted
+/// value until libVLC reports it (`near`) or `max_ms` pass; the second value = keep the hold.
+pub fn held<T: Copy>(
+    actual: T,
+    hold: Option<(T, u64)>,
+    max_ms: u64,
+    near: impl Fn(T, T) -> bool,
+) -> (T, bool) {
+    match hold {
+        Some((want, ms)) if ms < max_ms && !near(actual, want) => (want, true),
+        _ => (actual, false),
+    }
+}
+
+/// A rectangle, `l..r` x `t..b` (exclusive ends).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rect {
+    pub l: i32,
+    pub t: i32,
+    pub r: i32,
+    pub b: i32,
+}
+
+impl Rect {
+    pub fn contains(self, x: i32, y: i32) -> bool {
+        (self.l..self.r).contains(&x) && (self.t..self.b).contains(&y)
+    }
+}
+
+/// A part of the control strip under the pointer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    Seek,
+    Play,
+    Mute,
+    Volume,
+    Full,
+}
+
+/// The control strip's geometry: the seek band on top (whole width), then a row of play,
+/// mute, the volume slider (only while `vol_open`: zero wide otherwise), the time text and
+/// full screen at the right end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bar {
+    /// Seek band (hit area); the rail runs `rail_l..rail_r` through its middle.
+    pub seek: Rect,
+    pub rail_l: i32,
+    pub rail_r: i32,
+    pub play: Rect,
+    pub mute: Rect,
+    /// Hit area of the volume slider; its rail runs `l + knob..r - knob`.
+    pub vol: Rect,
+    /// Where the time text starts (left aligned, vertically centred in the row).
+    pub time: Rect,
+    pub full: Rect,
+}
+
+/// `v` px at 96 DPI, scaled to `dpi`.
+pub fn px(v: i32, dpi: i32) -> i32 {
+    v * dpi / 96
+}
+
+/// The strip's height at `dpi`.
+pub fn bar_height(dpi: i32) -> i32 {
+    px(54, dpi)
+}
+
+/// The strip's layout, `w` wide at `dpi`.
+pub fn bar(w: i32, dpi: i32, vol_open: bool) -> Bar {
+    let p = |v| px(v, dpi);
+    let (m, seek_h, btn) = (p(10), p(16), p(36));
+    let (top, bottom) = (seek_h, seek_h + btn);
+    let at = |l: i32, wd: i32| Rect {
+        l,
+        t: top,
+        r: l + wd,
+        b: bottom,
+    };
+    let play = at(m - p(4), btn);
+    let mute = at(play.r, btn);
+    let vol = at(mute.r, if vol_open { p(88) } else { 0 });
+    let full = at((w - m + p(4) - btn).max(vol.r), btn);
+    Bar {
+        seek: Rect {
+            l: 0,
+            t: 0,
+            r: w,
+            b: top,
+        },
+        rail_l: m,
+        rail_r: (w - m).max(m),
+        play,
+        mute,
+        vol,
+        time: at(vol.r + p(8), (full.l - vol.r - p(8)).max(0)),
+        full,
+    }
+}
+
+impl Bar {
+    pub fn hit(&self, x: i32, y: i32) -> Option<Part> {
+        [
+            (self.seek, Part::Seek),
+            (self.play, Part::Play),
+            (self.mute, Part::Mute),
+            (self.vol, Part::Volume),
+            (self.full, Part::Full),
+        ]
+        .into_iter()
+        .find_map(|(r, part)| r.contains(x, y).then_some(part))
+    }
+}
+
+/// Where `x` falls on a rail from `l` to `r`, 0.0..=1.0.
+pub fn frac(x: i32, l: i32, r: i32) -> f32 {
+    match r - l {
+        ..=0 => 0.0,
+        w => ((x - l) as f32 / w as f32).clamp(0.0, 1.0),
+    }
+}
+
 /// The PE machine field of a DLL image (`None`: not a PE file).
 pub fn pe_machine(b: &[u8]) -> Option<u16> {
     let u16_at = |i: usize| Some(u16::from_le_bytes([*b.get(i)?, *b.get(i + 1)?]));
@@ -268,6 +399,53 @@ mod tests {
         assert_eq!(seek_pos(30, 60), 500);
         assert_eq!(seek_pos(90, 60), 1000);
         assert_eq!(seek_pos(-1, 60), 0);
+    }
+
+    #[test]
+    fn bar_hides_only_while_playing_and_idle() {
+        assert!(show_bar(false, 99_999, false, false));
+        assert!(show_bar(true, 0, false, false));
+        assert!(!show_bar(true, HIDE_AFTER_MS, false, false));
+        assert!(show_bar(true, HIDE_AFTER_MS, true, false));
+        assert!(show_bar(true, HIDE_AFTER_MS, false, true));
+    }
+
+    #[test]
+    fn a_wish_holds_until_libvlc_catches_up() {
+        let near = |a: f32, b: f32| (a - b).abs() < 0.01;
+        // Seek to 0.8: libVLC still reports 0.2, so 0.8 shows.
+        assert_eq!(held(0.2, Some((0.8, 100)), 1500, near), (0.8, true));
+        // libVLC got there: the hold ends.
+        assert_eq!(held(0.805, Some((0.8, 200)), 1500, near), (0.805, false));
+        // libVLC never gets there: the hold expires.
+        assert_eq!(held(0.2, Some((0.8, 1500)), 1500, near), (0.2, false));
+        assert_eq!(held(true, None, 500, |a, b| a == b), (true, false));
+    }
+
+    #[test]
+    fn bar_layout_and_hits() {
+        let b = bar(800, 96, false);
+        assert_eq!(b.hit(400, 5), Some(Part::Seek));
+        assert_eq!(b.hit(b.play.l + 1, b.play.t + 1), Some(Part::Play));
+        assert_eq!(b.hit(b.mute.r - 1, b.mute.b - 1), Some(Part::Mute));
+        assert_eq!(b.vol.r, b.vol.l, "volume closed = no width");
+        assert_eq!(b.hit(b.full.r - 1, b.full.t), Some(Part::Full));
+        assert_eq!(b.hit(b.time.l + 1, b.time.t + 1), None);
+        assert_eq!(b.full.r, 800 - 6, "full screen at the right end");
+        let open = bar(800, 96, true);
+        assert_eq!(open.hit(open.vol.l + 1, open.vol.t), Some(Part::Volume));
+        assert!(
+            open.time.l > b.time.l,
+            "the open slider pushes the time right"
+        );
+        // 2x DPI doubles everything; a very narrow strip never overlaps full screen.
+        assert_eq!(bar(1600, 192, false).full.r, 1600 - 12);
+        let tiny = bar(50, 96, true);
+        assert!(tiny.full.l >= tiny.vol.r && tiny.time.r >= tiny.time.l);
+        assert_eq!(frac(10, 10, 110), 0.0);
+        assert_eq!(frac(60, 10, 110), 0.5);
+        assert_eq!(frac(500, 10, 110), 1.0);
+        assert_eq!(frac(5, 10, 10), 0.0);
     }
 
     #[test]

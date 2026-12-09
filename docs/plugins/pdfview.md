@@ -11,7 +11,7 @@ to install. Windows, Linux and macOS, Commander 0.0.56 or newer.
 | Next / previous page | **PgDn / PgUp**, or the `>` / `<` buttons |
 | First / last page | **Home / End**, or `\|<` / `>\|` |
 | Fit width / fit page | the buttons, or **F** (switches between them) |
-| Zoom | **+ / -**, or the buttons (the percent is shown between them) |
+| Zoom | **+ / -**, the buttons (the percent is shown between them), or pinch on the touchpad / **Ctrl+mouse wheel** over the page (zooms around the pointer; also in the quick view) |
 | Scroll a zoomed page | mouse wheel, scroll bars |
 
 The page counter ("Page 3 / 12") is in the toolbar. Keys work in the Lister; in the quick

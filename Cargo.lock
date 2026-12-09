@@ -512,21 +512,21 @@ dependencies = [
 
 [[package]]
 name = "commander_adb"
-version = "0.0.56"
+version = "0.0.57"
 dependencies = [
  "commander_plugin_abi",
 ]
 
 [[package]]
 name = "commander_docker"
-version = "0.0.56"
+version = "0.0.57"
 dependencies = [
  "commander_plugin_abi",
 ]
 
 [[package]]
 name = "commander_ftp"
-version = "0.0.56"
+version = "0.0.57"
 dependencies = [
  "commander_plugin_abi",
  "serde",
@@ -537,7 +537,7 @@ dependencies = [
 
 [[package]]
 name = "commander_pdfview"
-version = "0.0.56"
+version = "0.0.57"
 dependencies = [
  "commander_plugin_abi",
  "hayro",
@@ -546,11 +546,11 @@ dependencies = [
 
 [[package]]
 name = "commander_plugin_abi"
-version = "0.0.56"
+version = "0.0.57"
 
 [[package]]
 name = "commander_proxmox"
-version = "0.0.56"
+version = "0.0.57"
 dependencies = [
  "base64",
  "commander_plugin_abi",
@@ -564,7 +564,7 @@ dependencies = [
 
 [[package]]
 name = "commander_reg"
-version = "0.0.56"
+version = "0.0.57"
 dependencies = [
  "commander_plugin_abi",
  "windows-sys 0.61.2",
@@ -572,7 +572,7 @@ dependencies = [
 
 [[package]]
 name = "commander_s3"
-version = "0.0.56"
+version = "0.0.57"
 dependencies = [
  "commander_plugin_abi",
  "hmac 0.12.1",
@@ -584,7 +584,7 @@ dependencies = [
 
 [[package]]
 name = "commander_sevenzip"
-version = "0.0.56"
+version = "0.0.57"
 dependencies = [
  "commander_plugin_abi",
  "tempfile",
@@ -593,7 +593,7 @@ dependencies = [
 
 [[package]]
 name = "commander_sftp"
-version = "0.0.56"
+version = "0.0.57"
 dependencies = [
  "commander_plugin_abi",
  "data-encoding",
@@ -608,7 +608,7 @@ dependencies = [
 
 [[package]]
 name = "commander_smb"
-version = "0.0.56"
+version = "0.0.57"
 dependencies = [
  "commander_plugin_abi",
  "serde",
@@ -622,7 +622,7 @@ dependencies = [
 
 [[package]]
 name = "commander_sys"
-version = "0.0.56"
+version = "0.0.57"
 dependencies = [
  "commander_plugin_abi",
  "libc",
@@ -631,7 +631,7 @@ dependencies = [
 
 [[package]]
 name = "commander_vcenter"
-version = "0.0.56"
+version = "0.0.57"
 dependencies = [
  "commander_plugin_abi",
  "roxmltree",
@@ -644,7 +644,7 @@ dependencies = [
 
 [[package]]
 name = "commander_videopreview"
-version = "0.0.56"
+version = "0.0.57"
 dependencies = [
  "toml",
  "windows-sys 0.61.2",
@@ -652,7 +652,7 @@ dependencies = [
 
 [[package]]
 name = "commander_vmware"
-version = "0.0.56"
+version = "0.0.57"
 dependencies = [
  "commander_plugin_abi",
  "libloading",
@@ -665,7 +665,7 @@ dependencies = [
 
 [[package]]
 name = "commander_wsl"
-version = "0.0.56"
+version = "0.0.57"
 dependencies = [
  "commander_plugin_abi",
  "tempfile",

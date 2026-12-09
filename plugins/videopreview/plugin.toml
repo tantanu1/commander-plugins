@@ -3,8 +3,8 @@
 # view (Ctrl+Q). The release zip bundles libVLC (LGPL-2.1+) in libvlc\ (see LIBVLC-LICENSES.md).
 id = "videopreview"
 name = "Video preview (libVLC)"
-description = "Plays videos and audio in the Lister (F3) and quick view (Ctrl+Q) with libVLC from VideoLAN, with play/pause, seek and volume."
-version = "0.1.0"
+description = "Plays videos and audio in the Lister (F3) and quick view (Ctrl+Q) with libVLC from VideoLAN, with play/pause, seek, volume and full screen."
+version = "0.1.1"
 abi = 1
 transport = "dylib"
 kinds = ["wlx"]

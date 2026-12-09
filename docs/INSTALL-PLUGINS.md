@@ -346,9 +346,10 @@ Settings (autoplay, sound off at first in quick view / Lister): Options > Plugin
 
 Windows, Linux and macOS, Commander 0.0.56+. F3 (Lister) or Ctrl+Q (quick view) on a local .pdf
 file shows its pages: PgDn / PgUp next / previous page, Home / End first / last, F fit width /
-fit page, +/- zoom (the toolbar has the same as buttons plus the page counter). Rendered by
-hayro (pure Rust, compiled in: nothing to install). Encrypted PDFs are not supported. Key 5 in
-the Lister still shows the built-in text preview. Details: the plugin's `README.md`.
+fit page, +/- zoom (the toolbar has the same as buttons plus the page counter); touchpad pinch
+or Ctrl+mouse wheel over the page zooms around the pointer, in the Lister and the quick view.
+Rendered by hayro (pure Rust, compiled in: nothing to install). Encrypted PDFs are not supported.
+Key 5 in the Lister still shows the built-in text preview. Details: the plugin's `README.md`.
 
 ## 7-Zip (RAR, ISO, CAB, encrypted archives, ...)
 
