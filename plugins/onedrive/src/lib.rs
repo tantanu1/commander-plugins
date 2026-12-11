@@ -1,13 +1,37 @@
-//! OneDrive vfs plugin (C ABI v1): `onedrive://<account>/path` over Microsoft Graph. This file
-//! maps `drive` onto the shared ABI glue; sign-in / tokens live in `auth`, HTTP in `http`.
+//! OneDrive vfs plugin (C ABI v1): `onedrive://<account>/path`. Accounts of the installed
+//! OneDrive desktop client are its synced folders (`local`, plain std::fs); without the client,
+//! Microsoft Graph (`drive`; sign-in / tokens in `auth`, HTTP in `http`). This file maps both
+//! onto the shared ABI glue.
 mod auth;
 mod drive;
 mod http;
+mod local;
 
-use commander_plugin_abi::{glue, glue::Result};
-use drive::{Lister, OneDrive, SIGN_IN, Writer};
+use commander_plugin_abi::{self as abi, glue, glue::Result};
+use drive::{Lister, OneDrive, SIGN_IN};
 use std::io::Read;
 use std::sync::Arc;
+
+/// A Graph upload or a write into a desktop-client folder.
+pub enum Writer {
+    Graph(drive::Writer),
+    Local(local::PartWriter),
+}
+
+impl OneDrive {
+    fn any_writer(
+        self: &Arc<Self>,
+        path: &str,
+        overwrite: bool,
+        hint: u64,
+        cancel: Option<glue::Cancel>,
+    ) -> Result<Writer> {
+        match self.local(path) {
+            Some(p) => local::writer(&p?, overwrite, cancel).map(Writer::Local),
+            None => OneDrive::writer(self, path, overwrite, hint, cancel).map(Writer::Graph),
+        }
+    }
+}
 
 impl glue::Fs for OneDrive {
     type Error = glue::Error;
@@ -20,7 +44,10 @@ impl glue::Fs for OneDrive {
     }
 
     fn list(self: &Arc<Self>, dir: &str) -> Result<Lister> {
-        OneDrive::list(self, dir)
+        match self.local(dir) {
+            Some(p) => Ok(Lister::ready(self, local::list(&p?)?)),
+            None => OneDrive::list(self, dir),
+        }
     }
 
     fn next_batch(
@@ -39,15 +66,21 @@ impl glue::Fs for OneDrive {
     }
 
     fn stat(&self, path: &str) -> Result<glue::Item> {
-        OneDrive::stat(self, path)
+        match self.local(path) {
+            Some(p) => local::stat(&p?),
+            None => OneDrive::stat(self, path),
+        }
     }
 
     fn reader(&self, path: &str, offset: u64) -> Result<Box<dyn Read + Send>> {
-        OneDrive::reader(self, path, offset)
+        match self.local(path) {
+            Some(p) => local::reader(&p?, offset),
+            None => OneDrive::reader(self, path, offset),
+        }
     }
 
     fn writer(self: &Arc<Self>, path: &str, overwrite: bool, hint: u64) -> Result<Writer> {
-        OneDrive::writer(self, path, overwrite, hint, None)
+        self.any_writer(path, overwrite, hint, None)
     }
 
     fn writer_job(
@@ -57,41 +90,75 @@ impl glue::Fs for OneDrive {
         hint: u64,
         cancelled: glue::Cancel,
     ) -> Result<Writer> {
-        OneDrive::writer(self, path, overwrite, hint, Some(cancelled))
+        self.any_writer(path, overwrite, hint, Some(cancelled))
     }
 
     fn write(w: &mut Writer, data: &[u8]) -> Result<()> {
-        w.write(data)
+        match w {
+            Writer::Graph(w) => w.write(data),
+            Writer::Local(w) => w.write(data),
+        }
     }
 
     fn finish(w: Writer) -> Result<()> {
-        w.finish()
+        match w {
+            Writer::Graph(w) => w.finish(),
+            Writer::Local(w) => w.finish(),
+        }
     }
 
     fn mkdir(&self, path: &str) -> Result<()> {
-        OneDrive::mkdir(self, path)
+        match self.local(path) {
+            Some(p) => local::mkdir(&p?),
+            None => OneDrive::mkdir(self, path),
+        }
     }
 
     fn remove_file(&self, path: &str) -> Result<()> {
-        OneDrive::remove_file(self, path)
+        match self.local(path) {
+            Some(p) => local::remove_file(&p?),
+            None => OneDrive::remove_file(self, path),
+        }
     }
 
     fn remove_dir(&self, path: &str) -> Result<()> {
-        OneDrive::remove_dir(self, path)
+        match self.local(path) {
+            // the account folder itself: the client owns it
+            Some(_) if self.is_local_root(path) => Err(glue::Error::new(
+                abi::INVALID,
+                "onedrive: a OneDrive app folder: sign out in the OneDrive app",
+            )),
+            Some(p) => local::remove_dir(&p?),
+            None => OneDrive::remove_dir(self, path),
+        }
     }
 
     fn rename(&self, from: &str, to: &str, _cancelled: &dyn Fn() -> bool) -> Result<()> {
-        OneDrive::rename(self, from, to)
+        match (self.local(from), self.local(to)) {
+            _ if self.is_local_root(from) || self.is_local_root(to) => Err(glue::Error::new(
+                abi::INVALID,
+                "onedrive: a OneDrive app folder: rename it in the OneDrive app",
+            )),
+            (Some(a), Some(b)) => local::rename(&a?, &b?),
+            (None, None) => OneDrive::rename(self, from, to),
+            _ => Err(glue::Error::new(
+                abi::UNSUPPORTED,
+                "onedrive: between the OneDrive app folder and a signed-in account: copy instead",
+            )),
+        }
     }
 
     fn actions(&self, path: &str) -> Result<Vec<glue::Action>> {
-        Ok(match path == SIGN_IN || path.is_empty() {
-            true => vec![glue::Action::new(
-                "sign-in",
-                "Sign in to OneDrive (opens the browser)",
-            )],
-            false => Vec::new(),
-        })
+        // The app folders hide <Sign in>: their right-click still offers it (other accounts).
+        Ok(
+            match path == SIGN_IN || path.is_empty() || self.is_local_root(path) {
+                true => vec![glue::Action::new(
+                    "sign-in",
+                    "Sign in to OneDrive (opens the browser)",
+                )],
+                false => Vec::new(),
+            },
+        )
     }
 
     fn run_action(

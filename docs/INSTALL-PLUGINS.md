@@ -8,7 +8,7 @@ or `7zz` / `7z` on PATH), **WSL** (`wsl://`, Windows only), **Docker** (`docker:
 (`sys://`: processes, services, installed programs), **Registry** (`reg://`, Windows only),
 **Android** (`adb://`) and **Video preview (libVLC)** (videos and audio in F3 / Ctrl+Q, Windows
 only; libVLC is bundled, no VLC install needed), **PDF viewer** (PDF pages in F3 / Ctrl+Q,
-all platforms) and **PdfCraft editor** (F4 on a PDF opens it in PdfCraft, installed separately). Developer guide (writing your own):
+all platforms) and **PdfCraft editor** (F4 on a PDF opens it in PdfCraft, bundled on Windows / Linux). Developer guide (writing your own):
 [PLUGIN-DEV.md](PLUGIN-DEV.md).
 
 The installers (`.msi`, `.deb`, `.rpm`, `.AppImage`, `.dmg`) contain **only the app**. Plugins are a
@@ -50,7 +50,7 @@ page instead.
 | Android | The `adb` drive or type `adb://` (connected devices; needs `adb`) |
 | Video preview (Windows) | F3 or Ctrl+Q on a video / audio file (mp4, mkv, webm, mp3, ...): plays it with play/pause, seek and volume |
 | PDF viewer | F3 or Ctrl+Q on a .pdf file: its pages, PgUp/PgDn / Left/Right / Ctrl+arrows, fit width / fit page (F), zoom +/- |
-| PdfCraft editor | F4 on a .pdf file: opens it in PdfCraft (installed separately) |
+| PdfCraft editor | F4 on a .pdf file: opens it in PdfCraft (bundled on Windows / Linux; macOS: install PdfCraft) |
 
 **Configuration > Options > Plugins** shows which plugins loaded.
 
@@ -68,7 +68,7 @@ page instead.
 
 Commander checks the zip first and refuses it with a message if a plugin is for another ABI
 version or platform, its library is missing, or the zip holds unsafe names (`..`, absolute
-paths), symbolic links or more than 512 MiB. Plugins go into your user plugin folder (below);
+paths), symbolic links or more than 1 GiB unpacked. Plugins go into your user plugin folder (below);
 plugins you install this way survive app updates.
 
 **Upgrades**: dropping a newer plugin zip asks "Upgrade <id> <old> -> <new>". A plugin that is in
@@ -354,12 +354,13 @@ Key 5 in the Lister still shows the built-in text preview. Details: the plugin's
 
 ## PdfCraft editor
 
-Windows, Linux and macOS, Commander 0.0.59+. F4 on a .pdf file opens it for editing in
-[PdfCraft](https://github.com/storytold/pdfcraft) (a free PDF editor by storytold, MIT /
-Apache-2.0). The plugin has no code; **PdfCraft itself is a separate install** from its
-[releases](https://github.com/storytold/pdfcraft/releases/latest) (MSI on Windows, .deb / .rpm
-on Linux, .dmg on macOS). Not found: F4 says so, with an Open download page button. Portable
-zip: add its folder to your PATH. Turn the plugin off in Options > Plugins to edit PDFs with
+Windows, Linux and macOS, Commander 0.0.60+ (plugin 0.1.1). F4 on a .pdf file opens it for
+editing in [PdfCraft](https://github.com/storytold/pdfcraft) (a free PDF editor, MIT /
+Apache-2.0). The plugin has no code. **Windows and Linux: PdfCraft comes with it** (the zip holds
+the official build, about 110 MB), nothing else to install; an installed PdfCraft is used when the
+bundled one is missing. **macOS: install PdfCraft yourself** (PdfCraft.app in /Applications from its
+[releases](https://github.com/storytold/pdfcraft/releases/latest)). (Plugin 0.1.0 on Commander
+0.0.59 needs PdfCraft installed separately everywhere.) Not found: F4 says so, with an Open download page button. Turn the plugin off in Options > Plugins to edit PDFs with
 your usual editor again. Details: the plugin's `README.md`.
 
 ## 7-Zip (RAR, ISO, CAB, encrypted archives, ...)

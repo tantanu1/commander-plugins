@@ -1,7 +1,7 @@
 id = "onedrive"
 name = "OneDrive"
-description = "Your OneDrive (personal, work or school) as a drive: onedrive://<account>/path."
-version = "0.1.0"
+description = "Your OneDrive (personal, work or school) as a drive: onedrive://<account>/path. Uses the OneDrive app's folders when it is installed."
+version = "0.1.1"
 abi = 1
 transport = "dylib"
 kinds = ["vfs"]
@@ -27,7 +27,7 @@ type = "string"
 group = "Microsoft sign-in"
 label = "Application (client) ID"
 default = ""
-help = "The Application (client) ID of your own Azure app registration (Mobile and desktop app, redirect URI http://localhost, public client flows on, delegated Files.ReadWrite + offline_access). See the plugin README."
+help = "Not needed when the OneDrive desktop app is installed (its folders are used). Otherwise: the Application (client) ID of your own Azure app registration (Mobile and desktop app, redirect URI http://localhost, public client flows on, delegated Files.ReadWrite + offline_access). See the plugin README."
 
 [[settings.items]]
 key = "tenant"

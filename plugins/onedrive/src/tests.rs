@@ -883,3 +883,106 @@ fn download_3xx_without_url_is_an_error() {
         abi::IO
     );
 }
+
+/// A desktop-client folder: root entry (no <Sign in>), every op on the local folder.
+#[test]
+fn desktop_client_folder_is_used_without_sign_in() {
+    use glue::Fs;
+    let dir = std::env::temp_dir().join(format!("cmdr-od-client-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = fake("client", |r| panic!("no Graph call expected: {}", r.url));
+    let mut d = OneDrive::with(
+        Arc::new(|_: &Req| -> io::Result<Resp> { panic!("no HTTP") }),
+        G,
+        "https://login.test",
+        Some(f.tokens.clone()),
+    )
+    .testing(settings, |_| Ok(()));
+    d.locals = vec![("OneDrive - Org".into(), dir.clone())];
+    let d = Arc::new(d);
+    assert_eq!(all(&d, "").unwrap(), [["OneDrive - Org", "me@example.com"]]);
+    let l = <OneDrive as Fs>::list(&d, "").unwrap();
+    assert_eq!(
+        <OneDrive as Fs>::icon(&l, &glue::Item::dir("OneDrive - Org")),
+        abi::ICON_ACCOUNT
+    );
+    let root = "OneDrive - Org";
+    assert_eq!(
+        <OneDrive as Fs>::actions(&d, root).unwrap()[0].id,
+        "sign-in"
+    );
+    assert!(
+        <OneDrive as Fs>::actions(&d, &format!("{root}/x"))
+            .unwrap()
+            .is_empty()
+    );
+    <OneDrive as Fs>::mkdir(&d, &format!("{root}/sub")).unwrap();
+    let mut w = <OneDrive as Fs>::writer_job(
+        &d,
+        &format!("{root}/sub/a.txt"),
+        false,
+        3,
+        Box::new(|| false),
+    )
+    .unwrap();
+    <OneDrive as Fs>::write(&mut w, b"abc").unwrap();
+    <OneDrive as Fs>::finish(w).unwrap();
+    assert_eq!(
+        std::fs::read(dir.join("sub").join("a.txt")).unwrap(),
+        b"abc"
+    );
+    let w = <OneDrive as Fs>::writer(&d, &format!("{root}/sub/a.txt"), false, 1);
+    assert_eq!(w.err().unwrap().status, abi::EXISTS);
+    let mut l = <OneDrive as Fs>::list(&d, &format!("{root}/sub")).unwrap();
+    let items = <OneDrive as Fs>::next_batch(&mut l, 9, &|| false).unwrap();
+    assert_eq!((items[0].name.as_str(), items[0].size), ("a.txt", 3));
+    assert_eq!(<OneDrive as Fs>::icon(&l, &items[0]), 0);
+    assert_eq!(
+        <OneDrive as Fs>::stat(&d, &format!("{root}/sub/a.txt"))
+            .unwrap()
+            .size,
+        3
+    );
+    let mut s = String::new();
+    <OneDrive as Fs>::reader(&d, &format!("{root}/sub/a.txt"), 1)
+        .unwrap()
+        .read_to_string(&mut s)
+        .unwrap();
+    assert_eq!(s, "bc");
+    <OneDrive as Fs>::rename(
+        &d,
+        &format!("{root}/sub/a.txt"),
+        &format!("{root}/b.txt"),
+        &|| false,
+    )
+    .unwrap();
+    let e = <OneDrive as Fs>::rename(
+        &d,
+        &format!("{root}/b.txt"),
+        "me@example.com/b.txt",
+        &|| false,
+    );
+    assert_eq!(e.unwrap_err().status, abi::UNSUPPORTED);
+    <OneDrive as Fs>::remove_file(&d, &format!("{root}/b.txt")).unwrap();
+    <OneDrive as Fs>::remove_dir(&d, &format!("{root}/sub")).unwrap();
+    assert_eq!(
+        <OneDrive as Fs>::remove_dir(&d, root).unwrap_err().status,
+        abi::INVALID
+    );
+    for (a, b) in [(root, "OneDrive - Org/x"), ("OneDrive - Org/sub", root)] {
+        let e = <OneDrive as Fs>::rename(&d, a, b, &|| false).unwrap_err();
+        assert_eq!(e.status, abi::INVALID);
+    }
+    assert!(dir.is_dir(), "the client's folder stays");
+    // mounted at the account itself
+    let mut m = OneDrive::open(&format!("onedrive://{root}")).unwrap();
+    m.locals = vec![(root.into(), dir.clone())];
+    assert_eq!(m.local("x").unwrap().unwrap(), dir.join("x"));
+    for bad in ["a\\..\\..\\x", "C:\\x"] {
+        let e = <OneDrive as Fs>::stat(&d, &format!("{root}/{bad}")).unwrap_err();
+        assert_eq!(e.status, abi::INVALID, "{bad}");
+    }
+    assert!(m.is_local_root(""));
+    std::fs::remove_dir_all(&dir).unwrap();
+}

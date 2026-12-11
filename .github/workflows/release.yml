@@ -64,7 +64,10 @@ jobs:
             # videopreview plugin: the official VLC zip (pinned version + SHA-256), allowlisted LGPL files.
             rm -rf libvlc-dist
             bash scripts/fetch-libvlc.sh "$TARGET" libvlc-dist
-            LIBVLC_DIR=libvlc-dist bash scripts/package.sh "$TARGET" "$v" dist
+            # pdfcraft plugin: the official PdfCraft build (pinned version + SHA-256), unmodified.
+            rm -rf pdfcraft-dist
+            bash scripts/fetch-pdfcraft.sh "$TARGET" pdfcraft-dist
+            LIBVLC_DIR=libvlc-dist PDFCRAFT_DIR=pdfcraft-dist bash scripts/package.sh "$TARGET" "$v" dist
           done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

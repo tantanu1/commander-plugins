@@ -1,21 +1,27 @@
-# An editor plugin (kind "editor", Commander 0.0.59+): no code. F4 on a .pdf starts the installed
-# PdfCraft (https://github.com/storytold/pdfcraft) on it; not installed: a notice with the
-# download link. The first existing program of this OS's list wins (%VAR% expanded, a bare name
-# is looked up on PATH); never through a shell.
+# An editor plugin (kind "editor", Commander 0.0.60+ for %PLUGIN%): no code. F4 on a .pdf starts
+# PdfCraft (https://github.com/storytold/pdfcraft) on it: on Windows and Linux the official build
+# bundled in this plugin's pdfcraft/ folder (packaging/plugins-repo/fetch-pdfcraft.sh), else an
+# installed one (macOS: installed only, not bundled); none found: a notice with the download link. The first existing program of this OS's list wins
+# (%PLUGIN% = this plugin's folder, %VAR% expanded, a bare name is looked up on PATH); never
+# through a shell.
 id = "pdfcraft"
 name = "PdfCraft editor"
-description = "F4 on a PDF opens it for editing in PdfCraft, a free PDF editor (installed separately)."
-version = "0.1.0"
+description = "F4 on a PDF opens it for editing in PdfCraft, a free PDF editor (bundled on Windows / Linux)."
+version = "0.1.1"
 abi = 1
 kinds = ["editor"]
 [editor]
 extensions = ["pdf"]
 windows = [
+    '%PLUGIN%\pdfcraft\pdfcraft.exe',
     '%ProgramFiles%\ArtCraft\PdfCraft\pdfcraft.exe',
     '%LOCALAPPDATA%\Programs\ArtCraft\PdfCraft\pdfcraft.exe',
     "pdfcraft.exe",
 ]
-linux = ["pdfcraft"]
-macos = ["/Applications/PdfCraft.app/Contents/MacOS/PdfCraft", "pdfcraft"]
+linux = ["%PLUGIN%/pdfcraft/bin/pdfcraft", "pdfcraft"]
+macos = [
+    "/Applications/PdfCraft.app/Contents/MacOS/PdfCraft",
+    "pdfcraft",
+]
 args = ["--mode", "edit", "%1"]
 download = "https://github.com/storytold/pdfcraft/releases/latest"

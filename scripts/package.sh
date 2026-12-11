@@ -1,16 +1,20 @@
 #!/usr/bin/env bash
 # Release packaging of the plugins repo (.github/workflows/release.yml). Source of truth:
 # packaging/plugins-repo/package.sh in the Commander repo (tools/export_plugins.sh copies it).
-# From the repo root, after `cargo build --release --locked --target <target>` (and, for Windows
-# targets, `bash scripts/fetch-libvlc.sh <target> <dir>`: the videopreview plugin bundles libVLC):
-#   LIBVLC_DIR=<dir> bash scripts/package.sh <target> <version> <out dir>
+# From the repo root, after `cargo build --release --locked --target <target>`, (for Windows
+# targets) `bash scripts/fetch-libvlc.sh <target> <dir>` (the videopreview plugin bundles libVLC)
+# and `bash scripts/fetch-pdfcraft.sh <target> <dir2>` (the pdfcraft plugin bundles PdfCraft on
+# Windows and Linux; macOS: plugin.toml only):
+#   LIBVLC_DIR=<dir> PDFCRAFT_DIR=<dir2> bash scripts/package.sh <target> <version> <out dir>
 # Writes to <out dir>:
 #   (only plugins whose plugin.toml has a library for <target>'s OS, or no [entry] at all:
 #   an editor plugin like pdfcraft has no code and ships everywhere)
 #   <id>-<plugin version>-<target>.zip      ONE plugin: <id>/{plugin.toml, library, README.md};
 #                                           a plugin using another's library also gets that
 #                                           plugin's folder (ftps -> ftp/), so it installs alone
-#   commander-plugins-<version>-<target>.zip  every plugin
+#   commander-plugins-<version>-<target>.zip  every plugin (not in the registry: no size cap)
+# A one-plugin zip over 128 MiB fails packaging: the registry's ZIP_MAX (core/src/registry.rs);
+# a host rejects the whole index if any entry is bigger.
 # each with INSTALL-PLUGINS.md, LICENSE.txt (MIT) + THIRD-PARTY-NOTICES.txt at the root. This
 # is the layout Commander's zip install (drop on a panel, Options > Plugins, registry) and a
 # plain unzip into the user plugin folder expect: one `<id>/plugin.toml` folder per plugin.
@@ -66,6 +70,12 @@ stage() {
     cp -R "$LIBVLC_DIR/libvlc" "$2/$id/"
     cp plugins/videopreview/COPYING.LIB plugins/videopreview/NOTICE.txt plugins/videopreview/LIBVLC-LICENSES.md "$2/$id/"
   fi
+  if [ "$id" = pdfcraft ] && [ "$os" != macos ]; then
+    # Bundled official PdfCraft build (MIT OR Apache-2.0, its licenses + NOTICE inside) from
+    # scripts/fetch-pdfcraft.sh: the manifest's %PLUGIN%/pdfcraft/... candidates.
+    [ -d "${PDFCRAFT_DIR:-}/pdfcraft" ] || { echo "pdfcraft: set PDFCRAFT_DIR (scripts/fetch-pdfcraft.sh)" >&2; return 1; }
+    cp -R "$PDFCRAFT_DIR/pdfcraft" "$2/$id/"
+  fi
   # pdfview: BSD notices of the fonts / CMaps compiled into it (hayro's embedded assets).
   if [ "$id" = pdfview ]; then cp plugins/pdfview/NOTICE.txt "$2/$id/"; fi
 }
@@ -99,7 +109,13 @@ for s in $here; do
   m=plugins/$s/plugin.toml
   id=$(key id "$m")
   stage "$s" "$work/$id"
-  pack "$work/$id" "$out/$id-$(key version "$m")-$t.zip"
+  z=$out/$id-$(key version "$m")-$t.zip
+  pack "$work/$id" "$z"
+  size=$(wc -c <"$z")
+  if [ "$size" -gt $((128 << 20)) ]; then
+    echo "$(basename "$z"): $size bytes, over the registry's 128 MiB cap (ZIP_MAX)" >&2
+    exit 1
+  fi
 done
 all=$work/.bundle # never a plugin id (ids never start with '.')
 for s in $here; do stage "$s" "$all"; done

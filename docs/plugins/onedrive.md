@@ -3,7 +3,20 @@
 Your OneDrive (personal, work or school) as a drive in Commander: `onedrive://<account>/path`.
 Shows a `onedrive` drive in the drive bar and Alt+F1/F2. Windows, Linux and macOS, Commander 0.0.55 or newer.
 
-## One-time setup: your own Azure app
+## OneDrive app installed? Nothing to set up
+
+If the OneDrive desktop app is installed and signed in, `onedrive://` shows its synced folders
+(`OneDrive`, `OneDrive - <Company>`, one per account) and works on them directly: no Azure app,
+no client ID, no sign-in. The app syncs your changes; deletes go to your Recycle Bin and then the
+OneDrive recycle bin. `<Sign in>` only appears when no such folder is found. F8 on an app folder is
+refused (sign out in the OneDrive app). To add accounts the app does not have, do the Azure setup below,
+then right-click an app folder > *Sign in to OneDrive*.
+
+Found at: Windows `%OneDrive%` / `%OneDriveConsumer%` / `%OneDriveCommercial%` and
+`%USERPROFILE%\OneDrive*`; macOS `~/Library/CloudStorage/OneDrive*`; Linux `~/OneDrive` when the
+`onedrive` client's config folder (`~/.config/onedrive`) exists.
+
+## No OneDrive app: one-time setup of your own Azure app
 
 Microsoft sign-in needs an app registration. It is free and needs no secret.
 

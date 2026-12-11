@@ -10,7 +10,7 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-commander_plugin_abi = { path = "../abi", features = ["glue"] }
+commander_plugin_abi = { path = "../abi", features = ["glue", "iofs"] }
 data-encoding = "2"
 ring = "0.17"
 serde_json = "1"

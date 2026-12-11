@@ -127,6 +127,8 @@ pub struct OneDrive {
     access: Mutex<HashMap<String, Access>>,
     /// Held across a token refresh / sign-out (refresh token rotation stays in order).
     refreshing: Mutex<()>,
+    /// Desktop-client folders ([`crate::local`]), found at mount open: (root name, path).
+    pub locals: Vec<(String, PathBuf)>,
 }
 
 impl OneDrive {
@@ -135,6 +137,7 @@ impl OneDrive {
             .strip_prefix("onedrive://")
             .ok_or_else(|| err(abi::INVALID, format!("{config}: not an onedrive:// mount")))?;
         Ok(Self {
+            locals: crate::local::detect(),
             authority: rest.trim_end_matches('/').to_owned(),
             ..Self::with(
                 Arc::new(crate::http::Ureq::default()),
@@ -162,6 +165,7 @@ impl OneDrive {
             sleep: std::thread::sleep,
             access: Mutex::default(),
             refreshing: Mutex::default(),
+            locals: Vec::new(),
         }
     }
 
@@ -196,6 +200,32 @@ impl OneDrive {
     #[cfg(test)]
     pub fn set_sleep(&mut self, f: fn(Duration)) {
         self.sleep = f;
+    }
+
+    /// Real path of `path` when it is in a desktop-client folder. Glue only refuses `.` / `..`:
+    /// a `\` or `:` segment (`..\x`, `C:\x`) would leave the folder on Windows, so INVALID.
+    pub fn local(&self, path: &str) -> Option<Result<PathBuf>> {
+        let full = self.full(path);
+        let At::Drive(a, p) = at(&full) else {
+            return None;
+        };
+        let mut real = self.locals.iter().find(|(n, _)| n == a)?.1.clone();
+        for seg in p.split('/').filter(|s| !s.is_empty()) {
+            if !abi::glue::valid_name(seg) {
+                return Some(Err(Error::new(
+                    abi::INVALID,
+                    format!("onedrive: bad name {seg:?}"),
+                )));
+            }
+            real.push(seg);
+        }
+        Some(Ok(real))
+    }
+
+    /// `path` is a desktop-client account folder itself.
+    pub fn is_local_root(&self, path: &str) -> bool {
+        let full = self.full(path);
+        matches!(at(&full), At::Drive(a, "") if self.locals.iter().any(|(n, _)| n == a))
     }
 
     fn full(&self, path: &str) -> String {
@@ -398,11 +428,17 @@ impl OneDrive {
     pub fn list(self: &Arc<Self>, path: &str) -> Result<Lister> {
         let full = self.full(path);
         Ok(match at(&full) {
+            // desktop-client folders first; <Sign in> only without them (Graph = fallback)
             At::Accounts => Lister {
-                items: std::iter::once(SIGN_IN.to_owned())
-                    .chain(self.accounts()?.into_keys())
-                    .map(Item::dir)
-                    .collect(),
+                items: (self
+                    .locals
+                    .is_empty()
+                    .then(|| SIGN_IN.to_owned())
+                    .into_iter())
+                .chain(self.locals.iter().map(|(n, _)| n.clone()))
+                .chain(self.accounts()?.into_keys())
+                .map(Item::dir)
+                .collect(),
                 ..Lister::new(self, "")
             },
             At::SignIn => Lister {
@@ -874,6 +910,15 @@ impl Lister {
             } else {
                 0
             },
+        }
+    }
+
+    /// A listing that is already complete (desktop-client folders).
+    pub fn ready(d: &Arc<OneDrive>, items: Vec<Item>) -> Self {
+        Self {
+            items,
+            icon: 0,
+            ..Self::new(d, "")
         }
     }
 
