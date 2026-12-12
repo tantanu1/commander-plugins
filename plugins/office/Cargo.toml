@@ -1,0 +1,22 @@
+[package]
+name = "commander_office"
+description = "Office viewer: Excel, Word and PowerPoint files in the Lister (F3) and quick view (Ctrl+Q), pure Rust"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+ab_glyph = "0.2.32"
+ab_glyph_rasterizer = "0.1.10"
+commander_plugin_abi = { path = "../abi" }
+epaint_default_fonts = "0.37"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp"] }
+quick-xml = "0.42"
+zip = { version = "9.6.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[dev-dependencies]
+tempfile = "3"

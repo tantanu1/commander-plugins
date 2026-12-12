@@ -99,7 +99,16 @@ jobs:
         run: |
           set -euo pipefail
           ls -l dist
-          notes="Commander plugins exported from Commander $TAG. Use the release with your Commander's version (or an older one); the registry lists the oldest Commander each plugin needs.
+          # What changed = the "### Plugins" part of CHANGELOG.md's "## $TAG" section; none, no release.
+          changes=$(awk -v h="## $TAG" '$0==h{v=1;next} /^## /{v=0} v&&/^### /{p=($0=="### Plugins");next} v&&p' CHANGELOG.md || true)
+          if [ -z "$(tr -d '[:space:]' <<<"$changes")" ]; then
+            echo "::error::CHANGELOG.md has no '### Plugins' part under '## $TAG'"; exit 1
+          fi
+          notes="## What's new in $TAG
+          $changes
+
+          ## Downloads
+          Commander plugins exported from Commander $TAG. Use the release with your Commander's version (or an older one); the registry lists the oldest Commander each plugin needs.
 
           - One plugin: <id>-<plugin version>-<target>.zip (ftps brings ftp, whose library it uses).
           - All plugins: commander-plugins-${TAG#v}-<target>.zip.

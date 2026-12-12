@@ -1,0 +1,16 @@
+# A document viewer (kind "viewer", Commander 0.0.56+; older hosts never call it): Excel, Word and
+# PowerPoint files laid out as pages in the Lister (F3) and quick view (Ctrl+Q). Pure Rust.
+id = "office"
+name = "Office viewer"
+description = "Shows Excel (.xlsx/.xlsm), Word (.docx) and PowerPoint (.pptx) files in the Lister (F3) and quick view (Ctrl+Q). Viewing only."
+version = "0.1.1"
+abi = 1
+transport = "dylib"
+kinds = ["viewer"]
+threading = "concurrent"
+[entry]
+windows = "commander_office.dll"
+linux = "libcommander_office.so"
+macos = "libcommander_office.dylib"
+[viewer]
+extensions = ["xlsx", "xlsm", "docx", "docm", "pptx", "pptm", "ppsx"]

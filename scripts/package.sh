@@ -20,7 +20,7 @@
 # plain unzip into the user plugin folder expect: one `<id>/plugin.toml` folder per plugin.
 set -euo pipefail
 t=${1:?usage: package.sh <target> <version> <out dir>} v=${2:?version} out=${3:?out dir}
-PLUGINS="s3 ftp ftps sftp smb sevenzip vmware wsl docker sys reg adb videopreview proxmox vcenter pdfview pdfcraft onedrive" # folders under plugins/ (abi: shared crate)
+PLUGINS="s3 ftp ftps sftp smb sevenzip vmware wsl docker sys reg adb videopreview proxmox vcenter pdfview pdfcraft onedrive office" # folders under plugins/ (abi: shared crate)
 libs=${CARGO_TARGET_DIR:-target}/$t/release
 case $t in *windows*) os=windows ;; *apple*) os=macos ;; *) os=linux ;; esac
 mkdir -p "$out"
@@ -78,6 +78,8 @@ stage() {
   fi
   # pdfview: BSD notices of the fonts / CMaps compiled into it (hayro's embedded assets).
   if [ "$id" = pdfview ]; then cp plugins/pdfview/NOTICE.txt "$2/$id/"; fi
+  # office: the Ubuntu Font Licence of its compiled-in fallback font.
+  if [ "$id" = office ]; then cp plugins/office/NOTICE.txt "$2/$id/"; fi
 }
 
 # pack <dir> <zip>: guide + license files, then zip the contents of <dir> ('/'-separated relative names).

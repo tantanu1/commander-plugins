@@ -1,4 +1,4 @@
-# Installing plugins (S3, FTP/FTPS, SFTP, SMB, 7-Zip, VMware VMs, WSL, Docker, System, Registry, ADB, Video preview, PDF viewer, PdfCraft editor)
+# Installing plugins (S3, FTP/FTPS, SFTP, SMB, 7-Zip, VMware VMs, WSL, Docker, System, Registry, ADB, Video preview, PDF viewer, Office viewer, PdfCraft editor)
 
 Commander has these plugins: **S3** (`s3://`, Amazon S3 and S3-compatible storage),
 **FTP** (`ftp://`), **FTPS** (`ftps://`, explicit TLS), **SFTP** (`sftp://`), **SMB** (`smb://`,
@@ -50,6 +50,7 @@ page instead.
 | Android | The `adb` drive or type `adb://` (connected devices; needs `adb`) |
 | Video preview (Windows) | F3 or Ctrl+Q on a video / audio file (mp4, mkv, webm, mp3, ...): plays it with play/pause, seek and volume |
 | PDF viewer | F3 or Ctrl+Q on a .pdf file: its pages, PgUp/PgDn / Left/Right / Ctrl+arrows, fit width / fit page (F), zoom +/- |
+| Office viewer | F3 or Ctrl+Q on a .xlsx/.xlsm, .docx or .pptx file: sheets, pages or slides, same keys as the PDF viewer |
 | PdfCraft editor | F4 on a .pdf file: opens it in PdfCraft (bundled on Windows / Linux; macOS: install PdfCraft) |
 
 **Configuration > Options > Plugins** shows which plugins loaded.
@@ -351,6 +352,34 @@ previous page, Home / End first / last, F fit width / fit page, +/- zoom (the to
 or Ctrl+mouse wheel over the page zooms around the pointer, in the Lister and the quick view.
 Rendered by hayro (pure Rust, compiled in: nothing to install). Encrypted PDFs are not supported.
 Key 5 in the Lister still shows the built-in text preview. Details: the plugin's `README.md`.
+
+## Office viewer
+
+Windows, Linux and macOS, Commander 0.0.56+. F3 (Lister) or Ctrl+Q (quick view) on a local
+Excel (.xlsx, .xlsm), Word (.docx, .docm) or PowerPoint (.pptx, .pptm, .ppsx) file shows
+it as pages, with the PDF viewer's keys and buttons (page up/down, fit width / fit page, zoom).
+- **Excel**: each sheet as pages of 50 rows (columns split across pages when wide), with column
+  letters, row numbers and grid lines; the page title names the sheet ("Data (sheet 2/3)") and
+  the rows/columns shown. Long runs of empty rows/columns are skipped. Values in their number
+  format (currency, percent, thousands separators, decimals; dates as YYYY-MM-DD), no cell
+  colors or fonts; up to 500,000 cells per workbook.
+- **Word**: text flowed onto the document's page size with the document's styles (font sizes,
+  colors, spacing, indents): headings, bold, italic, underline, alignment, bulleted / numbered
+  lists, tables (cell shading, merged columns, centered / right tables), pictures and charts;
+  the header and footer on every page (first-page ones too), page numbers (PAGE / NUMPAGES)
+  filled in. No footnotes or floating shapes.
+- **PowerPoint**: one page per slide, text boxes, shapes (common outlines, freeform shapes,
+  lines and connectors), pictures, groups, tables (with their table style), charts and SmartArt
+  at their positions, in the theme's colors (backgrounds too). Text takes the slide master's
+  styles: title and body sizes, alignment, bullets and outline indents. Gradients show their
+  first color; connectors have no arrowheads.
+- **Charts** (both): column, bar, line, area, pie, doughnut, scatter from the saved values.
+- Characters the system font lacks (CJK, symbols) come from other system fonts.
+
+Text uses one sans-serif system font (Segoe UI / Arial / DejaVu), so serif documents
+(Times New Roman) wrap a little differently than in Office.
+Viewing only; pure Rust (zip, quick-xml), nothing to install; .xlsb, old binary .xls/.doc/.ppt
+and OpenDocument files are not supported. Key 5 in the Lister still shows the built-in preview.
 
 ## PdfCraft editor
 

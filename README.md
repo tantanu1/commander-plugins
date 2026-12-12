@@ -77,6 +77,7 @@ Each plugin's user doc (setup, usage, config keys, limitations) is linked in the
 |---|---|---|---|
 | 7-Zip | rar, iso, cab, 7z, encrypted archives through your installed 7-Zip | [plugins/sevenzip](plugins/sevenzip) | [doc](docs/plugins/sevenzip.md) |
 | PDF viewer | PDF pages in the Lister (F3) and quick view (Ctrl+Q): page up/down, fit width / fit page, zoom; pure Rust (hayro) | [plugins/pdfview](plugins/pdfview) | [doc](docs/plugins/pdfview.md) |
+| Office viewer | Excel (.xlsx/.xlsm), Word (.docx) and PowerPoint (.pptx) files as pages in the Lister (F3) and quick view (Ctrl+Q); pure Rust, viewing only | [plugins/office](plugins/office) | [doc](docs/plugins/office.md) |
 | PdfCraft editor | F4 on a PDF opens it in [PdfCraft](https://github.com/storytold/pdfcraft) (bundled on Windows / Linux: the official build; macOS: installed separately); no code, just a `plugin.toml` | [plugins/pdfcraft](plugins/pdfcraft) | [doc](docs/plugins/pdfcraft.md) |
 | Video preview (libVLC) | Videos and audio in the Lister (F3) and quick view (Ctrl+Q); bundles libVLC (LGPL-2.1+) from VideoLAN (Windows only) | [plugins/videopreview](plugins/videopreview) | [doc](docs/plugins/videopreview.md) |
 
@@ -135,7 +136,7 @@ A tag `vX.Y.Z` is the Commander version this repo was exported from (= `version`
 [Cargo.toml](Cargo.toml)); each plugin's own version is in its `plugin.toml` and in its zip
 name. Pushing the tag runs [.github/workflows/release.yml](.github/workflows/release.yml):
 release build per target, [scripts/package.sh](scripts/package.sh) packs the zips, and they are
-published as the GitHub Release of that tag.
+published as the GitHub Release of that tag. What changed: [CHANGELOG.md](CHANGELOG.md).
 
 ## Contributing
 
