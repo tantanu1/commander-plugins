@@ -601,7 +601,9 @@ fn header_footer<R: std::io::Read + std::io::Seek>(
     items.retain(|it| {
         let top = match it {
             Item::Rect { y, .. } | Item::Image { y, .. } => *y,
-            Item::Text { y, size, .. } => y - size,
+            // a line's middle: its top (baseline - ascent) depends on the font, and fonts with
+            // a small ascent (Helvetica, DejaVu) put `y - size` above the area
+            Item::Text { y, size, .. } => y - size * 0.5,
             Item::Poly { pts, .. } | Item::Line { pts, .. } => {
                 pts.iter().map(|p| p.1).fold(f32::MAX, f32::min)
             }

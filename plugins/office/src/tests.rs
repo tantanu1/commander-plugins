@@ -1114,11 +1114,15 @@ fn tall_header_pushes_the_body_down() {
             _ => None,
         });
     let text = p.items.iter().find_map(|i| match i {
-        Item::Text { y, size, text, .. } if text.contains("body") => Some(y - size),
+        // the line top: baseline - the system font's ascent (not `size`: it differs per OS)
+        Item::Text { y, size, text, .. } if text.contains("body") => Some(y - paint::ascent(*size)),
         _ => None,
     });
     let (logo, text) = (logo.expect("logo"), text.expect("text"));
-    assert!(text >= logo, "body top {text} under the logo bottom {logo}");
+    assert!(
+        text + 0.01 >= logo,
+        "body top {text} under the logo bottom {logo}"
+    );
 }
 
 #[test]
