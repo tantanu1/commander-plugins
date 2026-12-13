@@ -62,7 +62,10 @@ extern "C" {
                                  * "wrong=1" when the last passphrase was refused; "password=1":
                                  * an account password for "key=user@host" instead. The host asks
                                  * the user and reopens with open(mount + "\n" + passphrase).
-                                 * Never the passphrase itself. */
+                                 * Optional "alt=<action id>\t<label>": a second button on the
+                                 * prompt (e.g. "Forgot passphrase?"); the host runs that
+                                 * action on the scheme root ("<scheme>://") with path =
+                                 * the key= value (the vault name). Never the passphrase itself. */
 #define CMDR_UNKNOWN_HOST_KEY 13 /* the server host key is not trusted yet (first connect;
                                   * hosts before it: INTERNAL). last_error: line 1 = message,
                                   * then "host=", "type=", "fp=SHA256:...". The host asks the
@@ -78,6 +81,10 @@ extern "C" {
 #define CMDR_ATTR_LINK 1u /* the entry is a link (kind = what it points at): the host browses
                            * into a linked dir, but delete removes only the link and
                            * copy/move never recurse through it */
+#define CMDR_ATTR_PINNED 2u /* (secure UI hosts, CMDR_HOST_SECURE_UI) a pseudo row, sorted first
+                             * (after ".."); Enter runs its first listed action instead of
+                             * browsing; never copied, renamed or deleted (like the host's own
+                             * <New connection> row) */
 /* attrs bits 8..15: icon hint; 0 or an unknown value = the usual folder / file icon.
  * ACCOUNT / BUCKET: dirs only. VM..DISK (Commander 0.0.55+): dirs and files. */
 #define CMDR_ATTR_ICON_SHIFT 8u
@@ -89,6 +96,8 @@ extern "C" {
 #define CMDR_ICON_SERVER 5u    /* a node / host */
 #define CMDR_ICON_STORAGE 6u   /* a storage / datastore */
 #define CMDR_ICON_DISK 7u      /* a disk image / volume */
+#define CMDR_ICON_LOCKED 8u    /* a padlock, closed (secure UI hosts) */
+#define CMDR_ICON_UNLOCKED 9u  /* a padlock, open (secure UI hosts) */
 
 /* write_open flags */
 #define CMDR_WRITE_OVERWRITE 1u /* replace an existing file; without it: CMDR_EXISTS */
@@ -131,7 +140,18 @@ typedef struct cmdr_job {
 #define CMDR_LOG_INFO 2
 #define CMDR_LOG_DEBUG 3
 
-/* Host services, valid for the plugin's whole lifetime. */
+/* Form result callback (see cmdr_host.form). Runs on the worker thread that called form().
+ * button = the pressed button id: "ok" or an extra `button` id ("cancel" never comes here).
+ * values = one value per field line, TAB-separated in field order (check: "1" / "0"; show:
+ * always ""; title, note and button lines are not fields), in host-LOCKED memory, borrowed
+ * for this call only: the host wipes it after. Never copy a secret into unlocked memory.
+ * Return CMDR_OK = close the form; CMDR_INVALID + *err = stay open, show *err (UTF-8, valid
+ * until the callback returns; the host copies it), keep every typed value; any other status =
+ * close and show last_error. The host shows a spinner while the callback runs (Argon2 ~1 s). */
+typedef int32_t (*cmdr_form_cb)(void* cb_ctx, cmdr_str button, cmdr_str values, cmdr_str* err);
+
+/* Host services, valid for the plugin's whole lifetime. One struct per loaded plugin: `ctx`
+ * tells the host which plugin calls (pass it back unchanged). */
 typedef struct cmdr_host {
     uint32_t size;
     uint32_t abi;
@@ -140,6 +160,66 @@ typedef struct cmdr_host {
     /* Commander 0.0.37+: CMDR_HOST_* bits. Older hosts end at `log`: read `flags` only if
      * size >= offsetof(cmdr_host, flags) + sizeof(uint64_t), else treat it as 0. */
     uint64_t flags;
+    /* append-only below. Secure UI services: present (non-NULL, covered by `size`) only on hosts
+     * setting CMDR_HOST_SECURE_UI; check the flag, not the pointers. A host without the flag may
+     * fill them with stubs that return CMDR_UNSUPPORTED or do nothing.
+     *
+     * Threading: notify and revoke: ANY thread, also from inside cmdr_events.on_event; both
+     * are non-blocking. form, clip_secret, navigate and secure_session: plugin worker threads
+     * only (inside a vfs / commands call, or a plugin-owned thread), never from on_event.
+     * Memory: every cmdr_str argument is borrowed for the call only; the host copies what it
+     * keeps (secrets into locked memory, wiped when no longer needed). The host never hands
+     * the plugin ownership of memory, and never keeps a plugin pointer past the call.
+     *
+     * Modal form. spec = UTF-8 lines, TAB-separated fields (TAB and control chars inside a
+     * spec field: CMDR_INVALID, no form shown):
+     *   title\t<text>                       dialog title
+     *   note\t<text>                        a line of text
+     *   <kind>\t<key>\t<label>[\t<flag>...]   a field; kinds:
+     *     text     one-line text
+     *     path     a path as text (TC-style text field, no native dialog)
+     *     secret   masked, typed into locked memory
+     *     check    a check box: value "1" / "0"
+     *     show     read-only monospace text from `secret=<n>` (0-based index into `secrets`),
+     *              with a Copy button that goes through clip_secret
+     *     match    OK is enabled only while the typed text equals `secret=<n>` or `=<text>`
+     *   button\t<id>\t<label>                an extra button (its id reaches cb as `button`)
+     * Flags: default=<v> (placeholders %CURSOR%, %THIS_DIR%, %OTHER_DIR%), required (OK needs
+     * a value), hint=<text> (placeholder text), secret=<n> / =<text> (show / match, above).
+     * Unknown flags are ignored. Prompt, confirm, type-the-name and one-time secret display are
+     * all one form; there is no other prompt fn.
+     * secrets = TAB-separated values the `show` / `match` fields refer to by index (build it
+     * in your own locked memory); the host copies them into locked memory and wipes them when
+     * the form closes. A control char other than the separating TABs inside `secrets`, or a
+     * `secret=<n>` past its last value: CMDR_INVALID, no form shown.
+     * Typed values: TAB and control chars cannot be entered; a pasted one makes the host show
+     * an inline error and keep the form open (cb is not called).
+     * Blocks the calling worker until the form closes (the UI thread never waits on the plugin,
+     * so this cannot deadlock). cb runs for "ok" and extra buttons, as described at
+     * cmdr_form_cb; cb = NULL: OK closes the form and form returns CMDR_OK (no values: a
+     * confirm), extra buttons close it with CMDR_CANCELLED. Returns CMDR_OK when cb closed it
+     * with CMDR_OK, cb's status when cb closed it with another, CMDR_CANCELLED on Esc / the
+     * window closing / job->cancel (job may be NULL), CMDR_INVALID for a bad spec or secrets
+     * (above) or when the plugin is threading = "serial" (it would hold the serial lock while
+     * the user types). */
+    int32_t (*form)(void* ctx, cmdr_str spec, cmdr_str secrets, const cmdr_job* job,
+                    cmdr_form_cb cb, void* cb_ctx);
+    /* Status line message (level = CMDR_LOG_*). Any thread (also on_event), non-blocking. */
+    void (*notify)(void* ctx, int32_t level, cmdr_str msg);
+    /* Put `text` on the clipboard, cleared after 30 s, kept out of clipboard history /
+     * cloud sync where the OS allows. CMDR_OK or CMDR_IO. */
+    int32_t (*clip_secret)(void* ctx, cmdr_str text);
+    /* Content under `prefix` (a "<own scheme>://..." URL; other schemes are ignored) is
+     * unreadable now: the host evicts the mounts, wipes and closes sensitive views / editors,
+     * cancels jobs and sends panels to the [drive] root. Any thread (also on_event: lock,
+     * wipe, then revoke), non-blocking: the host does the work later on its own threads. */
+    void (*revoke)(void* ctx, cmdr_str prefix);
+    /* Show `path` (own scheme or a local path; others are ignored) in a panel; flags 1 = the
+     * other panel. A path to a file puts the cursor on it. Non-blocking. */
+    void (*navigate)(void* ctx, cmdr_str path, uint32_t flags);
+    /* Refcounted process hardening (no heap in crash dumps, no core dumps / ptrace where the
+     * OS allows): on = 1 adds one reference, on = 0 drops one. Pair every 1 with a 0. */
+    void (*secure_session)(void* ctx, int32_t on);
 } cmdr_host;
 
 /* Settings: no ABI call. plugin.toml `[settings]` (docs/PLUGINS.md "Plugin settings", host
@@ -149,6 +229,13 @@ typedef struct cmdr_host {
 /* Host honours plugin.toml `[vfs] remove_is_action`. A plugin whose remove_file is an action
  * (kill, uninstall, delete a tree) must return NULL from cmdr_plugin_entry without it. */
 #define CMDR_HOST_REMOVE_IS_ACTION 1u
+/* Host provides the secure UI services (cmdr_host.form ... secure_session) and honours
+ * plugin.toml `[vfs] sensitive` (secure in-memory viewer / editor, no temp copies, redacted
+ * paths, secrets used once). A sensitive plugin MUST return NULL from cmdr_plugin_entry
+ * without it (Rust: export_vfs!(.., requires = HOST_SECURE_UI)); the host also refuses to
+ * load a sensitive plugin itself while it lacks the flag. Sensitive = a vfs only: never a
+ * viewer kind. */
+#define CMDR_HOST_SECURE_UI 2u
 
 typedef struct cmdr_vfs {
     uint32_t size;
@@ -205,6 +292,10 @@ typedef struct cmdr_vfs {
      * UTF-8 lines "name\tvalue\n" in display order (no other control chars; the host drops bad
      * lines), valid until the next call on this thread. Worker thread, may do I/O. */
     int32_t (*properties)(void* fs, cmdr_str path, const cmdr_job* job, cmdr_str* out);
+    /* Optional (secure UI hosts; NULL / CMDR_UNSUPPORTED = the host streams read -> write).
+     * Copy file `from` to `to` inside this fs (F5 / F6 within one mount). Never replaces:
+     * CMDR_EXISTS if `to` exists. Worker thread, serial lock as usual; poll job->cancel. */
+    int32_t (*copy)(void* fs, cmdr_str from, cmdr_str to, const cmdr_job* job);
 } cmdr_vfs;
 
 /* Plugin actions (Commander 0.0.55+; older hosts never call them): the host's right-click menu on
@@ -240,6 +331,24 @@ typedef struct cmdr_viewer {
                       const cmdr_job* job);
 } cmdr_viewer;
 
+/* Host events (secure UI hosts; cmdr_plugin.events). */
+#define CMDR_EV_LOCK 1        /* panic key (Ctrl+Shift+V): lock everything now */
+#define CMDR_EV_SLEEP 2       /* the system is going to sleep: return only after the wipe,
+                               * the OS sleeps when on_event returns */
+#define CMDR_EV_SCREEN_LOCK 3 /* the session's screen locked */
+#define CMDR_EV_EXIT 4        /* Commander is exiting */
+#define CMDR_EV_UNLOAD 5      /* unload / disable / uninstall: lock and wipe, stop timers (the
+                               * library itself is never freed) */
+#define CMDR_EV_ACTIVITY 6    /* path = the mount being worked on (typing in a secure editor);
+                               * at most once per 30 s per mount */
+/* on_event: quick; never blocks on the user, never calls form() (notify and revoke are fine);
+ * ANY thread (UI thread, OS callback threads), possibly concurrently with vfs calls and itself.
+ * `path` is borrowed for the call ("" unless the event says otherwise). Unknown ev: ignore. */
+typedef struct cmdr_events {
+    uint32_t size;
+    void (*on_event)(int32_t ev, cmdr_str path);
+} cmdr_events;
+
 typedef struct cmdr_plugin {
     uint32_t size;
     uint32_t abi; /* must equal CMDR_ABI */
@@ -247,6 +356,8 @@ typedef struct cmdr_plugin {
     const cmdr_viewer* viewer; /* NULL = kind absent (Commander 0.0.56+) */
     const void* columns;  /* reserved, NULL (columns: plugin.toml [[vfs.columns]] + entry.cols) */
     const cmdr_commands* commands; /* NULL = no actions (Commander 0.0.55+) */
+    /* append-only below */
+    const cmdr_events* events; /* NULL = none (secure UI hosts; older hosts never read it) */
 } cmdr_plugin;
 
 /* `host` stays valid until the library is unloaded. */

@@ -1,0 +1,94 @@
+id = "vault"
+name = "Vault"
+description = "Encrypted vaults: folders browsed as vault://<name>, unlocked with a passphrase (and this PC's TPM)"
+version = "0.1.0"
+abi = 1
+transport = "dylib"
+kinds = ["vfs", "commands"]
+threading = "concurrent"
+[entry]
+windows = "commander_vault.dll"
+linux = "libcommander_vault.so"
+macos = "libcommander_vault.dylib"
+[vfs]
+scheme = "vault"
+# Secure UI only (in-memory viewer / editor, no temp copies, redacted paths, secrets used
+# once). The plugin refuses hosts without CMDR_HOST_SECURE_UI.
+sensitive = true
+[drive]
+label = "Vault"
+root = "vault://"
+
+[settings]
+file = "vault.toml"
+env = "COMMANDER_VAULT_CONFIG"    # when set, the plugin (and the page) use that path instead
+
+[[settings.items]]
+key = "lock_minutes"
+type = "int"
+label = "Auto-lock after (minutes)"
+min = 1
+max = 1440
+default = 60
+help = "Lock every vault after this many minutes without a vault operation."
+
+# Menu Commands > Vault and Options > Keys; `alias` keeps the old built-in cm_Vault* names.
+# Lock all = the host's cm_LockAll (Ctrl+Shift+V, alias cm_VaultLockAll).
+[[commands]]
+id = "open"
+label = "Open the vault list"
+menu = "Commands/Vault"
+alias = "cm_VaultOpen"
+[[commands]]
+id = "new"
+label = "New vault..."
+menu = "Commands/Vault"
+alias = "cm_VaultNew"
+[[commands]]
+id = "add"
+label = "Add existing vault..."
+menu = "Commands/Vault"
+alias = "cm_VaultAdd"
+[[commands]]
+id = "import"
+label = "Import backup..."
+menu = "Commands/Vault"
+alias = "cm_VaultImportBackup"
+[[commands]]
+id = "lock"
+label = "Lock vault"
+menu = "Commands/Vault"
+sep = true
+alias = "cm_VaultLock"
+[[commands]]
+id = "passwd"
+label = "Change passphrase..."
+menu = "Commands/Vault"
+alias = "cm_VaultChangePassphrase"
+[[commands]]
+id = "export"
+label = "Export backup..."
+menu = "Commands/Vault"
+alias = "cm_VaultExportBackup"
+[[commands]]
+id = "properties"
+label = "Properties"
+menu = "Commands/Vault"
+alias = "cm_VaultProperties"
+[[commands]]
+id = "show_folder"
+label = "Show vault folder"
+menu = "Commands/Vault"
+alias = "cm_VaultShowFolder"
+[[commands]]
+id = "forget"
+label = "Remove from list..."
+menu = "Commands/Vault"
+sep = true
+key = "S+F8"
+alias = "cm_VaultForget"
+[[commands]]
+id = "delete"
+label = "Delete vault..."
+menu = "Commands/Vault"
+alias = "cm_VaultDelete"

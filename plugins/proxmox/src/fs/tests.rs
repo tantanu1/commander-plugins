@@ -1488,7 +1488,9 @@ fn guest_actions_and_logins() {
     }
     assert_eq!(status(Fs::actions(&*fs, "777")), abi::NOT_FOUND);
     let never = &|| false;
-    let run = |p: &str, id: &str, args: &[&str]| Fs::run_action(&*fs, p, id, args, never);
+    let run = |p: &str, id: &str, args: &[&str]| {
+        Fs::run_action(&*fs, p, id, args, never, &commander_plugin_abi::Job::NONE)
+    };
     run("102-vm", "hibernate", &[]).unwrap().unwrap();
     run("103-off", "start", &[]).unwrap().unwrap();
     let power: Vec<String> = log
@@ -1564,14 +1566,31 @@ fn guest_actions_and_logins() {
         .map(|a| a.id)
         .collect();
     assert_eq!(tid, ["shutdown", "reboot", "stop"]);
-    let e = Fs::run_action(&*t, "201-ct1", "ssh_login", &["u", "p"], never)
-        .unwrap()
-        .unwrap_err();
+    let e = Fs::run_action(
+        &*t,
+        "201-ct1",
+        "ssh_login",
+        &["u", "p"],
+        never,
+        &commander_plugin_abi::Job::NONE,
+    )
+    .unwrap()
+    .unwrap_err();
     assert_eq!(e.status, abi::UNSUPPORTED);
     // The bookmark list: nothing.
     let top = Arc::new(Pve::open_with("pve://", marks, None).unwrap());
     assert!(Fs::actions(&*top, "lab").unwrap().is_empty());
-    assert!(Fs::run_action(&*top, "lab", "stop", &[], never).is_none());
+    assert!(
+        Fs::run_action(
+            &*top,
+            "lab",
+            "stop",
+            &[],
+            never,
+            &commander_plugin_abi::Job::NONE
+        )
+        .is_none()
+    );
 }
 
 /// An agent exec that never ends: the wait gives up at the deadline, or on cancel.
@@ -1867,9 +1886,16 @@ fn live_cluster() {
     if let Some((vm, vm_icon)) = row("110") {
         assert_eq!(vm_icon, abi::ICON_VM);
         let act = |id: &str| {
-            Fs::run_action(&*fs, &vm.name, id, &[], never)
-                .unwrap()
-                .unwrap_or_else(|e| panic!("{id}: {}", e.msg))
+            Fs::run_action(
+                &*fs,
+                &vm.name,
+                id,
+                &[],
+                never,
+                &commander_plugin_abi::Job::NONE,
+            )
+            .unwrap()
+            .unwrap_or_else(|e| panic!("{id}: {}", e.msg))
         };
         if status_of(110) == "running" {
             act("stop");
@@ -1889,9 +1915,16 @@ fn live_cluster() {
     } else {
         eprintln!("SKIPPED VM 110: not in the cluster");
     }
-    Fs::run_action(&*fs, &ct.name, "reboot", &[], never)
-        .unwrap()
-        .unwrap_or_else(|e| panic!("reboot: {}", e.msg));
+    Fs::run_action(
+        &*fs,
+        &ct.name,
+        "reboot",
+        &[],
+        never,
+        &commander_plugin_abi::Job::NONE,
+    )
+    .unwrap()
+    .unwrap_or_else(|e| panic!("reboot: {}", e.msg));
     wait_status(201, "running");
     eprintln!("CT 201: reboot ok");
 
@@ -1946,7 +1979,17 @@ fn live_cluster() {
     }
     let bm = Arc::new(Pve::open("pve://live").unwrap_or_else(|e| panic!("{}", e.msg)));
     // The CT may still be booting after the reboot: its sshd answers a bit later.
-    let run = |id: &str, args: &[&str]| Fs::run_action(&*bm, &ct.name, id, args, never).unwrap();
+    let run = |id: &str, args: &[&str]| {
+        Fs::run_action(
+            &*bm,
+            &ct.name,
+            id,
+            args,
+            never,
+            &commander_plugin_abi::Job::NONE,
+        )
+        .unwrap()
+    };
     run("ssh_login", &[&user, &password]).unwrap();
     let mut etc = Vec::new();
     for _ in 0..30 {

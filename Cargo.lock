@@ -145,6 +145,7 @@ dependencies = [
  "blake2",
  "cpufeatures 0.3.1",
  "password-hash",
+ "zeroize",
 ]
 
 [[package]]
@@ -449,6 +450,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "chacha20poly1305"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b89e1c441e926b9c82a8d023f6e1b7ae0adcfaa7d621814e4d60789bac751cb"
+dependencies = [
+ "aead 0.6.1",
+ "chacha20",
+ "cipher 0.5.2",
+ "poly1305",
+ "zeroize",
+]
+
+[[package]]
 name = "chrono"
 version = "0.4.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -589,6 +603,11 @@ dependencies = [
 [[package]]
 name = "commander_plugin_abi"
 version = "0.0.61"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
+ "zeroize",
+]
 
 [[package]]
 name = "commander_proxmox"
@@ -669,6 +688,25 @@ dependencies = [
  "commander_plugin_abi",
  "libc",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "commander_vault"
+version = "0.0.61"
+dependencies = [
+ "argon2",
+ "chacha20poly1305",
+ "commander_plugin_abi",
+ "getrandom 0.4.3",
+ "hkdf",
+ "hmac 0.13.0",
+ "serde",
+ "sha2 0.11.1",
+ "tempfile",
+ "thiserror 2.0.21",
+ "toml",
+ "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]

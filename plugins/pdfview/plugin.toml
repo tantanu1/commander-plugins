@@ -3,7 +3,7 @@
 id = "pdfview"
 name = "PDF viewer"
 description = "Shows PDF pages in the Lister (F3) and quick view (Ctrl+Q): page up/down, fit width / fit page, zoom."
-version = "0.1.0"
+version = "0.1.1"
 abi = 1
 transport = "dylib"
 kinds = ["viewer"]

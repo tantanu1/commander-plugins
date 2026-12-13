@@ -1,7 +1,7 @@
 id = "onedrive"
 name = "OneDrive"
 description = "Your OneDrive (personal, work or school) as a drive: onedrive://<account>/path. Uses the OneDrive app's folders when it is installed."
-version = "0.1.1"
+version = "0.1.2"
 abi = 1
 transport = "dylib"
 kinds = ["vfs"]

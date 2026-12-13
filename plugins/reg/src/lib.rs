@@ -1113,6 +1113,7 @@ mod tests {
             ctx: std::ptr::null_mut(),
             log: None,
             flags,
+            ..Default::default()
         };
         let full = size_of::<abi::Host>();
         let old = std::mem::offset_of!(abi::Host, flags);

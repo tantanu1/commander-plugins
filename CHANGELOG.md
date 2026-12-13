@@ -4,6 +4,23 @@ User-facing changes per release. The release workflows copy the `## vX.Y.Z` sect
 GitHub release notes (app: the whole section; plugins: its `### Plugins` part) and refuse to
 publish a tag that has no section here. Add the section in the version-bump commit.
 
+## v0.0.62
+
+### App
+- The encrypted vault is now the free, official Vault plugin (Options > Plugins). Your vaults,
+  their folders and your Vault shortcuts stay as they are and open again once it is installed; until
+  then a notice (and any `vault://` path) offers the install. Ctrl+Shift+V is now "Lock all"
+  (cm_LockAll) for every plugin that holds secrets.
+- Rename in place (Shift+F6) shows Hebrew/Arabic names in the right order: the extension and
+  numbers no longer come out reversed ("fdp.").
+
+### Plugins
+- New: vault 0.1.0, the encrypted vault (`vault://`), moved out of the app unchanged.
+- Rebuilt for the new secure-UI plugin ABI (no behaviour change): ftp 0.2.5, onedrive 0.1.2,
+  proxmox 0.1.2, s3 0.4.5, sevenzip 0.1.5, sftp 0.2.6, smb 0.1.7, vcenter 0.1.2,
+  vmware-vms-disk 0.2.4, adb 0.1.3, docker 0.1.4, wsl 0.1.3, registry 0.1.3, system 0.2.3,
+  pdfview 0.1.1, office 0.1.2.
+
 ## v0.0.61
 
 ### App

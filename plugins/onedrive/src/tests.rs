@@ -585,9 +585,16 @@ fn sign_in_adds_the_account() {
     );
     assert_eq!(glue::Fs::actions(&*d, SIGN_IN).unwrap()[0].id, "sign-in");
     assert!(glue::Fs::actions(&*d, "me@example.com").unwrap().is_empty());
-    glue::Fs::run_action(&*d, SIGN_IN, "sign-in", &[], &|| false)
-        .unwrap()
-        .unwrap();
+    glue::Fs::run_action(
+        &*d,
+        SIGN_IN,
+        "sign-in",
+        &[],
+        &|| false,
+        &commander_plugin_abi::Job::NONE,
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(all(&d, "").unwrap(), [[SIGN_IN, "new@example.com"]]);
     // entering <Sign in> signs in too (a second time: same account, folder stays empty)
     assert!(all(&d, SIGN_IN).unwrap().is_empty());
@@ -734,7 +741,17 @@ fn mounted_account_and_refused_refresh() {
         abi::ICON_ACCOUNT
     );
     assert_eq!(<OneDrive as Fs>::icon(&l, &glue::Item::dir(SIGN_IN)), 0);
-    assert!(<OneDrive as Fs>::run_action(&d, "", "nope", &[], &|| false).is_none());
+    assert!(
+        <OneDrive as Fs>::run_action(
+            &d,
+            "",
+            "nope",
+            &[],
+            &|| false,
+            &commander_plugin_abi::Job::NONE
+        )
+        .is_none()
+    );
 }
 
 #[test]

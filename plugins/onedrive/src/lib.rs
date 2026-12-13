@@ -167,6 +167,7 @@ impl glue::Fs for OneDrive {
         id: &str,
         _args: &[&str],
         cancelled: &dyn Fn() -> bool,
+        _job: &commander_plugin_abi::Job,
     ) -> Option<Result<()>> {
         (id == "sign-in").then(|| self.sign_in(cancelled).map(drop))
     }

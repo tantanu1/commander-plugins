@@ -116,6 +116,7 @@ impl glue::Fs for Pve {
         id: &str,
         args: &[&str],
         cancelled: &dyn Fn() -> bool,
+        _job: &commander_plugin_abi::Job,
     ) -> Option<Result<()>> {
         Pve::run_action(self, path, id, args, cancelled)
     }

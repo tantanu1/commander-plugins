@@ -352,29 +352,6 @@ pub const fn vtable<M: Mount>(caps: Caps) -> abi::Vfs {
     v
 }
 
-/// Does `host` set every bit of `need` (`abi::HOST_*`)? If not, says why through the host's
-/// log (`name` = the plugin), so the user sees which Commander it needs.
-///
-/// # Safety
-/// `host` is NULL or the live host struct with `size` readable bytes.
-pub unsafe fn host_has(host: *const abi::Host, need: u64, name: &str) -> bool {
-    // SAFETY: forwarded caller contract.
-    if unsafe { abi::Host::flags(host) } & need == need {
-        return true;
-    }
-    if host.is_null() {
-        return false;
-    }
-    // SAFETY: non-NULL host: `ctx` and `log` are in every ABI v1 host struct.
-    let (ctx, log) = unsafe { ((*host).ctx, (*host).log) };
-    if let Some(log) = log {
-        let msg = format!("plugin {name}: needs Commander 0.0.37 or newer (update Commander)");
-        // SAFETY: host log fn; `msg` lives for the call.
-        unsafe { log(ctx, abi::LOG_ERROR, abi::Str::new(&msg)) };
-    }
-    false
-}
-
 /// Exports `cmdr_plugin_entry` for the [`Mount`] type `$m` with [`Caps`] `$caps`;
 /// `requires = <abi::HOST_* bits>`: NULL (not loaded) on a host without them.
 #[macro_export]
@@ -394,8 +371,10 @@ macro_rules! export_iofs {
             host: *const $crate::Host,
         ) -> *const $crate::Plugin {
             let name = <$m as $crate::iofs::Mount>::NAME;
-            // SAFETY: host contract (NULL or the live host struct).
-            match unsafe { $crate::iofs::host_has(host, $need, name) } {
+            let need: u64 = $need;
+            // SAFETY: host contract (NULL or the live host struct, valid until unload); also
+            // stores it for the host services (`crate::host`).
+            match unsafe { $crate::host::init(host, need, name) } {
                 true => CMDR_PLUGIN.entry(host_abi),
                 false => core::ptr::null(),
             }
@@ -567,41 +546,6 @@ mod tests {
         assert_eq!(fs.public_url("a"), None);
         assert_eq!(status(&io::ErrorKind::Interrupted.into()), abi::CANCELLED);
         assert_eq!(status(&io::Error::other("x")), abi::IO);
-    }
-
-    static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
-
-    unsafe extern "C" fn log(_: *mut std::ffi::c_void, _: i32, m: abi::Str) {
-        // SAFETY: live for the call.
-        let m = String::from_utf8_lossy(unsafe { m.bytes() }).into_owned();
-        LOGGED.lock().unwrap().push(m);
-    }
-
-    /// v0.0.36 hosts end at `log` (no flags) and ignore `remove_is_action`: refused, logged.
-    #[test]
-    fn host_flags_gate_loading() {
-        let host = |size: usize, flags| abi::Host {
-            size: size as u32,
-            abi: abi::CMDR_ABI,
-            ctx: std::ptr::null_mut(),
-            log: Some(log),
-            flags,
-        };
-        let need = abi::HOST_REMOVE_IS_ACTION;
-        let new = host(size_of::<abi::Host>(), need);
-        let old = host(std::mem::offset_of!(abi::Host, flags), need);
-        let unset = host(size_of::<abi::Host>(), 0);
-        // SAFETY: live host structs (or NULL).
-        unsafe {
-            assert!(host_has(&new, need, "t"));
-            assert!(host_has(&old, 0, "t"), "nothing required");
-            assert!(!host_has(&old, need, "t"), "old size: flags not read");
-            assert!(!host_has(&unset, need, "t"));
-            assert!(!host_has(std::ptr::null(), need, "t"));
-        }
-        let logged = LOGGED.lock().unwrap();
-        assert_eq!(logged.len(), 2, "{logged:?}");
-        assert!(logged[0].contains("needs Commander 0.0.37"));
     }
 
     #[test]

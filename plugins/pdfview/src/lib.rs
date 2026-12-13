@@ -203,6 +203,7 @@ static PLUGIN: PluginRef = PluginRef(abi::Plugin {
     viewer: &VIEWER,
     columns: std::ptr::null(),
     commands: std::ptr::null(),
+    events: std::ptr::null(),
 });
 
 /// # Safety

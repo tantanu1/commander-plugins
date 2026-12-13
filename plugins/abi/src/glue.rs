@@ -7,6 +7,8 @@ use std::io::Read;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
+pub use crate::host::events;
+
 /// Status + detail text for `last_error` (never put secrets in `msg`).
 #[derive(Debug)]
 pub struct Error {
@@ -317,12 +319,26 @@ pub trait Fs: Send + Sync + Sized + 'static {
         Ok(Vec::new())
     }
     /// Run action `id` on `path` (`args` = the prompt values in field order; may hold secrets:
-    /// never log them). Default: `None` = unknown action (UNSUPPORTED).
+    /// never log them). `job` = the host's job for this call (pass it to [`crate::host::form`]
+    /// so Esc / cancel closes the form; [`Job::NONE`] when the host sent none). Default: `None`
+    /// = unknown action (UNSUPPORTED).
     fn run_action(
         &self,
         _path: &str,
         _id: &str,
         _args: &[&str],
+        _cancelled: &dyn Fn() -> bool,
+        _job: &Job,
+    ) -> Option<std::result::Result<(), Self::Error>> {
+        None
+    }
+    /// Copy file `from` to `to` inside this fs (C ABI `copy`, F5 / F6 within one mount); never
+    /// replaces an existing `to` (`EXISTS`). Default: `None` = not offered (UNSUPPORTED): the
+    /// host streams read -> write.
+    fn copy(
+        &self,
+        _from: &str,
+        _to: &str,
         _cancelled: &dyn Fn() -> bool,
     ) -> Option<std::result::Result<(), Self::Error>> {
         None
@@ -374,6 +390,12 @@ impl JobRef {
             // SAFETY: host callback with its own ctx.
             unsafe { f(j.ctx, done, 0) };
         }
+    }
+
+    /// The host's job for the call, or [`Job::NONE`].
+    fn get<'a>(self) -> &'a Job {
+        // SAFETY: host keeps the job alive for the call (callers use it only inside it).
+        unsafe { self.0.as_ref() }.unwrap_or(&Job::NONE)
     }
 
     fn cancelled(self) -> bool {
@@ -694,6 +716,17 @@ unsafe extern "C" fn rename<F: Fs>(fs: Handle, from: Str, to: Str, job: *const J
     })
 }
 
+unsafe extern "C" fn copy<F: Fs>(fs: Handle, from: Str, to: Str, job: *const Job) -> Status {
+    let job = JobRef(job);
+    guard::<F>(|| {
+        job.check()?;
+        // SAFETY: host contract.
+        unsafe { fs_of::<F>(fs)?.copy(path(from)?, path(to)?, &|| job.cancelled()) }
+            .ok_or_else(|| Error::new(abi::UNSUPPORTED, "no same-mount copy"))?
+            .map_err(Into::into)
+    })
+}
+
 unsafe extern "C" fn public_url<F: Fs>(fs: Handle, p: Str, o: *mut Str) -> Status {
     guard::<F>(|| {
         // SAFETY: host contract.
@@ -790,7 +823,7 @@ unsafe extern "C" fn actions_run<F: Fs>(
             a => a.split('\t').collect(),
         };
         // SAFETY: host contract.
-        unsafe { fs_of::<F>(fs)?.run_action(path(p)?, id, &args, &|| job.cancelled()) }
+        unsafe { fs_of::<F>(fs)?.run_action(path(p)?, id, &args, &|| job.cancelled(), job.get()) }
             .ok_or_else(|| Error::new(abi::UNSUPPORTED, format!("no action {id:?}")))?
             .map_err(Into::into)
     })
@@ -840,6 +873,7 @@ pub const fn vtable<F: Fs>() -> abi::Vfs {
         public_url: Some(public_url::<F>),
         dir_size: None,
         properties: None,
+        copy: Some(copy::<F>),
     }
 }
 
@@ -858,6 +892,7 @@ impl PluginRef {
             viewer: core::ptr::null(),
             columns: core::ptr::null(),
             commands: core::ptr::null(),
+            events: core::ptr::null(),
         })
     }
 
@@ -865,6 +900,17 @@ impl PluginRef {
     pub const fn with_commands(vfs: &'static abi::Vfs, cmds: &'static abi::Commands) -> Self {
         let mut p = Self::new(vfs);
         p.0.commands = cmds;
+        p
+    }
+
+    /// [`Self::with_commands`] with host events.
+    pub const fn with_events(
+        vfs: &'static abi::Vfs,
+        cmds: &'static abi::Commands,
+        events: &'static abi::Events,
+    ) -> Self {
+        let mut p = Self::with_commands(vfs, cmds);
+        p.0.events = events;
         p
     }
 
@@ -877,34 +923,64 @@ impl PluginRef {
     }
 }
 
-/// Exports `cmdr_plugin_entry` for the [`Fs`] type `$t`.
+/// Exports `cmdr_plugin_entry` for the [`Fs`] type `$t` and stores the host for
+/// [`crate::host`]. Forms: `export_vfs!(T)`, `(T, vtable)`, `(T, vtable, commands)`,
+/// `(T, vtable, commands, events)` (`glue::events::<E>()`), each optionally followed by
+/// `, requires = <abi::HOST_* bits>`: NULL (not loaded, logged) on a host without them.
 #[macro_export]
 macro_rules! export_vfs {
     ($t:ty) => {
         $crate::export_vfs!($t, $crate::glue::vtable::<$t>());
     };
-    ($t:ty, $vfs:expr) => {
+    ($t:ty, requires = $need:expr) => {
+        $crate::export_vfs!($t, $crate::glue::vtable::<$t>(), requires = $need);
+    };
+    ($t:ty, $vfs:expr, requires = $need:expr) => {
         static CMDR_VFS: $crate::Vfs = $vfs;
         static CMDR_PLUGIN: $crate::glue::PluginRef = $crate::glue::PluginRef::new(&CMDR_VFS);
-        $crate::export_vfs!(@entry);
+        $crate::export_vfs!(@entry $t, $need);
+    };
+    ($t:ty, $vfs:expr) => {
+        $crate::export_vfs!($t, $vfs, requires = 0);
     };
     // With right-click actions: `export_vfs!(T, glue::vtable::<T>(), glue::commands::<T>())`.
-    ($t:ty, $vfs:expr, $cmds:expr) => {
+    ($t:ty, $vfs:expr, $cmds:expr, requires = $need:expr) => {
         static CMDR_VFS: $crate::Vfs = $vfs;
         static CMDR_CMDS: $crate::Commands = $cmds;
         static CMDR_PLUGIN: $crate::glue::PluginRef =
             $crate::glue::PluginRef::with_commands(&CMDR_VFS, &CMDR_CMDS);
-        $crate::export_vfs!(@entry);
+        $crate::export_vfs!(@entry $t, $need);
     };
-    (@entry) => {
+    ($t:ty, $vfs:expr, $cmds:expr) => {
+        $crate::export_vfs!($t, $vfs, $cmds, requires = 0);
+    };
+    // With actions and host events: `.., glue::commands::<T>(), glue::events::<E>())`.
+    ($t:ty, $vfs:expr, $cmds:expr, $events:expr, requires = $need:expr) => {
+        static CMDR_VFS: $crate::Vfs = $vfs;
+        static CMDR_CMDS: $crate::Commands = $cmds;
+        static CMDR_EVENTS: $crate::Events = $events;
+        static CMDR_PLUGIN: $crate::glue::PluginRef =
+            $crate::glue::PluginRef::with_events(&CMDR_VFS, &CMDR_CMDS, &CMDR_EVENTS);
+        $crate::export_vfs!(@entry $t, $need);
+    };
+    ($t:ty, $vfs:expr, $cmds:expr, $events:expr) => {
+        $crate::export_vfs!($t, $vfs, $cmds, $events, requires = 0);
+    };
+    (@entry $t:ty, $need:expr) => {
         /// # Safety
         /// Called by the host per the C ABI.
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn cmdr_plugin_entry(
             host_abi: u32,
-            _host: *const $crate::Host,
+            host: *const $crate::Host,
         ) -> *const $crate::Plugin {
-            CMDR_PLUGIN.entry(host_abi)
+            let name = <$t as $crate::glue::Fs>::NAME;
+            let need: u64 = $need;
+            // SAFETY: host contract (NULL or the live host struct, valid until unload).
+            match unsafe { $crate::host::init(host, need, name) } {
+                true => CMDR_PLUGIN.entry(host_abi),
+                false => core::ptr::null(),
+            }
         }
     };
 }
@@ -1087,9 +1163,15 @@ mod tests {
             id: &str,
             args: &[&str],
             c: &dyn Fn() -> bool,
+            job: &Job,
         ) -> Option<Result<()>> {
             match (id, c()) {
                 (_, true) => Some(Err(Error::new(abi::CANCELLED, "cancelled"))),
+                // The host's job reaches the action (for host::form): ctx 7 = ours.
+                ("job", _) => Some(match job.ctx as usize {
+                    7 => Ok(()),
+                    _ => Err(Error::new(abi::INVALID, "no job")),
+                }),
                 ("start", _) => Some(Self::check(p)),
                 ("login", _) => {
                     let f = format!("{p}:{}", args.join("|"));
@@ -1149,6 +1231,23 @@ mod tests {
                 progress: None,
             };
             assert_eq!(run(fs, s("a"), s("start"), s(""), &job), abi::CANCELLED);
+            let mine = Job {
+                ctx: 7 as *mut core::ffi::c_void,
+                ..Job::NONE
+            };
+            assert_eq!(run(fs, s("a"), s("job"), s(""), &mine), abi::OK);
+            assert_eq!(
+                run(fs, s("a"), s("job"), s(""), none),
+                abi::INVALID,
+                "Job::NONE"
+            );
+            let cp = VX.copy.unwrap();
+            assert_eq!(
+                cp(fs, s("a"), s("b"), none),
+                abi::UNSUPPORTED,
+                "default copy"
+            );
+            assert_eq!(cp(fs, s("a"), s("b"), &job), abi::CANCELLED);
             let bad = Str {
                 ptr: [0xffu8].as_ptr(),
                 len: 1,
@@ -1530,6 +1629,42 @@ mod tests {
             );
             v.write_abort.unwrap()(wr);
             v.close.unwrap()(fs);
+        }
+    }
+
+    /// `export_vfs!` with actions, events and `requires`: the entry refuses a host without
+    /// the bits, else exports every table.
+    mod exported {
+        use super::*;
+        struct Ev;
+        impl crate::host::Events for Ev {
+            fn on_event(_: crate::host::Event, _: &str) {}
+        }
+        crate::export_vfs!(
+            Mem,
+            vtable_ext::<Mem>(),
+            commands::<Mem>(),
+            events::<Ev>(),
+            requires = abi::HOST_SECURE_UI
+        );
+
+        #[test]
+        fn entry_with_events_and_requires() {
+            let mk = |flags| abi::Host {
+                flags,
+                ..Default::default()
+            };
+            // SAFETY: live host structs; the answer is a static plugin struct.
+            unsafe {
+                let refused = cmdr_plugin_entry(abi::CMDR_ABI, &mk(abi::HOST_REMOVE_IS_ACTION));
+                assert!(refused.is_null(), "no secure UI");
+                let p = &*cmdr_plugin_entry(abi::CMDR_ABI, &mk(abi::HOST_SECURE_UI));
+                assert!(!p.vfs.is_null() && !p.commands.is_null());
+                assert!((*p.events).on_event.is_some());
+                assert_eq!(p.size as usize, size_of::<abi::Plugin>());
+                let wrong_abi = cmdr_plugin_entry(abi::CMDR_ABI + 1, &mk(abi::HOST_SECURE_UI));
+                assert!(wrong_abi.is_null());
+            }
         }
     }
 }

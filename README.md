@@ -70,6 +70,7 @@ Each plugin's user doc (setup, usage, config keys, limitations) is linked in the
 |---|---|---|---|
 | System | Processes, services, installed programs as `sys://` (F8 terminates / uninstalls) | [plugins/sys](plugins/sys) | [doc](docs/plugins/system.md) |
 | Registry | The Windows Registry as folders and text values, `reg://` (Windows only) | [plugins/reg](plugins/reg) | [doc](docs/plugins/registry.md) |
+| Vault | Encrypted folders browsed as `vault://<name>`: passphrase (plus this PC's TPM on Windows), recovery key, encrypted backups, auto-lock; plaintext never touches the disk | [plugins/vault](plugins/vault) | [doc](docs/plugins/vault.md) |
 
 ### Archives, viewers and editors
 

@@ -6,6 +6,14 @@ edition.workspace = true
 license = "MIT" # plugin SDK: anyone may build plugins
 
 [dependencies]
+# secmem: the host's and the vault's locked key memory. Same crates/versions core already builds.
+zeroize = { version = "1", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", optional = true, features = ["Win32_System_Memory", "Win32_System_SystemInformation"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
 
 [features]
 # std-based shared glue for Rust plugins (glue::Fs + export_vfs!). The host doesn't need it.
@@ -14,5 +22,7 @@ glue = ["stage"]
 iofs = ["glue"]
 # A whole fs through POSIX sh scripts (shfs::Shell + ShellFs): docker, proxmox guests.
 shfs = ["iofs"]
+# std: SecretBytes (locked, no-dump, zeroized pages) shared by the host and the vault plugin.
+secmem = ["dep:zeroize", "dep:windows-sys", "dep:libc"]
 # std: private temp dir for staging archive writes (host WCX + 7-Zip plugin).
 stage = []
