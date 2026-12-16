@@ -9,6 +9,8 @@ publish a tag that has no section here. Add the section in the version-bump comm
 ### App
 - F5/F6 of a local archive file (.zip, .tar, .7z, ...) to a plugin location (s3://, sftp://, ...)
   copies it as a file again, instead of failing with "archive <-> plugin: extract first".
+- macOS: the app, the .dmg and the plugins are signed with a Developer ID and notarized by Apple,
+  so they open without the "cannot be verified" warning.
 
 ### Plugins
 - vault 0.1.1: Enter on `<New vault>` creates a vault again (it said "is not a vault"); a locked
