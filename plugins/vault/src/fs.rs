@@ -91,10 +91,11 @@ impl VaultFs {
         }
     }
 
-    /// This mount's vault, for the ops that need one (not the list).
+    /// This mount's vault, for the ops that need one (not the list, not `<New vault>`).
     fn vault(&self) -> glue::Result<&str> {
         match self.name.as_str() {
             "" => Err(invalid("vault: not inside a vault")),
+            NEW_VAULT => Err(invalid("vault: Enter creates a new vault")),
             n => Ok(n),
         }
     }
@@ -108,8 +109,10 @@ impl VaultFs {
 
     /// The vault an action on `path` is about: this mount's, else the list row `path` names.
     pub(crate) fn target(&self, path: &str) -> Option<String> {
-        if !self.name.is_empty() {
-            return Some(self.name.clone());
+        match self.name.as_str() {
+            "" => {}
+            NEW_VAULT => return None,
+            n => return Some(n.to_owned()),
         }
         let row = path.split('/').next().unwrap_or_default();
         registry::known()
@@ -211,25 +214,20 @@ impl glue::Fs for VaultFs {
     type Writer = Writer;
     const NAME: &'static str = "vault";
 
+    /// The host lists and runs a row's actions on the row's OWN mount (`vault://<name>`,
+    /// path ""), so `<New vault>` and a locked vault open without a secret: the pseudo row
+    /// has no data, a locked vault answers each data op with `NEED_PASSPHRASE` (`Locked`,
+    /// [`Self::err`]). A secret unlocks here (Argon2; the host shows its spinner).
     fn open(config: &str) -> glue::Result<Self> {
         let (name, secret) = parse_config(config)?;
         let fs = Self::mount(name);
-        if name.is_empty() {
+        if name.is_empty() || name == NEW_VAULT {
             return Ok(fs);
-        }
-        if name == NEW_VAULT {
-            return Err(invalid(
-                "vault: <New vault> is not a vault (Enter creates one)",
-            ));
         }
         registry::folder_of(name).map_err(|e| fs.err(e))?;
-        if registry::is_unlocked(name) {
-            return Ok(fs);
-        }
-        match secret {
-            // Argon2 runs here (the host shows its spinner); the secret is never kept.
-            Some(pass) => registry::unlock(name, pass).map_err(|e| fs.err(e))?,
-            None => return Err(need_passphrase(name, false)),
+        if let Some(pass) = secret {
+            // Already unlocked: nothing checked (`registry::unlock`). The secret is never kept.
+            registry::unlock(name, pass).map_err(|e| fs.err(e))?;
         }
         Ok(fs)
     }
@@ -402,7 +400,7 @@ impl glue::Fs for VaultFs {
         _: &dyn Fn() -> bool,
         _: &dyn Fn(u64),
     ) -> Option<glue::Result<(u64, u64)>> {
-        if self.name.is_empty() {
+        if matches!(self.name.as_str(), "" | NEW_VAULT) {
             return None;
         }
         Some(self.with(|v| {
@@ -417,11 +415,11 @@ impl glue::Fs for VaultFs {
     }
 
     fn properties(&self, path: &str, _: &dyn Fn() -> bool) -> Option<glue::Result<Props>> {
-        let name = match (self.name.is_empty(), path) {
-            (true, NEW_VAULT) | (true, "") => return None,
-            (true, row) => row,
-            (false, "") => self.name.as_str(),
-            (false, _) => return None, // a file / folder inside: the host's own rows
+        let name = match (self.name.as_str(), path) {
+            ("", NEW_VAULT | "") | (NEW_VAULT, _) => return None,
+            ("", row) => row,
+            (n, "") => n,
+            _ => return None, // a file / folder inside: the host's own rows
         };
         Some(Self::vault_props(name).map_err(|e| self.err(e)))
     }

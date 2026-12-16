@@ -986,11 +986,17 @@ fn c_abi_vtable_end_to_end() {
         assert!(rows.contains(&(name.to_owned(), abi::KIND_DIR, locked)));
         assert_eq!(v.remove_dir.unwrap()(rootfs, st(name), none), abi::INVALID);
         assert!(last(v).contains("Delete vault"));
-        // A locked vault: NEED_PASSPHRASE, the wrong one says wrong=1, then unlocked.
+        // A locked vault opens (lazy) and lists NEED_PASSPHRASE; the wrong secret says
+        // wrong=1, the right one unlocks.
         let mut fs: Handle = core::ptr::null_mut();
         let mount = format!("vault://{name}");
-        assert_eq!(v.open.unwrap()(st(&mount), &mut fs), abi::NEED_PASSPHRASE);
-        assert!(last(v).contains(&format!("key={name}")));
+        assert_eq!(v.open.unwrap()(st(&mount), &mut fs), abi::OK);
+        assert_eq!(
+            v.list_begin.unwrap()(fs, st(""), none, &mut core::ptr::null_mut()),
+            abi::NEED_PASSPHRASE
+        );
+        assert!(last(v).contains(&format!("key={name}")) && !last(v).contains("wrong=1"));
+        v.close.unwrap()(fs);
         let bad = format!("{mount}\nnope nope nope");
         assert_eq!(v.open.unwrap()(st(&bad), &mut fs), abi::NEED_PASSPHRASE);
         assert!(last(v).contains("wrong=1") && !last(v).contains("nope"));
@@ -1099,6 +1105,112 @@ fn c_abi_vtable_end_to_end() {
         v.close.unwrap()(rootfs);
     }
     registry::forget(name).unwrap();
+    assert!(!hardened());
+}
+
+/// The commands vtable's `list` text: the action ids.
+unsafe fn action_ids(c: &abi::Commands, fs: Handle, path: &str) -> Vec<String> {
+    let mut out = Str::EMPTY;
+    // SAFETY: caller passes a live fs handle.
+    assert_eq!(unsafe { c.list.unwrap()(fs, st(path), &mut out) }, abi::OK);
+    let text = s(out);
+    text.lines()
+        .filter_map(|l| l.split('\t').next())
+        .map(Into::into)
+        .collect()
+}
+
+/// The host sends Enter / right-click on a list row to the row's OWN mount (`vault://<name>`,
+/// path ""; core `actions::open`): `<New vault>` and a locked vault open there and get their
+/// row menu, and a vault deletes itself from its own (cached, unlocked) mount.
+#[test]
+fn row_actions_on_the_rows_own_mount() {
+    let _g = setup();
+    let tmp = tempfile::tempdir().unwrap();
+    let name = "OwnMountVault";
+    registry::create(tmp.path(), name, PASS, false).unwrap();
+    life::lock_one(name);
+    let folder = registry::folder_of(name).unwrap();
+    let p = plugin();
+    // SAFETY: the test drives the vtables exactly like the host.
+    unsafe {
+        let (v, cmds) = (&*p.vfs, &*p.commands);
+        let none = core::ptr::null();
+
+        // <New vault>: opens with no I/O, lists nothing, offers `new`, and `new` runs.
+        let mut newfs: Handle = core::ptr::null_mut();
+        let new_mount = format!("vault://{NEW_VAULT}");
+        assert_eq!(
+            v.open.unwrap()(st(&new_mount), &mut newfs),
+            abi::OK,
+            "{}",
+            last(v)
+        );
+        assert_eq!(
+            v.list_begin.unwrap()(newfs, st(""), none, &mut core::ptr::null_mut()),
+            abi::INVALID
+        );
+        assert!(last(v).contains("creates a new vault"));
+        assert_eq!(action_ids(cmds, newfs, ""), ["new"]);
+        CALLS.lock().unwrap().clear();
+        // Nothing scripted: the form closes at once (cancelled), but it was shown.
+        let r = cmds.run.unwrap()(newfs, st(""), st("new"), st(""), none);
+        assert_eq!(r, abi::CANCELLED);
+        assert_eq!(forms_with("title\tNew vault\n"), 1, "{:?}", calls());
+        v.close.unwrap()(newfs);
+
+        // A locked vault: opens lazily, the data asks for the passphrase, the full row menu.
+        let mount = format!("vault://{name}");
+        let mut fs: Handle = core::ptr::null_mut();
+        assert_eq!(v.open.unwrap()(st(&mount), &mut fs), abi::OK, "{}", last(v));
+        assert!(!registry::is_unlocked(name), "no unlock without a secret");
+        assert_eq!(
+            v.list_begin.unwrap()(fs, st(""), none, &mut core::ptr::null_mut()),
+            abi::NEED_PASSPHRASE
+        );
+        assert!(last(v).contains(&format!("key={name}")) && !last(v).contains("wrong=1"));
+        let ids = action_ids(cmds, fs, "");
+        for id in [
+            "recover",
+            "passwd",
+            "export",
+            "properties",
+            "forget",
+            "delete",
+        ] {
+            assert!(ids.iter().any(|i| i == id), "{id} in {ids:?}");
+        }
+        // Inside the vault: no forget / delete.
+        let inside = action_ids(cmds, fs, "a/b");
+        assert!(!inside.iter().any(|i| i == "forget" || i == "delete"));
+        // The root mount keeps its forms: empty space, a row by name.
+        let mut rootfs: Handle = core::ptr::null_mut();
+        assert_eq!(v.open.unwrap()(st("vault://"), &mut rootfs), abi::OK);
+        assert_eq!(action_ids(cmds, rootfs, ""), ["new", "add", "import"]);
+        assert_eq!(action_ids(cmds, rootfs, name), ids);
+        v.close.unwrap()(rootfs);
+
+        // Unlock through the host's one-time open; the cached mount now lists and offers
+        // Lock first, and still Remove / Delete.
+        let mut once: Handle = core::ptr::null_mut();
+        let good = format!("{mount}\n{PASS}");
+        assert_eq!(v.open.unwrap()(st(&good), &mut once), abi::OK);
+        v.close.unwrap()(once);
+        assert!(list(v, fs, "").is_empty());
+        let ids = action_ids(cmds, fs, "");
+        assert_eq!(ids[0], "lock");
+        assert!(ids.iter().any(|i| i == "delete") && ids.iter().any(|i| i == "forget"));
+
+        // Delete from its own mount while unlocked and cached: locked, then deleted.
+        script([ok(name)]);
+        let r = cmds.run.unwrap()(fs, st(""), st("delete"), st(""), none);
+        assert_eq!(r, abi::OK, "{} {:?}", last(v), calls());
+        assert!(!folder.exists(), "deleted for good");
+        assert!(!registry::is_unlocked(name));
+        assert!(!registry::refresh().iter().any(|k| k.name == name));
+        assert!(calls().contains(&Call::Revoke(mount.clone())));
+        v.close.unwrap()(fs);
+    }
     assert!(!hardened());
 }
 

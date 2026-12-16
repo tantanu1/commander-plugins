@@ -10,6 +10,10 @@ publish a tag that has no section here. Add the section in the version-bump comm
 - F5/F6 of a local archive file (.zip, .tar, .7z, ...) to a plugin location (s3://, sftp://, ...)
   copies it as a file again, instead of failing with "archive <-> plugin: extract first".
 
+### Plugins
+- vault 0.1.1: Enter on `<New vault>` creates a vault again (it said "is not a vault"); a locked
+  vault's right-click menu opens, and "Remove from list" / "Delete vault" are offered.
+
 ## v0.0.62
 
 ### App

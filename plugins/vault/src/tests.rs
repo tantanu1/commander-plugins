@@ -964,16 +964,37 @@ fn registry_and_vfs_end_to_end() {
             .contains(&(name.to_owned(), abi::ICON_LOCKED)),
         "locked vaults stay listed"
     );
-    // Open: no secret = NEED_PASSPHRASE, a wrong one = wrong=1, the right one unlocks.
+    // Open: no secret = a lazy mount whose data ops say NEED_PASSPHRASE, a wrong one =
+    // wrong=1, the right one unlocks.
     let mount = format!("vault://{name}");
-    let e = VaultFs::open(&mount).unwrap_err();
-    assert_eq!(e.status, abi::NEED_PASSPHRASE);
+    let lazy = Arc::new(VaultFs::open(&mount).unwrap());
+    assert!(!is_unlocked(name));
+    for e in [
+        lazy.list("").err().unwrap(),
+        lazy.stat("hello.txt").unwrap_err(),
+        lazy.reader("hello.txt", 0).err().unwrap(),
+        lazy.writer("new.txt", false, 0).err().unwrap(),
+        lazy.mkdir("d").unwrap_err(),
+        lazy.rename("hello.txt", "x", &|| false).unwrap_err(),
+        lazy.remove_file("hello.txt").unwrap_err(),
+        lazy.remove_dir("sub").unwrap_err(),
+        lazy.copy("hello.txt", "y", &|| false).unwrap().unwrap_err(),
+        lazy.dir_size("", &|| false, &|_| {}).unwrap().unwrap_err(),
+    ] {
+        assert_eq!(e.status, abi::NEED_PASSPHRASE, "{}", e.msg);
+        let p = abi::auth::Passphrase::parse(&e.msg);
+        assert_eq!((p.key.as_str(), p.wrong), (name, false));
+        assert!(e.msg.contains("\nalt=recover\tForgot passphrase?"));
+    }
     let e = VaultFs::open(&format!("{mount}\nbad")).unwrap_err();
     assert_eq!(e.status, abi::NEED_PASSPHRASE);
     assert!(abi::auth::Passphrase::parse(&e.msg).wrong);
     assert!(!e.msg.contains("bad"), "the secret never lands in an error");
-    VaultFs::open(&format!("{mount}\n{PASS}")).unwrap();
+    // The host's one-time open with the secret unlocks for every mount: the cached lazy one
+    // now lists (the panel re-read).
+    drop(VaultFs::open(&format!("{mount}\n{PASS}")).unwrap());
     assert!(is_unlocked(name));
+    assert_eq!(ls(&lazy, "").unwrap().len(), 3);
 
     unlock_with_recovery(name, &rk, "newer pass", false).unwrap();
     lock_all();

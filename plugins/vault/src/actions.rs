@@ -23,10 +23,12 @@ fn sep(mut a: Action) -> Action {
     a
 }
 
-/// The actions for `path` on mount `fs` (`cmdr_commands.list`).
+/// The actions for `path` on mount `fs` (`cmdr_commands.list`). A list row comes either on
+/// the root mount (path = its name) or, as the host sends Enter / right-click, on its own
+/// mount (`vault://<name>`, path ""): both get the row's menu.
 pub(crate) fn list(fs: &VaultFs, path: &str) -> Vec<Action> {
     let new = || act("new", "New vault...");
-    if fs.name().is_empty() && path == NEW_VAULT {
+    if fs.name() == NEW_VAULT || (fs.name().is_empty() && path == NEW_VAULT) {
         return vec![new()];
     }
     let Some(name) = fs.target(path) else {
@@ -47,7 +49,8 @@ pub(crate) fn list(fs: &VaultFs, path: &str) -> Vec<Action> {
         act("properties", "Properties"),
         act("show_folder", "Show vault folder"),
     ]);
-    if fs.name().is_empty() {
+    // The row itself, not something inside the vault.
+    if fs.name().is_empty() || path.is_empty() {
         out.extend([
             sep(act("forget", "Remove from list...")),
             act("delete", "Delete vault..."),
