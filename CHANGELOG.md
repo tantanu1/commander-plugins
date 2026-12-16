@@ -4,6 +4,12 @@ User-facing changes per release. The release workflows copy the `## vX.Y.Z` sect
 GitHub release notes (app: the whole section; plugins: its `### Plugins` part) and refuse to
 publish a tag that has no section here. Add the section in the version-bump commit.
 
+## v0.0.63
+
+### App
+- F5/F6 of a local archive file (.zip, .tar, .7z, ...) to a plugin location (s3://, sftp://, ...)
+  copies it as a file again, instead of failing with "archive <-> plugin: extract first".
+
 ## v0.0.62
 
 ### App

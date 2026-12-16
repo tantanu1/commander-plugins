@@ -36,7 +36,7 @@ jobs:
           # macOS job was repeatedly cancelled ("not acquired by Runner"), blocking the release.
           - { os: macos-latest,   target: aarch64-apple-darwin, extra: x86_64-apple-darwin }
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 120 # two clean builds + notarization
     steps:
       - name: check tag
         shell: bash
@@ -53,14 +53,61 @@ jobs:
       # from fork PRs (cache poisoning of release builds).
       - name: build + package
         shell: bash
-        env: { TARGETS: "${{ matrix.target }} ${{ matrix.extra }}" }
+        env:
+          TARGETS: "${{ matrix.target }} ${{ matrix.extra }}"
+          # macOS: Developer ID signing + notarization of our plugin libraries; unset: unsigned, as before
+          MACOS_CERT_P12: ${{ runner.os == 'macOS' && secrets.MACOS_CERT_P12 || '' }}
+          MACOS_CERT_PASSWORD: ${{ runner.os == 'macOS' && secrets.MACOS_CERT_PASSWORD || '' }}
+          APPLE_API_KEY_P8: ${{ runner.os == 'macOS' && secrets.APPLE_API_KEY_P8 || '' }}
+          APPLE_API_KEY_ID: ${{ runner.os == 'macOS' && secrets.APPLE_API_KEY_ID || '' }}
+          APPLE_API_ISSUER_ID: ${{ runner.os == 'macOS' && secrets.APPLE_API_ISSUER_ID || '' }}
         run: |
           set -euxo pipefail
+          id=""
+          if [ "$RUNNER_OS" = macOS ] && [ -n "$MACOS_CERT_P12" ]; then
+            set +x # secrets below: no trace
+            kc=$RUNNER_TEMP/sign.keychain-db; kp=$(openssl rand -hex 16)
+            printf %s "$MACOS_CERT_P12" | base64 --decode > "$RUNNER_TEMP/c.p12"
+            printf %s "$APPLE_API_KEY_P8" | base64 --decode > "$RUNNER_TEMP/key.p8"
+            security create-keychain -p "$kp" "$kc"
+            security set-keychain-settings -lut 21600 "$kc"
+            security unlock-keychain -p "$kp" "$kc"
+            security import "$RUNNER_TEMP/c.p12" -k "$kc" -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kp" "$kc" >/dev/null
+            security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+            rm -f "$RUNNER_TEMP/c.p12"
+            id=$(security find-identity -v -p codesigning "$kc" | sed -n 's/.*"\(Developer ID Application: .*\)"/\1/p' | head -1)
+            set -x
+            [ -n "$id" ] || { echo "::error::MACOS_CERT_P12 holds no Developer ID Application identity"; exit 1; }
+          fi
+          # Sign + notarize our own libraries in target/<t>/release (third-party libVLC / PdfCraft
+          # files are shipped as their makers built them). Notarized: Gatekeeper's online check passes.
+          macsign() {
+            [ -n "$id" ] || return 0
+            local d=target/$1/release f out sid n=$RUNNER_TEMP/notary-$1
+            local k=(--key "$RUNNER_TEMP/key.p8" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER_ID")
+            rm -rf "$n"; mkdir "$n"
+            for f in "$d"/*.dylib; do
+              codesign --force --options runtime --timestamp -s "$id" "$f"
+              codesign --verify --strict "$f"
+              cp "$f" "$n/"
+            done
+            ditto -c -k --keepParent "$n" "$n.zip"
+            out=$(xcrun notarytool submit "$n.zip" "${k[@]}" --wait --timeout 45m --output-format json) || true
+            echo "$out"
+            if ! echo "$out" | grep -q '"status" *: *"Accepted"'; then
+              sid=$(echo "$out" | sed -n 's/.*"id" *: *"\([^"]*\)".*/\1/p' | head -1)
+              [ -n "$sid" ] && xcrun notarytool log "$sid" "${k[@]}" || true
+              echo "::error::notarization of the $1 plugin libraries not accepted"; return 1
+            fi
+            rm -rf "$n" "$n.zip"
+          }
           ws=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           if [ "${{ inputs.dry_run }}" = true ]; then v=$ws; else v=${TAG#v}; fi
           if [ "$ws" != "$v" ]; then echo "::error::tag $TAG, but Cargo.toml says version $ws"; exit 1; fi
           for TARGET in $TARGETS; do
             cargo build --release --locked --target "$TARGET"
+            macsign "$TARGET"
             # videopreview plugin: the official VLC zip (pinned version + SHA-256), allowlisted LGPL files.
             rm -rf libvlc-dist
             bash scripts/fetch-libvlc.sh "$TARGET" libvlc-dist
