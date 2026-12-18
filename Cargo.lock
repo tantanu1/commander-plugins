@@ -566,6 +566,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "commander_gdrive"
+version = "0.0.65"
+dependencies = [
+ "commander_plugin_abi",
+ "data-encoding",
+ "ring",
+ "serde_json",
+ "toml",
+ "ureq",
+]
+
+[[package]]
 name = "commander_office"
 version = "0.0.65"
 dependencies = [

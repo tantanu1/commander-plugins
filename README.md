@@ -52,6 +52,7 @@ Each plugin's user doc (setup, usage, config keys, limitations) is linked in the
 | SFTP | SFTP (SSH) client with key, agent and known_hosts checks | [plugins/sftp](plugins/sftp) | [doc](docs/plugins/sftp.md) |
 | SMB | SMB 2/3 client (Windows shares, Samba, NAS), pure Rust | [plugins/smb](plugins/smb) | [doc](docs/plugins/smb.md) |
 | OneDrive | Your OneDrive (personal, work or school) as `onedrive://` over Microsoft Graph; needs your own free Azure app ID (see its doc) | [plugins/onedrive](plugins/onedrive) | [doc](docs/plugins/onedrive.md) |
+| Google Drive | Your Google Drive (My Drive, Shared with me, shared drives) as `gdrive://`, browser sign-in; needs your own free Google Cloud OAuth client (see its doc) | [plugins/gdrive](plugins/gdrive) | [doc](docs/plugins/gdrive.md) |
 
 ### Virtual machines, containers and devices
 

@@ -1,0 +1,38 @@
+id = "gdrive"
+name = "Google Drive"
+description = "Your Google Drive as a drive: gdrive://<account>/path. My Drive, Shared with me and shared drives; sign in with your Google account in the browser."
+version = "0.1.0"
+abi = 1
+transport = "dylib"
+kinds = ["vfs"]
+threading = "concurrent"
+[entry]
+windows = "commander_gdrive.dll"
+linux = "libcommander_gdrive.so"
+macos = "libcommander_gdrive.dylib"
+[vfs]
+scheme = "gdrive"
+[drive]
+label = "gdrive"
+root = "gdrive://"
+
+# Options > Plugins > gdrive > Settings. Read at every sign-in / token refresh.
+[settings]
+file = "gdrive.toml"
+env = "COMMANDER_GDRIVE_CONFIG"
+
+[[settings.items]]
+key = "client_id"
+type = "string"
+group = "Google sign-in"
+label = "OAuth client ID"
+default = ""
+help = "The client ID of your own Google Cloud OAuth client (type Desktop app, Google Drive API enabled, you added as a test user). See the plugin README."
+
+[[settings.items]]
+key = "client_secret"
+type = "string"
+group = "Google sign-in"
+label = "OAuth client secret"
+default = ""
+help = "The client secret shown next to that client ID (Google requires it even for desktop apps)."
