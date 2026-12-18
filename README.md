@@ -1,10 +1,10 @@
-<p align="center"><img src="https://raw.githubusercontent.com/tantanu1/public-commander/main/docs/logo.svg" width="96" alt="Commander logo"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/tantanu1/top-commander/main/docs/logo.svg" width="96" alt="Commander logo"></p>
 
 <h1 align="center">Commander plugins</h1>
 
 <p align="center">
 Open-source plugins and the plugin SDK for
-<a href="https://github.com/tantanu1/public-commander">Commander</a>, the fast, modern two-panel file manager for Windows, Linux and macOS.
+<a href="https://github.com/tantanu1/top-commander">Commander</a>, the fast, modern two-panel file manager for Windows, Linux and macOS.
 </p>
 
 <p align="center">
@@ -23,7 +23,7 @@ Open-source plugins and the plugin SDK for
 &nbsp;·&nbsp; <a href="#contributing">Contributing</a>
 </h3>
 
-<p align="center"><img src="https://raw.githubusercontent.com/tantanu1/public-commander/main/docs/screens/plugins-options.png" width="85%" alt="Commander Options > Plugins: installed plugins with Browse registry and Update buttons"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/tantanu1/top-commander/main/docs/screens/plugins-options.png" width="85%" alt="Commander Options > Plugins: installed plugins with Browse registry and Update buttons"></p>
 
 **S3, SFTP, SMB, OneDrive, Docker, WSL, Android, VMware, Proxmox: all of them as normal panels.**
 Most plugins here are *vfs* plugins: a remote or special file system shows up as a folder, and
@@ -156,6 +156,6 @@ Commander itself is not part of this repo.
 
 ## Related
 
-- [Commander](https://github.com/tantanu1/public-commander): the app, downloads and docs.
+- [Commander](https://github.com/tantanu1/top-commander): the app, downloads and docs.
 - [commander-plugin-registry](https://github.com/tantanu1/commander-plugin-registry): the signed
   index Commander reads in Browse registry.
