@@ -1,6 +1,6 @@
 id = "s3"
 name = "Amazon S3 / S3-compatible"
-version = "0.4.5"
+version = "0.4.6"
 abi = 1
 transport = "dylib"
 kinds = ["vfs"]
@@ -20,6 +20,16 @@ root = "s3://"
 [settings]
 file = "s3.toml"
 env = "COMMANDER_S3_CONFIG"    # when set, the plugin (and the page) use that path instead
+
+[[settings.items]]
+key = "parallel_files"
+type = "int"
+group = "Transfers"
+label = "Files at once"
+min = 1
+max = 64
+default = 32
+help = "Files one copy job (F5 / F6 to or from S3) transfers at once (Commander 0.0.65+). Many small files go much faster with more; large files also split into parallel ranges / parts (below), within a shared memory budget."
 
 [[settings.items]]
 key = "download_parallel"

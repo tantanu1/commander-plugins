@@ -145,9 +145,9 @@ impl Client {
         let agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
             .max_redirects(0)
-            // parallel transfers: keep their connections (default 3 per host)
-            .max_idle_connections(64)
-            .max_idle_connections_per_host(32)
+            // parallel files x parallel ranges / parts: keep their connections (default 3)
+            .max_idle_connections(256)
+            .max_idle_connections_per_host(128)
             .build()
             .new_agent();
         Self {

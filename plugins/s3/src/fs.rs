@@ -6,10 +6,10 @@
 use crate::client::{Client, Error, Req, Result};
 use crate::config::Aws;
 use crate::download;
-use crate::settings::{MIB, Tuning};
+use crate::settings::{self, MIB, Tuning};
 use crate::xml::{self, Obj, Page};
 use commander_plugin_abi::{self as abi, glue::Cancel};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
@@ -244,11 +244,10 @@ impl S3 {
         if let Some(s) = lock(&self.stores).get(p) {
             return s.clone();
         }
-        let st = self.aws.config(p, &self.cli).map(|cfg| {
-            Arc::new(Store {
-                c: Client::new(cfg, self.tuning),
-            })
-        });
+        let st = self
+            .aws
+            .config(p, &self.cli)
+            .map(|cfg| Arc::new(Store::new(Client::new(cfg, self.tuning))));
         lock(&self.stores).entry(p.to_owned()).or_insert(st).clone()
     }
 
@@ -447,9 +446,19 @@ impl S3 {
 /// One profile's client: bucket/key operations.
 pub struct Store {
     pub(crate) c: Client,
+    /// (bucket, dir key) seen to exist: a copy into a folder checks it once, not per file.
+    /// Stale only after a delete elsewhere, and then a write just recreates the prefix.
+    dirs: Mutex<HashSet<(String, String)>>,
 }
 
 impl Store {
+    pub(crate) fn new(c: Client) -> Self {
+        Self {
+            c,
+            dirs: Mutex::default(),
+        }
+    }
+
     /// The tuning for a transfer starting now (Options > Plugins edits apply to the next one).
     fn tuning(&self) -> Tuning {
         self.c.tuning()
@@ -519,10 +528,34 @@ impl Store {
     }
 
     fn parent_exists(&self, b: &str, k: &str) -> Result<bool> {
-        match parent(k) {
-            None => Ok(true),
-            Some(p) => self.has_prefix(b, &format!("{p}/")),
+        let Some(p) = parent(k) else { return Ok(true) };
+        let dir = (b.to_owned(), p.to_owned());
+        if lock(&self.dirs).contains(&dir) {
+            return Ok(true);
         }
+        let yes = self.has_prefix(b, &format!("{p}/"))?;
+        if yes {
+            let mut dirs = lock(&self.dirs);
+            if dirs.len() >= 10_000 {
+                dirs.clear(); // ponytail: bounded by dropping all; LRU if it ever matters
+            }
+            dirs.insert(dir);
+        }
+        Ok(yes)
+    }
+
+    /// (`k` is an object, `k/` has keys). One LIST of the names starting with `k` answers both
+    /// (a request per uploaded file, not two): `k` sorts first, so it is on the first page;
+    /// `k/` may follow later pages of `k*` names, then one more LIST asks for it alone.
+    fn file_or_dir(&self, b: &str, k: &str) -> Result<(bool, bool)> {
+        let p = self.page(b, k, true, None, Some(1000))?;
+        let dir = format!("{k}/");
+        let file = p.files.iter().any(|o| o.key == k);
+        let has_dir = p.dirs.contains(&dir);
+        if file || has_dir || p.next.is_none() {
+            return Ok((file, has_dir));
+        }
+        Ok((false, self.has_prefix(b, &dir)?))
     }
 
     /// NOT_FOUND, or INVALID when `k` is the other kind (`dir` = what was expected).
@@ -646,10 +679,8 @@ impl Store {
                 format!("s3: {b}/{k}: parent dir missing"),
             ));
         }
-        let exists = match self.head(b, k)? {
-            Some(_) => !overwrite,
-            None => self.has_prefix(b, &format!("{k}/"))?,
-        };
+        let (file, dir) = self.file_or_dir(b, k)?;
+        let exists = if file { !overwrite } else { dir };
         if exists {
             return Err(Error::new(
                 abi::EXISTS,
@@ -701,6 +732,7 @@ impl Store {
             ));
         }
         self.delete(b, &marker)?;
+        lock(&self.dirs).clear(); // it and anything cached below it are gone
         self.keep_parent(b, k);
         Ok(())
     }
@@ -768,6 +800,7 @@ impl Store {
         tk: &str,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<()> {
+        lock(&self.dirs).clear(); // a moved dir is gone from its old path
         if self.kind(tb, tk)?.is_some() {
             return Err(Error::new(
                 abi::EXISTS,
@@ -968,8 +1001,10 @@ pub struct Writer {
     bucket: String,
     key: String,
     part: usize,
-    /// [`Tuning::upload_parallel`].
+    /// [`Tuning::upload_parallel`]; cut to `1 + lease.n` when the multipart upload starts.
     parallel: usize,
+    /// The extra parts' share of the shared buffer budget ([`settings::lease`]).
+    lease: Option<settings::Lease>,
     buf: Vec<u8>,
     /// Bytes accepted so far.
     total: u64,
@@ -990,6 +1025,7 @@ impl Writer {
             key: k.to_owned(),
             part: part as usize,
             parallel,
+            lease: None,
             buf: Vec::new(),
             total: 0,
             upload: None,
@@ -1050,6 +1086,11 @@ impl Writer {
                 .send_text(&Req::new("POST", b, k).q("uploads", "").no_retry())?;
             let id = xml::upload_id(&text).map_err(|m| Error::new(abi::IO, m))?;
             self.upload = Some((id, Vec::new()));
+            // One part in flight always; more while the shared budget lasts (the part being
+            // filled is outside it: `parallel_files` x part at most).
+            let lease = settings::lease(self.part as u64, self.parallel.saturating_sub(1));
+            self.parallel = 1 + lease.n;
+            self.lease = Some(lease);
         }
         let Some((id, etags)) = self.upload.as_mut() else {
             return Err(Error::new(abi::INTERNAL, "no upload"));
@@ -1279,9 +1320,7 @@ mod tests {
             profile: "p".into(),
             login: Vec::new(),
         };
-        Arc::new(Store {
-            c: Client::new(cfg, Some(t)),
-        })
+        Arc::new(Store::new(Client::new(cfg, Some(t))))
     }
 
     fn up_data(n: usize) -> Vec<u8> {
@@ -1824,6 +1863,34 @@ mod tests {
         assert!(fs.list("dev").is_ok(), "ListBuckets (no <Buckets>: empty)");
     }
 
+    /// An upload refuses a folder's name: seen in its one LIST, or past a cut-short page.
+    #[test]
+    fn upload_onto_a_folder_name_is_refused() {
+        fn list(x: &str) -> (u16, String) {
+            (200, format!("<ListBucketResult>{x}</ListBucketResult>"))
+        }
+        let url = crate::client::mock(|m, p| match (m, p) {
+            ("GET", p) if p.ends_with("prefix=a") => {
+                list("<CommonPrefixes><Prefix>a/</Prefix></CommonPrefixes>")
+            }
+            ("GET", p) if p.ends_with("prefix=k") => list(
+                "<IsTruncated>true</IsTruncated><NextContinuationToken>t</NextContinuationToken>\
+                 <Contents><Key>k-1</Key><Size>1</Size></Contents>",
+            ),
+            ("GET", p) if p.ends_with("prefix=k%2F") => {
+                list("<Contents><Key>k/x</Key><Size>1</Size></Contents>")
+            }
+            ("GET", _) => list(""),
+            _ => (404, String::new()),
+        });
+        let fs = s3("", CREDS, &format!("[profile dev]\nendpoint_url = {url}\n"));
+        for k in ["a", "k"] {
+            let e = fs.writer(&format!("dev/b/{k}"), true, 1).err().unwrap();
+            assert_eq!(e.status, abi::EXISTS, "{k}");
+        }
+        assert!(fs.writer("dev/b/z", false, 1).is_ok());
+    }
+
     /// Object ops end to end against a canned server: `f` exists ("hello"), nothing else.
     #[test]
     fn object_ops_against_a_server() {
@@ -1839,6 +1906,14 @@ mod tests {
                  <CommonPrefixes><Prefix>d/</Prefix></CommonPrefixes></ListBucketResult>"
                         .into(),
                 )
+            }
+            // names starting with `f` (an upload's exists check)
+            ("GET", p)
+                if p.starts_with("/b/?")
+                    && (p.ends_with("prefix=f") || p.contains("prefix=f&")) =>
+            {
+                let x = "<ListBucketResult><Contents><Key>f</Key><Size>5</Size></Contents>";
+                (200, format!("{x}</ListBucketResult>"))
             }
             ("GET", p) if p.starts_with("/b/?") => (200, "<ListBucketResult/>".into()),
             ("GET", "/") => (

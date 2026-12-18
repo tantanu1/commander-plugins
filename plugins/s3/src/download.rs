@@ -4,7 +4,7 @@
 //! besides the one being read (reorder window).
 use crate::client::{Error, Req, Resp, Result};
 use crate::fs::Store;
-use crate::settings::Tuning;
+use crate::settings::{self, Tuning};
 use commander_plugin_abi::{self as abi, glue::Cancel};
 use std::collections::HashMap;
 use std::io::{self, Cursor, Read};
@@ -87,7 +87,14 @@ pub fn stream(
         etag,
         tries: tune.tries,
     };
-    let p = Parallel::start(obj, plan, tune.parallel, body(resp), cancelled)?;
+    // Buffers from the shared budget: one per worker + the chunk being read. Less than two
+    // left (many large files at once): one plain GET streams it, nothing buffered.
+    let want = tune.parallel.min(plan.count() as usize - 1) + 1;
+    let lease = settings::lease(plan.chunk, want);
+    if lease.n < 2 {
+        return Ok(None);
+    }
+    let p = Parallel::start(obj, plan, lease, body(resp), cancelled)?;
     Ok(Some(Box::new(p)))
 }
 
@@ -281,18 +288,20 @@ struct Parallel {
     cancelled: Cancel,
     /// First error: every later read repeats it (never skips a chunk).
     failed: Option<String>,
+    /// The buffers' share of the budget: `n - 1` workers + the chunk being read.
+    _lease: settings::Lease,
 }
 
 impl Parallel {
-    /// Workers for chunks 1.. ; chunk 0 is read from `first`.
+    /// `lease.n - 1` workers (`n` >= 2) for chunks 1.. ; chunk 0 is read from `first`.
     fn start(
         obj: Obj,
         plan: Plan,
-        window: usize,
+        lease: settings::Lease,
         first: Box<dyn Read + Send>,
         cancelled: Cancel,
     ) -> Result<Self> {
-        let (obj, window) = (Arc::new(obj), window as u64);
+        let (obj, window) = (Arc::new(obj), lease.n.saturating_sub(1).max(1) as u64);
         let sh = Arc::new(Shared {
             st: Mutex::new(State {
                 next: 1,
@@ -323,6 +332,7 @@ impl Parallel {
             end,
             cancelled,
             failed: None,
+            _lease: lease,
         })
     }
 
@@ -589,9 +599,7 @@ mod tests {
             chunk,
             ..Tuning::default()
         };
-        Arc::new(Store {
-            c: Client::new(cfg, Some(tuning)),
-        })
+        Arc::new(Store::new(Client::new(cfg, Some(tuning))))
     }
 
     fn never() -> Cancel {
@@ -785,7 +793,14 @@ mod tests {
         let fake = Arc::new(Fake::new(10_000, serve));
         let st = store(&fake, 3, 1000);
         let first = Box::new(Cursor::new(fake.data[..1000].to_vec()));
-        let mut p = Parallel::start(obj(&st), plan(10_000), 3, first, never()).unwrap();
+        let mut p = Parallel::start(
+            obj(&st),
+            plan(10_000),
+            settings::Lease::fixed(4),
+            first,
+            never(),
+        )
+        .unwrap();
         let mut buf = vec![0; 1000];
         p.read_exact(&mut buf).unwrap(); // reader holds chunk 0; 1..=3 may be fetched
         let ready = |p: &Parallel| {
@@ -824,7 +839,14 @@ mod tests {
         let first = Box::new(Cursor::new(fake.data[..1000].to_vec()));
         let c = Arc::clone(&cancel);
         let flag: Cancel = Box::new(move || c.load(Relaxed));
-        let mut p = Parallel::start(obj(&st), plan(6_000), 3, first, flag).unwrap();
+        let mut p = Parallel::start(
+            obj(&st),
+            plan(6_000),
+            settings::Lease::fixed(4),
+            first,
+            flag,
+        )
+        .unwrap();
         let mut v = Vec::new();
         let e = p.read_to_end(&mut v).unwrap_err();
         assert_eq!((e.to_string().as_str(), v.len()), ("cancelled", 1000));

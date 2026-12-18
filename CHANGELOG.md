@@ -4,6 +4,44 @@ User-facing changes per release. The release workflows copy the `## vX.Y.Z` sect
 GitHub release notes (app: the whole section; plugins: its `### Plugins` part) and refuse to
 publish a tag that has no section here. Add the section in the version-bump commit.
 
+## v0.0.65
+
+### App
+- F5/F6 to or from a plugin location starts at once and no longer looks stuck: copying begins
+  after the first folder listing (the rest is listed as the copy goes, totals grow as it does),
+  and many selected items are looked up together instead of one after the other. Merging into
+  an existing plugin folder lists it once instead of checking every file on its own.
+- Plugins with a "Files at once" setting (s3) copy that many files at the same time when every
+  plugin side of the copy has it; others (e.g. FTP to S3) keep Options > Copy/Delete's count.
+- In such a copy, one selected item that is missing or unreadable now fails alone; the rest is
+  still copied.
+
+### Plugins
+- s3 0.4.6: copies of many files are far faster (32 files at once by default: Options > Plugins >
+  s3 > Settings > Files at once, 1 to 64). In a test against a local S3 server with a 20 ms
+  delay per request, 1500 small files downloaded in 1.5 s and uploaded in 3.8 s, against 7 s and
+  9 s for `aws s3 cp --recursive`; 4 x 100 MB downloaded in 0.4 s (aws: 2.2 s). Uploads need one
+  check request per file instead of three. Parallel ranges / parts of large files share one
+  512 MiB buffer budget: when it is used up, further downloads stream with a single request and
+  uploads send one part at a time.
+
+## v0.0.64
+
+### App
+- macOS: shortcuts are Mac-native. Every Ctrl shortcut is Cmd (⌘), Alt is Option (⌥), and menus,
+  the F-key bar, help and Options > Keyboard show ⌘/⌥/⇧. TC keys that macOS keeps for itself
+  moved: Quick view Cmd+Y (was Ctrl+Q: quits), separate quick view Cmd+Shift+Y, multi-rename
+  Cmd+Shift+M (Cmd+M minimizes), next/previous tab Cmd+Option+Right/Left (Cmd+Tab switches
+  apps), sort by date Cmd+Option+Shift+F5 (Cmd+F5 is VoiceOver). Option hotkeys no longer also
+  type their character (Option+F = "ƒ"). Saved keys.toml bindings keep working ("C+X" = Cmd+X).
+  Windows and Linux are unchanged.
+- F9 opens a terminal in the active panel's folder (cmd on Windows, Terminal on macOS, your
+  desktop's terminal on Linux). Pick another in Options > Edit/View > Terminal (program and
+  parameters, %1 = the folder; Windows Terminal: `wt -d %1`). The main menu stays on F10; a key
+  you set yourself for F9 wins.
+- macOS: Hidden paths in Options also hides `/Volumes` entries from the drive row (e.g. a
+  still-mounted Commander .dmg).
+
 ## v0.0.63
 
 ### App

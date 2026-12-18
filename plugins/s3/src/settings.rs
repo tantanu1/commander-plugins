@@ -10,6 +10,55 @@ pub const MIB: u64 = 1 << 20;
 /// read or filled).
 pub const MAX_BUFFER: u64 = 1 << 30;
 
+/// Bytes the parallel range / part buffers of ALL transfers may hold at once. The host copies
+/// many files at once (plugin.toml `parallel_files`): a download gets its buffers from this or
+/// streams one plain GET; an upload's extra parts come from this (its one filling part does
+/// not), so 32 large files never hold 32 x (parallel + 1) chunks.
+const SHARED_BUFFER: u64 = 512 * MIB;
+
+static LEASED: Mutex<u64> = Mutex::new(0);
+
+/// Buffers out of a budget, given back on drop.
+#[derive(Debug)]
+pub struct Lease {
+    bytes: u64,
+    /// Buffers granted (0..=wanted).
+    pub n: usize,
+    budget: &'static Mutex<u64>,
+}
+
+/// Up to `want` buffers of `unit` bytes each, as many as the shared budget has left.
+pub fn lease(unit: u64, want: usize) -> Lease {
+    lease_in(&LEASED, SHARED_BUFFER, unit, want)
+}
+
+fn lease_in(budget: &'static Mutex<u64>, cap: u64, unit: u64, want: usize) -> Lease {
+    let mut used = budget.lock().unwrap_or_else(PoisonError::into_inner);
+    let free = cap.saturating_sub(*used) / unit.max(1);
+    let n = want.min(usize::try_from(free).unwrap_or(usize::MAX));
+    let bytes = n as u64 * unit;
+    *used += bytes;
+    Lease { bytes, n, budget }
+}
+
+impl Lease {
+    /// `n` buffers outside any budget (tests).
+    #[cfg(test)]
+    pub fn fixed(n: usize) -> Self {
+        Self {
+            bytes: 0,
+            n,
+            budget: &LEASED,
+        }
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        *self.budget.lock().unwrap_or_else(PoisonError::into_inner) -= self.bytes;
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Tuning {
     /// Ranged GETs in flight per read stream (1 = one plain GET).
@@ -152,6 +201,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn leases_share_one_budget_and_give_it_back() {
+        static BUDGET: Mutex<u64> = Mutex::new(0);
+        let a = lease_in(&BUDGET, 10, 3, 2);
+        let b = lease_in(&BUDGET, 10, 3, 5);
+        assert_eq!((a.n, b.n), (2, 1), "6 + 3 of 10 bytes");
+        drop(a);
+        let c = lease_in(&BUDGET, 10, 3, 5);
+        assert_eq!(c.n, 2, "a's 6 bytes came back");
+        drop((b, c));
+        assert_eq!(*BUDGET.lock().unwrap(), 0);
+    }
+
+    #[test]
     fn tuning_from_s3_toml() {
         let d = Tuning::default();
         assert_eq!((d.parallel, d.chunk, d.tries), (8, 8 * MIB, 3));
@@ -214,6 +276,9 @@ mod tests {
         for i in items {
             let key = i["key"].as_str().unwrap();
             keys.push(key);
+            if key == "parallel_files" {
+                continue; // read by the host (copy jobs), not by the plugin
+            }
             let (lo, hi, def) = (num(i, "min"), num(i, "max"), num(i, "default"));
             let at = |n: i64| Tuning::parse(&format!("{key} = {n}"));
             let field = |t: Tuning| match key {
@@ -235,6 +300,7 @@ mod tests {
         assert_eq!(
             keys,
             [
+                "parallel_files",
                 "download_parallel",
                 "download_chunk_mib",
                 "download_retries",
