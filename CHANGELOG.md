@@ -4,6 +4,21 @@ User-facing changes per release. The release workflows copy the `## vX.Y.Z` sect
 GitHub release notes (app: the whole section; plugins: its `### Plugins` part) and refuse to
 publish a tag that has no section here. Add the section in the version-bump commit.
 
+## v0.0.66
+
+### App
+- The public repository is now github.com/tantanu1/top-commander; update checks and download
+  links use the new address (the old one redirects).
+
+### Plugins
+- gdrive 0.1.0 (new): Google Drive as a drive, `gdrive://<account>/path`. Sign in with your
+  Google account in the browser (needs your own free Google Cloud "Desktop app" OAuth client:
+  Options > Plugins > gdrive > Settings, see the plugin docs). Each account shows My Drive,
+  Shared with me and Shared drives. Browse, copy (including server-side copy inside Drive),
+  move, rename, new folder, delete to trash, properties; large uploads resume after a broken
+  connection and downloads pick up where they stopped. Google Docs, Sheets and Slides appear
+  as link files that open in the browser.
+
 ## v0.0.65
 
 ### App
