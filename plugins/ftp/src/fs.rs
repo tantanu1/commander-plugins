@@ -9,17 +9,18 @@ use commander_plugin_abi::glue::{Error, Item, PART_TRIES, Result, part_name};
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 use suppaftp::rustls::{self, ClientConfig, RootCertStore};
 use suppaftp::types::{FileType, FormatControl};
 use suppaftp::{FtpError, FtpResult, RustlsConnector, RustlsFtpStream, TransferStream};
 
-type Conn = RustlsFtpStream;
-type Transfer = TransferStream<<Conn as Stream>::Tls>;
+type Raw = RustlsFtpStream;
+type Transfer = TransferStream<<Raw as Stream>::Tls>;
 
-/// Names the TLS stream type of [`Conn`] (suppaftp keeps it private).
+/// Names the TLS stream type of [`Raw`] (suppaftp keeps it private).
 trait Stream {
     type Tls: suppaftp::TlsStream;
 }
@@ -28,8 +29,15 @@ impl<T: suppaftp::TlsStream> Stream for suppaftp::ImplFtpStream<T> {
 }
 
 const TIMEOUT: Duration = Duration::from_secs(30);
-/// Idle control connections kept per mount.
-const POOL: usize = 4;
+
+/// `raw` if it still answers a NOOP.
+fn raw_ok(mut raw: Raw) -> Option<Raw> {
+    raw.noop().is_ok().then_some(raw)
+}
+/// Idle control connections kept per mount: up to the most a copy job runs at once (plugin.toml
+/// `parallel_files`, host cap 64), else every file past this would sign in again. Never more
+/// than were in use at once, and stale ones are dropped on take ([`IDLE_MAX`]).
+const POOL: usize = 64;
 /// Symlinks probed (CWD) per listing to tell dirs from files.
 const MAX_PROBES: usize = 64;
 
@@ -100,14 +108,14 @@ fn timeouts(s: &TcpStream) -> std::io::Result<()> {
 }
 
 /// New logged-in control connection (binary type, passive mode).
-fn connect(t: &Target) -> Result<Conn> {
+fn connect(t: &Target) -> Result<Raw> {
     let host = format!("{}:{}", t.host, t.port);
     let io = |e: std::io::Error| Error::new(abi::IO, format!("ftp: {host}: {e}"));
     let mut last = Error::new(abi::NOT_FOUND, format!("ftp: {host}: no address"));
     let addrs = (t.host.as_str(), t.port).to_socket_addrs().map_err(io)?;
     let mut conn = None;
     for a in addrs {
-        match Conn::connect_timeout(a, TIMEOUT) {
+        match Raw::connect_timeout(a, TIMEOUT) {
             Ok(c) => {
                 conn = Some(c);
                 break;
@@ -128,10 +136,9 @@ fn connect(t: &Target) -> Result<Conn> {
         timeouts(&s).map_err(FtpError::ConnectionError)?;
         Ok(s)
     });
-    c.login(&t.user, &t.pass).map_err(|e| match code(&e) {
-        Some(530) => Error::new(abi::AUTH, format!("ftp: {host}: login failed")),
-        _ => ferr(e, &host),
-    })?;
+    // The server's own words (a 530 is also "too many clients"); never the password.
+    c.login(&t.user, &t.pass)
+        .map_err(|e| ferr(e, &format!("{host}: login")))?;
     c.transfer_type(FileType::Binary)
         .map_err(|e| ferr(e, &host))?;
     Ok(c)
@@ -142,11 +149,78 @@ type Marks = fn() -> std::result::Result<config::Bookmarks, String>;
 /// Pooled connections idle longer than this are dropped unchecked (servers time out idle
 /// control connections; a dead one would cost a NOOP timeout).
 const IDLE_MAX: Duration = Duration::from_secs(60);
+/// Longest wait for a connection of this mount to come back when the server refuses another
+/// one (`421 too many connections` with many files at once).
+const WAIT_FREE: Duration = Duration::from_secs(300);
+
+/// A mount's connections: the idle ones and how many are handed out.
+#[derive(Default)]
+struct Pool {
+    idle: Vec<(Raw, Instant)>,
+    out: usize,
+}
+
+/// The pool and its signal: a connection came back or closed.
+#[derive(Default)]
+struct Shared {
+    pool: Mutex<Pool>,
+    back: Condvar,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, Pool> {
+        self.pool.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// A connection handed out by [`Ftp::take`]: counted as out until [`Ftp::put`] or drop.
+struct Conn {
+    raw: Option<Raw>,
+    shared: Arc<Shared>,
+}
+
+impl Deref for Conn {
+    type Target = Raw;
+    fn deref(&self) -> &Raw {
+        self.raw.as_ref().expect("a handed-out connection") // None only inside put
+    }
+}
+
+impl DerefMut for Conn {
+    fn deref_mut(&mut self) -> &mut Raw {
+        self.raw.as_mut().expect("a handed-out connection")
+    }
+}
+
+impl Conn {
+    /// Back to the pool (dropped once [`POOL`] are idle). Idle ones past [`IDLE_MAX`] go.
+    fn back(mut self) {
+        let raw = self.raw.take();
+        let mut p = self.shared.lock();
+        p.idle.retain(|(_, at)| at.elapsed() < IDLE_MAX);
+        if let Some(raw) = raw
+            && p.idle.len() < POOL
+        {
+            p.idle.push((raw, Instant::now()));
+        }
+        drop(p);
+        // self's drop counts it as back and wakes waiters.
+    }
+}
+
+/// Closed (or pooled by [`Conn::back`] first): no longer out; wakes [`Ftp::take`] waiters.
+impl Drop for Conn {
+    fn drop(&mut self) {
+        drop(self.raw.take()); // closes the connection outside the lock
+        self.shared.lock().out -= 1;
+        self.shared.back.notify_all();
+    }
+}
 
 pub struct Ftp {
     /// `None` = the `ftp://` top (bookmark list).
     target: Option<Target>,
-    idle: Mutex<Vec<(Conn, Instant)>>,
+    shared: Arc<Shared>,
     /// MLSD/MLST answered "not implemented" once: use LIST.
     no_mlsx: AtomicBool,
     /// Bookmark source (`ftp.toml`; injected by tests).
@@ -169,7 +243,7 @@ impl Ftp {
         };
         let mut fs = Self {
             target: None,
-            idle: Mutex::default(),
+            shared: Arc::default(),
             no_mlsx: AtomicBool::new(false),
             marks,
         };
@@ -180,7 +254,7 @@ impl Ftp {
         // Connect now: a wrong host/password fails the mount, not the first listing.
         let c = connect(&t)?;
         fs.target = Some(t);
-        fs.put(c);
+        fs.shared.lock().idle.push((c, Instant::now()));
         Ok(fs)
     }
 
@@ -193,29 +267,68 @@ impl Ftp {
         })
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<(Conn, Instant)>> {
-        self.idle.lock().unwrap_or_else(PoisonError::into_inner)
+    #[cfg(test)]
+    fn lock(&self) -> MutexGuard<'_, Pool> {
+        self.shared.lock()
     }
 
-    /// A recent idle connection that still answers, else a new one.
+    /// A recent idle connection that still answers, else a new one. When the server refuses
+    /// a new one while this mount has others out (a per-user / per-IP limit), waits for one
+    /// of them to come back (at most [`WAIT_FREE`]) instead of failing the file.
     fn take(&self) -> Result<Conn> {
         let t = self.target()?;
+        let deadline = Instant::now() + WAIT_FREE;
         loop {
-            let pooled = self.lock().pop();
-            let Some((mut c, since)) = pooled else {
-                return connect(t);
+            let pooled = {
+                let mut p = self.shared.lock();
+                p.idle.retain(|(_, at)| at.elapsed() < IDLE_MAX);
+                p.out += 1;
+                p.idle.pop()
             };
-            if since.elapsed() < IDLE_MAX && c.noop().is_ok() {
-                return Ok(c);
-            } // else stale or timed out by the server: drop it
+            let mut c = Conn {
+                raw: None,
+                shared: Arc::clone(&self.shared),
+            };
+            match pooled {
+                Some((raw, _)) => {
+                    if let Some(raw) = raw_ok(raw) {
+                        c.raw = Some(raw);
+                        return Ok(c);
+                    } // else timed out by the server: dropped (c's drop counts it back)
+                }
+                None => match connect(t) {
+                    Ok(raw) => {
+                        c.raw = Some(raw);
+                        return Ok(c);
+                    }
+                    Err(e) => {
+                        drop(c);
+                        let p = self.shared.lock();
+                        if !p.idle.is_empty() {
+                            continue; // one came back meanwhile
+                        }
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        // No address: waiting can't help. Not AUTH: servers refuse logins
+                        // over their client limit with 530 too (a wrong password fails with
+                        // none of ours out, or at the mount).
+                        let lasting = e.status == abi::NOT_FOUND;
+                        if lasting || p.out == 0 || left.is_zero() {
+                            return Err(e); // none of ours to wait for: a real refusal
+                        }
+                        let wait = |p: &mut Pool| p.idle.is_empty() && p.out > 0;
+                        drop(
+                            (self.shared.back)
+                                .wait_timeout_while(p, left, wait)
+                                .unwrap_or_else(PoisonError::into_inner),
+                        ); // then take it (or connect anew: past the deadline that fails)
+                    }
+                },
+            }
         }
     }
 
     fn put(&self, c: Conn) {
-        let mut idle = self.lock();
-        if idle.len() < POOL {
-            idle.push((c, Instant::now()));
-        }
+        c.back();
     }
 
     /// Run `f` on a pooled connection; keep it unless the error may have broken it.
@@ -286,7 +399,12 @@ impl Ftp {
                 )),
             };
         }
-        self.run(|c| {
+        self.run(|c| self.stat_on(c, path))
+    }
+
+    /// [`Self::stat`] of a server path on connection `c`.
+    fn stat_on(&self, c: &mut Conn, path: &str) -> Result<Item> {
+        {
             let p = abs(path);
             if !self.no_mlsx.load(Ordering::Relaxed) {
                 match c.mlst(Some(&p)) {
@@ -309,12 +427,21 @@ impl Ftp {
                     ..i
                 })
                 .ok_or_else(|| Error::new(abi::NOT_FOUND, format!("ftp: {p}: not found")))
-        })
+        }
     }
 
     /// Absent = `Ok(false)`; other errors pass through. `path` is relative.
     fn exists(&self, path: &str) -> Result<bool> {
-        match self.stat(path) {
+        self.run(|c| self.exists_on(c, path))
+    }
+
+    /// [`Self::exists`] on connection `c` (a finishing upload checks on its own one: with a
+    /// server connection limit, a second one may never come).
+    fn exists_on(&self, c: &mut Conn, path: &str) -> Result<bool> {
+        if path.is_empty() {
+            return Ok(true);
+        }
+        match self.stat_on(c, path) {
             Ok(_) => Ok(true),
             Err(e) if e.status == abi::NOT_FOUND => Ok(false),
             Err(e) => Err(e),
@@ -322,7 +449,11 @@ impl Ftp {
     }
 
     fn exists_err(&self, path: &str) -> Result<()> {
-        match self.exists(path)? {
+        self.run(|c| self.exists_err_on(c, path))
+    }
+
+    fn exists_err_on(&self, c: &mut Conn, path: &str) -> Result<()> {
+        match self.exists_on(c, path)? {
             true => Err(Error::new(
                 abi::EXISTS,
                 format!("ftp: {}: exists", abs(path)),
@@ -355,7 +486,8 @@ impl Ftp {
         let dl = Download {
             data: Some(data),
             path: p,
-            _conn: c,
+            conn: Some(c),
+            text,
         };
         Ok(match text && !cfg!(windows) {
             true => Box::new(Lf::new(dl)),
@@ -475,7 +607,10 @@ struct Download {
     data: Option<Transfer>,
     /// Absolute path (errors).
     path: String,
-    _conn: Conn,
+    /// Pooled again after a complete transfer (else closed with the download).
+    conn: Option<Conn>,
+    /// A text (`TYPE A`) transfer: back to binary before pooling.
+    text: bool,
 }
 
 impl Read for Download {
@@ -492,6 +627,12 @@ impl Read for Download {
         {
             d.finish()
                 .map_err(|e| std::io::Error::other(ferr(e, &self.path).msg))?;
+            // The next file reuses it instead of signing in again.
+            if let Some(mut c) = self.conn.take()
+                && (!self.text || c.transfer_type(FileType::Binary).is_ok())
+            {
+                c.back();
+            }
         }
         Ok(n)
     }
@@ -609,11 +750,12 @@ impl Writer {
         data.finish().map_err(|e| ferr(e, &dest))?;
         // RULES: check the target is absent right before every rename (not only at open).
         if !self.overwrite {
-            self.fs.exists_err(&self.dest)?;
+            self.fs.exists_err_on(&mut c, &self.dest)?;
         }
         // Unix servers replace on rename; others refuse an existing target.
         if let Err(e) = c.rename(&self.tmp, &dest) {
-            let replace = self.overwrite && code(&e).is_some() && self.fs.exists(&self.dest)?;
+            let replace =
+                self.overwrite && code(&e).is_some() && self.fs.exists_on(&mut c, &self.dest)?;
             if !replace {
                 return Err(ferr(e, &dest)); // Drop deletes the temp; dest untouched
             }
@@ -1015,6 +1157,100 @@ mod tests {
         assert_eq!(lf(&[b"a\r", b"\nb\r", b"c\r\n"]), b"a\nb\rc\n");
         assert_eq!(lf(&[b"x\r"]), b"x\r", "a lone CR at the end is kept");
         assert_eq!(lf(&[b"\r", b"\r\n"]), b"\r\n");
+    }
+
+    /// A copy job runs many files at once (plugin.toml `parallel_files`): each transfer gets
+    /// its own connection, and every one goes back to the pool (no sign-in per later file).
+    #[test]
+    fn parallel_transfers_work_and_all_their_connections_stay_pooled() {
+        const N: usize = 16;
+        let (_st, fs) = server(|_| {});
+        let go = std::sync::Barrier::new(N);
+        std::thread::scope(|s| {
+            for i in 0..N {
+                let (fs, go) = (&fs, &go);
+                s.spawn(move || {
+                    go.wait();
+                    let (p, data) = (format!("f{i}"), format!("data {i}"));
+                    put(fs, &p, data.as_bytes(), false).unwrap();
+                    assert_eq!(read(fs, &p, 0), data);
+                });
+            }
+        });
+        assert_eq!(names(&fs, "").len(), N);
+        // N connections in use at once all stay pooled (the old pool kept 4).
+        let held: Vec<Conn> = (0..N).map(|_| fs.take().unwrap()).collect();
+        held.into_iter().for_each(|c| fs.put(c));
+        assert_eq!(fs.lock().idle.len(), N);
+        assert_eq!(fs.lock().out, 0);
+    }
+
+    /// A server that allows 2 connections (421 past that) and 8 files at once: the refused
+    /// ones wait for a connection of the mount to come back instead of failing.
+    #[test]
+    fn refused_connections_wait_for_one_to_come_back() {
+        over_limit(false);
+    }
+
+    /// The same with a server that refuses over-limit logins with 530 at PASS (ProFTPD's
+    /// MaxClientsPerHost): AUTH status, but the files still wait and complete.
+    #[test]
+    fn logins_refused_over_the_client_limit_wait_too() {
+        over_limit(true);
+    }
+
+    fn over_limit(at_login: bool) {
+        const N: usize = 8;
+        let (srv, fs) = server(|s| {
+            s.max_conns = Some(2);
+            s.limit_at_login = at_login;
+        });
+        let go = std::sync::Barrier::new(N);
+        std::thread::scope(|s| {
+            for i in 0..N {
+                let (fs, go) = (&fs, &go);
+                s.spawn(move || {
+                    go.wait();
+                    let (p, data) = (format!("f{i}"), format!("data {i}"));
+                    put(fs, &p, data.as_bytes(), false).unwrap();
+                    assert_eq!(read(fs, &p, 0), data);
+                });
+            }
+        });
+        assert_eq!(names(&fs, "").len(), N);
+        assert!(srv.lock().unwrap().peak <= 2);
+        assert_eq!(fs.lock().out, 0);
+        // None of ours out and still refused: an error at once, no wait.
+        srv.lock().unwrap().max_conns = Some(0);
+        fs.lock().idle.clear();
+        let t = Instant::now();
+        let e = fs.take().err().unwrap();
+        assert!(t.elapsed() < Duration::from_secs(5));
+        match at_login {
+            false => assert_eq!(e.status, abi::IO),
+            true => {
+                assert_eq!(e.status, abi::AUTH);
+                assert!(e.msg.contains("maximum number of clients"), "{}", e.msg);
+            }
+        }
+    }
+
+    /// Idle connections older than IDLE_MAX are dropped when one comes back, not kept forever
+    /// under newer ones.
+    #[test]
+    fn stale_idle_connections_are_dropped() {
+        let (_st, fs) = server(|_| {});
+        let old = Instant::now().checked_sub(IDLE_MAX * 2).unwrap();
+        fs.lock().idle.iter_mut().for_each(|(_, at)| *at = old);
+        let c = Conn {
+            raw: Some(connect(fs.target().unwrap()).unwrap()),
+            shared: Arc::clone(&fs.shared),
+        };
+        fs.lock().out += 1;
+        fs.put(c);
+        let p = fs.lock();
+        assert_eq!((p.idle.len(), p.out), (1, 0));
+        assert!(p.idle[0].1.elapsed() < IDLE_MAX);
     }
 
     #[test]

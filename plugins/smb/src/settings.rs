@@ -5,8 +5,12 @@ use commander_plugin_abi::url;
 use std::time::Duration;
 
 pub const MIB: u64 = 1 << 20;
-/// Most bytes one file read holds at once (`parallel x chunk`).
+/// Most bytes the file reads of one copy job hold at once (`parallel x chunk` per file, times
+/// `parallel_files` files: each file gets its share).
 pub const MAX_BUFFER: u64 = 256 * MIB;
+/// plugin.toml `parallel_files` default (the host reads it to size the job; we read it to size
+/// each file's share of [`MAX_BUFFER`]).
+const PARALLEL_FILES: u64 = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Tuning {
@@ -60,8 +64,12 @@ impl Tuning {
         if let Some(n) = int("retries", 0, 20) {
             t.retries = n as u32;
         }
-        // Memory per file read is about parallel x chunk: at most MAX_BUFFER.
-        t.parallel = t.parallel.min((MAX_BUFFER / t.chunk).max(1) as usize);
+        // Memory per file read is about parallel x chunk; the job reads `parallel_files` files
+        // at once: all of them together at most MAX_BUFFER (at least one chunk per file).
+        let files = int("parallel_files", 1, 64).map_or(PARALLEL_FILES, |n| n as u64);
+        t.parallel = t
+            .parallel
+            .min((MAX_BUFFER / files / t.chunk).max(1) as usize);
         t
     }
 
@@ -84,6 +92,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn parallel_files_default_matches_the_manifest() {
+        let m: toml::Table = include_str!("../plugin.toml").parse().unwrap();
+        let items = m["settings"]["items"].as_array().unwrap();
+        let it = items
+            .iter()
+            .find(|i| i["key"].as_str() == Some("parallel_files"));
+        let def = it.unwrap()["default"].as_integer().unwrap();
+        assert_eq!(def as u64, PARALLEL_FILES);
+    }
+
+    #[test]
     fn parse_clamps_and_keeps_defaults() {
         assert_eq!(Tuning::parse("not toml ["), Tuning::default());
         let t = Tuning::parse(
@@ -98,7 +117,21 @@ mod tests {
 download_chunk_mib = 64
 ",
         );
-        assert_eq!(big.parallel, 4, "16 x 64 MiB lowered to 256 MiB");
+        assert_eq!(
+            big.parallel, 1,
+            "16 x 64 MiB x 8 files lowered to 1 chunk per file"
+        );
+        let one =
+            Tuning::parse("download_parallel = 16\ndownload_chunk_mib = 64\nparallel_files = 1\n");
+        assert_eq!(one.parallel, 4, "one file: 4 x 64 MiB = 256 MiB");
+        let many =
+            Tuning::parse("download_parallel = 16\ndownload_chunk_mib = 4\nparallel_files = 4\n");
+        assert_eq!(many.parallel, 16, "4 files x 16 x 4 MiB = 256 MiB");
+        assert_eq!(
+            Tuning::default().parallel,
+            Tuning::parse("").parallel,
+            "defaults fit"
+        );
         assert_eq!(Tuning::parse("retries = \"x\"\n").retries, 5);
         let d = Tuning::default();
         let s = |n| d.backoff(n).as_secs();

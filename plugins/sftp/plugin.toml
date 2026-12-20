@@ -1,6 +1,6 @@
 id = "sftp"
 name = "SFTP"
-version = "0.2.6"
+version = "0.2.7"
 abi = 1
 transport = "dylib"
 kinds = ["vfs"]
@@ -11,3 +11,19 @@ linux = "libcommander_sftp.so"
 macos = "libcommander_sftp.dylib"
 [vfs]
 scheme = "sftp"
+
+# Options > Plugins > Settings. A file of its own (bookmarks stay in sftp.toml). Read by the
+# host when a copy job starts.
+[settings]
+file = "sftp.transfer.toml"
+env = "COMMANDER_SFTP_TRANSFER_CONFIG"    # when set, the host (and the page) use that path
+
+[[settings.items]]
+key = "parallel_files"
+type = "int"
+group = "Transfers"
+label = "Files at once"
+min = 1
+max = 64
+default = 16
+help = "Files one copy job (F5 / F6 to or from SFTP) transfers at once over the one SSH connection (Commander 0.0.65+). Many small files go much faster with more: each file costs a few round trips (open, read, close). 1 = one after the other."

@@ -576,3 +576,53 @@ fn guest_paths() {
     assert_eq!(split_ds_path("[ds 1] a/b"), Some(("ds 1", "a/b")));
     assert_eq!(split_ds_path("nope"), None);
 }
+
+/// A copy job runs many files at once (plugin.toml `parallel_files`): uploads and downloads of
+/// datastore and guest files on one mount, all at the same time.
+#[test]
+fn parallel_files_on_one_mount() {
+    const N: usize = 8;
+    let (_f, fs) = open("lab");
+    let dirs = ["dc1/datastores/ds1/par", "dc1/vms/web/guest/tmp/par"];
+    dirs.iter().for_each(|d| fs.mkdir(d).unwrap());
+    let go = std::sync::Barrier::new(2 * N);
+    std::thread::scope(|s| {
+        for d in dirs {
+            for i in 0..N {
+                let (fs, go) = (&fs, &go);
+                s.spawn(move || {
+                    go.wait();
+                    let (p, data) = (format!("{d}/f{i}"), format!("file {i} of {d}"));
+                    put(fs, &p, data.as_bytes(), data.len() as u64, false).unwrap();
+                    assert_eq!(read_all(fs, &p, 0), data.as_bytes());
+                });
+            }
+        }
+    });
+    for d in dirs {
+        assert_eq!(names(&fs, d).len(), N, "{d}");
+    }
+}
+
+/// A session lost while many files are in flight: the parallel calls that see
+/// `NotAuthenticated` log in once between them and all carry on.
+#[test]
+fn parallel_calls_on_a_lost_session_log_in_once() {
+    const N: usize = 16;
+    let (f, fs) = open("lab");
+    let d = "dc1/datastores/ds1";
+    assert_eq!(names(&fs, d), ["web"]);
+    let logins = f.calls("Login");
+    *f.session.lock().unwrap() = None; // the server dropped the session
+    let go = std::sync::Barrier::new(N);
+    std::thread::scope(|s| {
+        for _ in 0..N {
+            let (fs, go) = (&fs, &go);
+            s.spawn(move || {
+                go.wait();
+                fs.stat(&format!("{d}/web/web.vmx")).unwrap();
+            });
+        }
+    });
+    assert_eq!(f.calls("Login"), logins + 1);
+}

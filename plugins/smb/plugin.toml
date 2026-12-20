@@ -1,6 +1,6 @@
 id = "smb"
 name = "SMB"
-version = "0.1.7"
+version = "0.1.8"
 abi = 1
 transport = "dylib"
 kinds = ["vfs"]
@@ -18,6 +18,16 @@ file = "smb.transfer.toml"
 env = "COMMANDER_SMB_TRANSFER_CONFIG"    # when set, the plugin (and the page) use that path
 
 [[settings.items]]
+key = "parallel_files"
+type = "int"
+group = "Transfers"
+label = "Files at once"
+min = 1
+max = 64
+default = 8
+help = "Files one copy job (F5 / F6 to or from this plugin) transfers at once (Commander 0.0.65+). Many small files go much faster with more (each file still opens one after the other; reads and writes overlap). Reads of all files share 256 MiB of buffers: with more files at once, each large file gets fewer parallel reads (below)."
+
+[[settings.items]]
 key = "download_parallel"
 type = "int"
 group = "Copy from SMB"
@@ -25,7 +35,7 @@ label = "Parallel reads per file"
 min = 1
 max = 16
 default = 4
-help = "Ranged READs at once per file read (F5, F3, quick view; the first read of a file fetches one chunk); 1 = one after the other. Memory per file is about parallel x chunk, lowered so that stays <= 256 MiB."
+help = "Ranged READs at once per file read (F5, F3, quick view; the first read of a file fetches one chunk); 1 = one after the other. Memory per file is about parallel x chunk, lowered so that times Files at once stays <= 256 MiB."
 
 [[settings.items]]
 key = "download_chunk_mib"

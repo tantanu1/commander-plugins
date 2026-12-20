@@ -1,7 +1,7 @@
 id = "onedrive"
 name = "OneDrive"
 description = "Your OneDrive (personal, work or school) as a drive: onedrive://<account>/path. Uses the OneDrive app's folders when it is installed."
-version = "0.1.2"
+version = "0.1.3"
 abi = 1
 transport = "dylib"
 kinds = ["vfs"]
@@ -36,3 +36,13 @@ group = "Microsoft sign-in"
 label = "Tenant"
 default = "common"
 help = "common = personal and work/school accounts; consumers = personal only; organizations = work/school only; or your tenant ID / domain."
+
+[[settings.items]]
+key = "parallel_files"
+type = "int"
+group = "Transfers"
+label = "Files at once"
+min = 1
+max = 64
+default = 4
+help = "Files one copy job (F5 / F6 to or from this plugin) transfers at once (Commander 0.0.65+). Many small files go much faster with more. Microsoft throttles busy accounts: the plugin then waits as told (Retry-After) and carries on."

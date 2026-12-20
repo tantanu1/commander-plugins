@@ -9,6 +9,14 @@ publish = false
 [lib]
 crate-type = ["cdylib"]
 
+[features]
+# The test SSH/SFTP server as a program (core/tests/plugin_sftp_bulk.rs, benchmarks).
+fake-server = []
+
+[[bin]]
+name = "sftp_fake_server"
+required-features = ["fake-server"]
+
 [dependencies]
 commander_plugin_abi = { path = "../abi", features = ["glue"] }
 # Pure-Rust SSH; ring = same crypto backend as the s3/ftp plugins (no aws-lc C build).

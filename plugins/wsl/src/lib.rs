@@ -430,6 +430,39 @@ mod tests {
         assert!(d.stat("sub").is_err());
     }
 
+    /// A copy job runs many files at once (plugin.toml `parallel_files`): writes and reads of
+    /// different files on one distro, all at the same time.
+    #[test]
+    fn parallel_files_on_one_distro() {
+        const N: usize = 16;
+        let t = tempfile::tempdir().unwrap();
+        let d = Distro(t.path().to_path_buf());
+        let go = std::sync::Barrier::new(N);
+        std::thread::scope(|s| {
+            for i in 0..N {
+                let (d, go) = (&d, &go);
+                s.spawn(move || {
+                    let c: SharedFlag = Arc::new(AtomicBool::new(false));
+                    let (p, data) = (format!("f{i}"), format!("data {i}"));
+                    go.wait();
+                    let mut w = d.writer(&p, false, None, &c).unwrap();
+                    w.write_all(data.as_bytes()).unwrap();
+                    w.finish().unwrap();
+                    let mut got = String::new();
+                    d.reader(&p, 0, &c)
+                        .unwrap()
+                        .read_to_string(&mut got)
+                        .unwrap();
+                    assert_eq!(got, data);
+                });
+            }
+        });
+        let c = AtomicBool::new(false);
+        let mut n = 0;
+        d.list("", &c, &mut |_| n += 1).unwrap();
+        assert_eq!(n, N, "no part files left");
+    }
+
     #[test]
     fn manifest_matches_ids() {
         let has = |l: String| {
@@ -440,6 +473,8 @@ mod tests {
         assert!(has(format!("id = \"{ID}\"")));
         assert!(has(format!("scheme = \"{SCHEME}\"")));
         assert!(has(format!("root = \"{SCHEME}://\"")));
+        // Copy jobs run this many files at once (read by Commander, plugin.toml [settings]).
+        assert!(has("key = \"parallel_files\"".into()));
     }
 
     /// Live: runs only where WSL has distros.

@@ -25,6 +25,13 @@ pub struct State {
     pub squat_link: bool,
     /// RETR sends only this many bytes, then fails the transfer (426).
     pub cut: Option<usize>,
+    /// Sessions at once; more are refused `421` (a per-user limit), or with `530` at PASS
+    /// when `limit_at_login` (ProFTPD's MaxClientsPerHost).
+    pub max_conns: Option<usize>,
+    pub limit_at_login: bool,
+    /// Sessions open now / most open at once.
+    pub open: usize,
+    pub peak: usize,
 }
 
 /// `TYPE A` on a Unix server: LF on disk, CRLF on the wire.
@@ -62,7 +69,24 @@ pub fn start(state: Shared) -> u16 {
         for s in l.incoming().flatten() {
             let st = Arc::clone(&state);
             std::thread::spawn(move || {
-                let _ = session(s, &st);
+                let full = {
+                    let mut g = st.lock().unwrap();
+                    let full = g.max_conns.is_some_and(|m| g.open >= m);
+                    if !full {
+                        g.open += 1;
+                        g.peak = g.peak.max(g.open);
+                    }
+                    full
+                };
+                let at_login = st.lock().unwrap().limit_at_login;
+                if full && !at_login {
+                    let _ = (&s).write_all(b"421 Too many connections\r\n");
+                    return;
+                }
+                let _ = session(s, &st, full);
+                if !full {
+                    st.lock().unwrap().open -= 1;
+                }
             });
         }
     });
@@ -136,7 +160,8 @@ fn accept(l: Option<TcpListener>) -> std::io::Result<TcpStream> {
     }
 }
 
-fn session(s: TcpStream, st: &Shared) -> std::io::Result<()> {
+/// `over`: past the client limit, refused at PASS.
+fn session(s: TcpStream, st: &Shared, over: bool) -> std::io::Result<()> {
     let mut out = s.try_clone()?;
     let mut rd = BufReader::new(s);
     let mut say = |m: &str| out.write_all(format!("{m}\r\n").as_bytes());
@@ -167,6 +192,10 @@ fn session(s: TcpStream, st: &Shared) -> std::io::Result<()> {
         let reply = match cmd {
             "USER" => "331 pass".into(),
             "PASS" if arg == "bad" => "530 Login incorrect".into(),
+            "PASS" if over => {
+                "530 Sorry, the maximum number of clients (2) from your host are already connected."
+                    .into()
+            }
             "PASS" => "230 in".into(),
             "TYPE" => {
                 ascii = arg.starts_with('A');

@@ -6,6 +6,8 @@
 mod config;
 #[cfg(test)]
 mod fake;
+#[cfg(test)]
+mod fake_server;
 mod fs;
 mod known_hosts;
 mod ssh;

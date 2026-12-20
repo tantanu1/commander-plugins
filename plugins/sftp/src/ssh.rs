@@ -22,14 +22,29 @@ use zeroize::Zeroizing;
 
 pub const TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The plugin's runtime (one IO thread; callers drive their own futures with `block_on`).
+/// Per SFTP request. A parallel copy queues up to `parallel_files` x [`READS`] reads; each waits
+/// for the ones before it, so on a slow link 30 s is too short. A dead connection is found by
+/// the keepalives ([`TIMEOUT`] apart, 3 missed) and TCP, not by this.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// READs in flight per downloaded file, 255 KiB each (4 MiB; russh-sftp's default). 8 measured
+/// the same on the bench; with `parallel_files` 16, at most 64 MiB is requested at once.
+const READS: usize = 16;
+
+/// The receive window: 16 MiB on the wire before the server waits for us (russh: 2 MiB, which
+/// capped downloads at 37 MiB/s at 20 ms RTT; 16 MiB: 68, with 4 threads 128; OpenSSH ~60).
+const WINDOW: u32 = 16 << 20;
+
+/// The plugin's runtime (callers drive their own futures with `block_on`). Several IO threads:
+/// the SSH session (crypto), the SFTP reply reader and the host's parallel copies' tasks run
+/// side by side (bench, 4 x 100 MiB at 20 ms RTT: 128 MiB/s with 4 threads, 97 with 1).
 pub fn rt() -> Result<&'static Runtime> {
     static RT: OnceLock<std::result::Result<Runtime, String>> = OnceLock::new();
     RT.get_or_init(|| {
         // The IO thread runs this library's code: never let an unload unmap it.
         commander_plugin_abi::glue::pin_module();
         tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
+            .worker_threads(4)
             .thread_name("sftp-io")
             .enable_all()
             .build()
@@ -412,6 +427,7 @@ pub fn connect(t: &Target, env: &Env) -> Result<Conn> {
     let mut cfg = client::Config {
         keepalive_interval: Some(TIMEOUT),
         nodelay: true,
+        window_size: WINDOW,
         ..client::Config::default()
     };
     if let Some(algos) = host_key_algos(&recorded) {
@@ -460,10 +476,14 @@ pub fn connect(t: &Target, env: &Env) -> Result<Conn> {
         ch.request_subsystem(true, "sftp")
             .await
             .map_err(|e| io(&e))?;
-        let sftp = SftpSession::new(ch.into_stream())
+        let scfg = russh_sftp::client::Config {
+            max_concurrent_reads: READS,
+            ..Default::default()
+        };
+        let sftp = SftpSession::new_with_config(ch.into_stream(), scfg)
             .await
             .map_err(|e| io(&e))?;
-        sftp.set_timeout(TIMEOUT.as_secs());
+        sftp.set_timeout(REQUEST_TIMEOUT.as_secs());
         Ok(Conn { sftp, ssh: Some(s) })
     };
     let rt = rt()?;

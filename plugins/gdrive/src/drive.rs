@@ -434,14 +434,16 @@ impl Session {
         Some(a.token.clone())
     }
 
-    /// Access token of `acct`; `stale` = the last one was refused (refresh now). A refresh
+    /// Access token of `acct`; `refused` = the token the last try sent and got a 401 for
+    /// (refresh, unless another request already did: then its new token). A refresh
     /// blocks other refreshes, not requests with a valid cached token.
-    fn token(&self, acct: &str, stale: bool) -> Result<String> {
-        if let Some(t) = self.cached(acct).filter(|_| !stale) {
+    fn token(&self, acct: &str, refused: Option<&str>) -> Result<String> {
+        let usable = |t: &String| refused != Some(t.as_str());
+        if let Some(t) = self.cached(acct).filter(usable) {
             return Ok(t);
         }
         let _r = lock(&self.refreshing);
-        if let Some(t) = self.cached(acct).filter(|_| !stale) {
+        if let Some(t) = self.cached(acct).filter(usable) {
             return Ok(t); // another thread just refreshed it
         }
         let expired = || {
@@ -525,15 +527,15 @@ impl Session {
     ) -> Result<Resp> {
         let what = format!("{method} {}", url.split('?').next().unwrap_or(url));
         let mut stale = false;
+        // The token a 401 refused (refreshed on the next try unless another request did).
+        let mut refused: Option<String> = None;
         for n in 0..TRIES {
             if cancelled() {
                 return Err(cancelled_err());
             }
             let mut h = headers.to_vec();
-            h.push((
-                "authorization",
-                format!("Bearer {}", self.token(acct, stale)?),
-            ));
+            let used = self.token(acct, refused.take().as_deref())?;
+            h.push(("authorization", format!("Bearer {used}")));
             let last = n + 1 == TRIES;
             let wait = |after: Option<u64>| Duration::from_secs(after.unwrap_or(1 << n).min(120));
             let after = match self.http.send(&Req {
@@ -545,6 +547,7 @@ impl Session {
                 Ok(r) if r.status < 400 => return Ok(r),
                 Ok(r) if r.status == 401 && !stale && !last => {
                     stale = true;
+                    refused = Some(used);
                     continue;
                 }
                 // creates name a generated id ([`GDrive::created`]): a retry can't duplicate

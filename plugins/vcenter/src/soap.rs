@@ -257,6 +257,13 @@ pub fn need_password(account: &str, wrong: bool) -> Error {
 
 type Resp = ureq::http::Response<ureq::Body>;
 
+/// A SOAP reply and the session cookie it set, if any.
+type Posted = (Option<Zeroizing<String>>, std::result::Result<X, Fault>);
+
+/// Idle connections kept (ureq's default: 3 per host): a copy job runs up to 64 files at once
+/// (plugin.toml `parallel_files`); with fewer kept, each later file would pay a new TLS handshake.
+pub const IDLE: usize = 64;
+
 pub struct Client {
     agent: ureq::Agent,
     /// `https://host:port`.
@@ -269,6 +276,8 @@ pub struct Client {
     /// ponytail: sessions are never logged out (they idle out server-side); a Drop calling
     /// SessionManager.Logout if ESXi's session cap bites.
     cookie: Mutex<Option<Zeroizing<String>>>,
+    /// Held while logging in: parallel calls that lost the session log in once.
+    relogin: Mutex<()>,
     sc: OnceLock<Sc>,
 }
 
@@ -289,6 +298,8 @@ impl Client {
             .build();
         let agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
+            .max_idle_connections(IDLE)
+            .max_idle_connections_per_host(IDLE)
             .timeout_connect(Some(Duration::from_secs(15)))
             .timeout_recv_response(Some(Duration::from_secs(300)))
             .tls_config(tls)
@@ -306,6 +317,7 @@ impl Client {
             pass,
             account,
             cookie: Mutex::default(),
+            relogin: Mutex::default(),
             sc: OnceLock::new(),
         })
     }
@@ -321,8 +333,16 @@ impl Client {
             .clone()
     }
 
-    /// One SOAP POST; `Ok(Err(fault))` = a SOAP fault.
+    /// One SOAP POST with the current session cookie; `Ok(Err(fault))` = a SOAP fault.
     fn post(&self, method: &str, inner: &str) -> Result<std::result::Result<X, Fault>> {
+        let (_, r) = self.post_as(method, inner, self.cookie().as_deref().map(String::as_str))?;
+        Ok(r)
+    }
+
+    /// One SOAP POST sending `cookie`; also returns a session cookie the server set. Only a
+    /// successful Login's cookie becomes ours: servers hand out fresh unauthenticated session
+    /// cookies on other calls (before the login, with a `NotAuthenticated` fault).
+    fn post_as(&self, method: &str, inner: &str, cookie: Option<&str>) -> Result<Posted> {
         let env = Zeroizing::new(format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?><soapenv:Envelope \
              xmlns:soapenv=\"http://schemas.xmlsoap.org/soap/envelope/\" \
@@ -335,22 +355,19 @@ impl Client {
             .post(format!("{}/sdk", self.origin))
             .header("content-type", "text/xml; charset=utf-8")
             .header("soapaction", SOAP_ACTION);
-        if let Some(c) = self.cookie() {
-            req = req.header("cookie", c.as_str());
+        if let Some(c) = cookie {
+            req = req.header("cookie", c);
         }
         let mut resp = req
             .send(env.as_bytes())
             .map_err(|e| self.transport(method, e))?;
-        if let Some(c) = resp
+        let set = resp
             .headers()
             .get_all("set-cookie")
             .iter()
             .filter_map(|v| v.to_str().ok())
             .find(|v| v.starts_with("vmware_soap_session="))
-        {
-            let c = c.split(';').next().unwrap_or("").to_owned();
-            *self.cookie.lock().unwrap_or_else(PoisonError::into_inner) = Some(Zeroizing::new(c));
-        }
+            .map(|c| Zeroizing::new(c.split(';').next().unwrap_or("").to_owned()));
         let code = resp.status().as_u16();
         let text = resp
             .body_mut()
@@ -359,8 +376,8 @@ impl Client {
             .read_to_string()
             .map_err(|e| self.transport(method, e))?;
         match parse_reply(&text) {
-            Ok(x) => Ok(Ok(x)),
-            Err(Ok(f)) => Ok(Err(f)),
+            Ok(x) => Ok((set, Ok(x))),
+            Err(Ok(f)) => Ok((set, Err(f))),
             Err(Err(why)) => Err(Error::new(
                 if code == 401 { abi::AUTH } else { abi::IO },
                 format!("vc: {method}: HTTP {code}: bad reply ({why})"),
@@ -401,33 +418,62 @@ impl Client {
         Ok(self.sc.get_or_init(|| sc))
     }
 
+    fn set_cookie(&self, c: Zeroizing<String>) {
+        *self.cookie.lock().unwrap_or_else(PoisonError::into_inner) = Some(c);
+    }
+
     /// Log in (a fresh session cookie); a refused password asks again.
     pub fn login(&self) -> Result<()> {
+        let _one = self.relogin.lock().unwrap_or_else(PoisonError::into_inner);
+        self.login_locked()
+    }
+
+    /// Log in again after a request sent with `failed` lost its session, unless another
+    /// thread already did meanwhile (the cookie changed): one Login for parallel calls.
+    fn renew(&self, failed: Option<&Zeroizing<String>>) -> Result<()> {
+        let _one = self.relogin.lock().unwrap_or_else(PoisonError::into_inner);
+        match self.cookie() {
+            Some(now) if Some(&now) != failed => Ok(()),
+            _ => self.login_locked(),
+        }
+    }
+
+    /// The Login call (with `relogin` held). The old cookie stays until the new one is
+    /// there: parallel calls never go out without one.
+    fn login_locked(&self) -> Result<()> {
         let sm = self.sc()?.session.clone();
-        *self.cookie.lock().unwrap_or_else(PoisonError::into_inner) = None;
         let body = Zeroizing::new(format!(
             "{}{}{}",
             sm.xml("_this"),
             el("userName", &self.user),
             el("password", &self.pass)
         ));
-        match self.post("Login", &body)? {
-            Ok(_) => Ok(()),
-            Err(f) if f.kind == "InvalidLogin" => Err(need_password(&self.account, true)),
-            Err(f) => Err(f.error("login")),
+        match self.post_as("Login", &body, None)? {
+            (Some(c), Ok(_)) => {
+                self.set_cookie(c);
+                Ok(())
+            }
+            (None, Ok(_)) => Ok(()), // no new cookie: the server kept the one we have
+            (_, Err(f)) if f.kind == "InvalidLogin" => Err(need_password(&self.account, true)),
+            (_, Err(f)) => Err(f.error("login")),
         }
     }
 
     /// One call; a lost session (`NotAuthenticated`) logs in again once. Returns the
     /// `<method>Response` element.
     pub fn call(&self, method: &str, inner: &str) -> Result<X> {
-        if self.cookie().is_none() {
-            self.login()?;
+        let mut used = self.cookie();
+        if used.is_none() {
+            self.renew(None)?;
+            used = self.cookie();
         }
-        match self.post(method, inner)? {
+        match self
+            .post_as(method, inner, used.as_deref().map(String::as_str))?
+            .1
+        {
             Ok(x) => Ok(x),
             Err(f) if f.kind == "NotAuthenticated" => {
-                self.login()?;
+                self.renew(used.as_ref())?;
                 self.post(method, inner)?.map_err(|f| f.error(method))
             }
             Err(f) => Err(f.error(method)),
@@ -571,7 +617,8 @@ impl Client {
     pub fn get(&self, url: &str, offset: u64) -> Result<Box<dyn Read + Send>> {
         for retry in [true, false] {
             let mut req = self.agent.get(url);
-            if let Some(c) = self.cookie_for(url) {
+            let used = self.cookie_for(url);
+            if let Some(c) = &used {
                 req = req.header("cookie", c.as_str());
             }
             if offset > 0 {
@@ -590,7 +637,7 @@ impl Client {
                 }
                 // A range at / past the end.
                 416 => return Ok(Box::new(std::io::empty())),
-                401 if retry => self.login()?,
+                401 if retry => self.renew(used.as_ref())?,
                 _ => return Err(self.http_error("download", code)),
             }
         }

@@ -695,6 +695,8 @@ mod tests {
         assert!(has(format!("id = \"{ID}\"")));
         assert!(has(format!("scheme = \"{SCHEME}\"")));
         assert!(has(format!("root = \"{SCHEME}://\"")));
+        // Copy jobs run this many files at once (read by Commander, plugin.toml [settings]).
+        assert!(has("key = \"parallel_files\"".into()));
     }
 
     /// Live: runs only with adb and a connected device (scratch dir under /sdcard).

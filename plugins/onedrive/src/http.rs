@@ -41,7 +41,11 @@ impl<F: Fn(&Req) -> io::Result<Resp> + Send + Sync> Transport for F {
 }
 
 /// The real one: ureq, rustls, no redirects followed (a download's 302 must drop the token).
-pub struct Ureq(ureq::Agent);
+pub struct Ureq(pub(crate) ureq::Agent);
+
+/// Idle connections kept (ureq's default: 3 per host): a copy job runs up to 64 files at once
+/// (plugin.toml `parallel_files`); with fewer kept, each later file would pay a new TLS handshake.
+pub const IDLE: usize = 64;
 
 impl Default for Ureq {
     fn default() -> Self {
@@ -49,6 +53,8 @@ impl Default for Ureq {
             ureq::Agent::config_builder()
                 .http_status_as_error(false)
                 .max_redirects(0)
+                .max_idle_connections(IDLE)
+                .max_idle_connections_per_host(IDLE)
                 .timeout_connect(Some(Duration::from_secs(15)))
                 .timeout_recv_response(Some(Duration::from_secs(120)))
                 .build()

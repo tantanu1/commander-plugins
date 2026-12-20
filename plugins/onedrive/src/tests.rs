@@ -1003,3 +1003,50 @@ fn desktop_client_folder_is_used_without_sign_in() {
     assert!(m.is_local_root(""));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// A copy job runs many files at once (plugin.toml `parallel_files`): each request goes out on
+/// its own; the cold access token is refreshed once for all of them, and so is a token the
+/// server then refuses (401 on every request); idle connections are kept for that many files.
+#[test]
+fn parallel_requests_share_one_token_refresh() {
+    const N: usize = 16;
+    assert_eq!(
+        crate::http::Ureq::default()
+            .0
+            .config()
+            .max_idle_connections_per_host(),
+        crate::http::IDLE
+    );
+    let revoked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let gone = Arc::clone(&revoked);
+    let f = fake("parallel", move |r| {
+        if gone.load(SeqCst) && r.h("authorization") == Some("Bearer at1") {
+            return resp(401, r#"{"error":{"code":"InvalidAuthenticationToken"}}"#);
+        }
+        let (_, rest) = r.url.split_once("root:/").unwrap();
+        let name = rest.split_once('?').unwrap().0;
+        let size = name.trim_start_matches('f');
+        resp(
+            200,
+            format!(r#"{{"name":"{name}","size":{size},"file":{{}}}}"#),
+        )
+    });
+    let round = || {
+        let go = std::sync::Barrier::new(N);
+        std::thread::scope(|s| {
+            for i in 0..N {
+                let (d, go) = (&f.d, &go);
+                s.spawn(move || {
+                    go.wait();
+                    let st = d.stat(&format!("me@example.com/f{i}")).unwrap();
+                    assert_eq!(st.size, i as u64);
+                });
+            }
+        });
+    };
+    round();
+    assert_eq!(f.refreshes.load(SeqCst), 1);
+    revoked.store(true, SeqCst);
+    round();
+    assert_eq!(f.refreshes.load(SeqCst), 2, "one refresh for all the 401s");
+}

@@ -1668,3 +1668,50 @@ fn stale_ids_are_dropped_and_signed_out_accounts_are_missing() {
         abi::NOT_FOUND
     );
 }
+
+/// A copy job reads many files at once (plugin.toml `parallel_files`): each read resolves and
+/// downloads its own file; the cold access token is refreshed once for all of them, and so is
+/// a token the server then refuses (401 on every request); idle connections are kept for that
+/// many files.
+#[test]
+fn parallel_reads_share_one_token_refresh() {
+    const N: usize = 16;
+    assert_eq!(
+        crate::http::Ureq::default()
+            .0
+            .config()
+            .max_idle_connections_per_host(),
+        crate::http::IDLE
+    );
+    let revoked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let gone = Arc::clone(&revoked);
+    let f = fake("parallel", move |r| match (r.method, r.file_id()) {
+        _ if gone.load(SeqCst) && r.h("authorization") == Some("Bearer at1") => resp(401, ""),
+        ("GET", None) => {
+            let q = r.q();
+            let (_, rest) = q.split_once("name = '").unwrap();
+            let name = rest.split_once('\'').unwrap().0;
+            files(&format!(r#"{{"id":"F{name}","name":"{name}","size":"6"}}"#))
+        }
+        ("GET", Some(id)) => resp(200, format!("data {}", &id[2..])),
+        x => panic!("{x:?}"),
+    });
+    let round = || {
+        let go = std::sync::Barrier::new(N);
+        std::thread::scope(|s| {
+            for i in 0..N {
+                let (d, go) = (&f.d, &go);
+                s.spawn(move || {
+                    go.wait();
+                    let got = read_all(d.reader(&p(&format!("My Drive/f{i}")), 0, None));
+                    assert_eq!(got, format!("data {i}"));
+                });
+            }
+        });
+    };
+    round();
+    assert_eq!(f.refreshes.load(SeqCst), 1);
+    revoked.store(true, SeqCst);
+    round();
+    assert_eq!(f.refreshes.load(SeqCst), 2, "one refresh for all the 401s");
+}

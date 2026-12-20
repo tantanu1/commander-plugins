@@ -276,6 +276,8 @@ mod tests {
         assert!(has(format!("id = \"{ID}\"")));
         assert!(has(format!("scheme = \"{SCHEME}\"")));
         assert!(has(format!("root = \"{SCHEME}://\"")));
+        // Copy jobs run this many files at once (read by Commander, plugin.toml [settings]).
+        assert!(has("key = \"parallel_files\"".into()));
     }
 
     /// Live: needs a running container named `cmdr-test` (busybox `alpine` is fine):

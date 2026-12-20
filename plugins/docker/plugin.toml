@@ -1,6 +1,6 @@
 id = "docker"
 name = "Docker containers"
-version = "0.1.4"
+version = "0.1.5"
 abi = 1
 transport = "dylib"
 kinds = ["vfs"]
@@ -16,3 +16,17 @@ dot_files_hidden = true
 [drive]
 label = "docker"
 root = "docker://"
+
+# Options > Plugins > Settings. Read by Commander (copy jobs), not by the plugin.
+[settings]
+file = "docker.toml"
+
+[[settings.items]]
+key = "parallel_files"
+type = "int"
+group = "Transfers"
+label = "Files at once"
+min = 1
+max = 64
+default = 8
+help = "Files one copy job (F5 / F6 to or from this plugin) transfers at once (Commander 0.0.65+). Each file op is one `docker exec`: many small files go much faster with more."

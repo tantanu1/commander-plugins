@@ -1,6 +1,6 @@
 id = "vcenter"
 name = "VMware vCenter"
-version = "0.1.2"
+version = "0.1.3"
 abi = 1
 transport = "dylib"
 kinds = ["vfs"]
@@ -14,3 +14,17 @@ scheme = "vc"
 [drive]
 label = "vc"
 root = "vc://"
+
+# Options > Plugins > Settings. Read by Commander (copy jobs), not by the plugin.
+[settings]
+file = "vcenter.toml"
+
+[[settings.items]]
+key = "parallel_files"
+type = "int"
+group = "Transfers"
+label = "Files at once"
+min = 1
+max = 64
+default = 4
+help = "Files one copy job (F5 / F6 to or from this plugin) transfers at once (Commander 0.0.65+). Many small files (datastore or guest files) go much faster with more; ESXi limits its own transfers, so keep it modest."

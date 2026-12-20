@@ -1,6 +1,6 @@
 id = "ftp"
 name = "FTP"
-version = "0.2.5"
+version = "0.2.6"
 abi = 1
 transport = "dylib"
 kinds = ["vfs"]
@@ -11,3 +11,17 @@ linux = "libcommander_ftp.so"
 macos = "libcommander_ftp.dylib"
 [vfs]
 scheme = "ftp"
+
+# Options > Plugins > Settings. Read by Commander (copy jobs), not by the plugin.
+[settings]
+file = "ftp.transfer.toml"
+
+[[settings.items]]
+key = "parallel_files"
+type = "int"
+group = "Transfers"
+label = "Files at once"
+min = 1
+max = 64
+default = 4
+help = "Files one copy job (F5 / F6 to or from this plugin) transfers at once (Commander 0.0.65+). Each file uses its own FTP connection: many small files go much faster with more. Servers that limit connections per user / IP refuse the extra ones (lower this then)."

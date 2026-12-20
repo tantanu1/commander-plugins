@@ -1,7 +1,7 @@
 id = "gdrive"
 name = "Google Drive"
 description = "Your Google Drive as a drive: gdrive://<account>/path. My Drive, Shared with me and shared drives; sign in with your Google account in the browser."
-version = "0.1.0"
+version = "0.1.1"
 abi = 1
 transport = "dylib"
 kinds = ["vfs"]
@@ -36,3 +36,13 @@ group = "Google sign-in"
 label = "OAuth client secret"
 default = ""
 help = "The client secret shown next to that client ID (Google requires it even for desktop apps)."
+
+[[settings.items]]
+key = "parallel_files"
+type = "int"
+group = "Transfers"
+label = "Files at once"
+min = 1
+max = 64
+default = 4
+help = "Files one copy job (F5 / F6 to or from this plugin) transfers at once (Commander 0.0.65+). Many small files go much faster with more. Google rate-limits busy accounts: the plugin then waits as told and carries on."

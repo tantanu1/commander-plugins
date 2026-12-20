@@ -252,14 +252,16 @@ impl OneDrive {
         Some(a.token.clone())
     }
 
-    /// Access token of `acct`; `stale` = the last one was refused (refresh now). A refresh
+    /// Access token of `acct`; `refused` = the token the last try sent and got a 401 for
+    /// (refresh, unless another request already did: then its new token). A refresh
     /// blocks other refreshes, not requests with a valid cached token.
-    fn token(&self, acct: &str, stale: bool) -> Result<String> {
-        if let Some(t) = self.cached(acct).filter(|_| !stale) {
+    fn token(&self, acct: &str, refused: Option<&str>) -> Result<String> {
+        let usable = |t: &String| refused != Some(t.as_str());
+        if let Some(t) = self.cached(acct).filter(usable) {
             return Ok(t);
         }
         let _r = lock(&self.refreshing);
-        if let Some(t) = self.cached(acct).filter(|_| !stale) {
+        if let Some(t) = self.cached(acct).filter(usable) {
             return Ok(t); // another thread just refreshed it
         }
         let expired = || {
@@ -328,13 +330,18 @@ impl OneDrive {
             None => format!("{method} upload session"),
         };
         let mut stale = false;
+        // The token a 401 refused (refreshed on the next try unless another request did).
+        let mut refused: Option<String> = None;
+        let mut tried: Option<String> = None;
         for n in 0..TRIES {
             if cancelled() {
                 return Err(err(abi::CANCELLED, "onedrive: cancelled"));
             }
             let mut h = headers.to_vec();
             if let Some(a) = acct {
-                h.push(("authorization", format!("Bearer {}", self.token(a, stale)?)));
+                let used = self.token(a, refused.take().as_deref())?;
+                h.push(("authorization", format!("Bearer {used}")));
+                tried = Some(used);
             }
             let last = n + 1 == TRIES;
             let wait = |after: Option<u64>| Duration::from_secs(after.unwrap_or(1 << n).min(120));
@@ -345,7 +352,10 @@ impl OneDrive {
                 body,
             }) {
                 Ok(r) if r.status < 400 => return Ok(r),
-                Ok(r) if r.status == 401 && acct.is_some() && !stale && !last => stale = true,
+                Ok(r) if r.status == 401 && acct.is_some() && !stale && !last => {
+                    stale = true;
+                    refused = tried.take();
+                }
                 // ponytail: non-idempotent calls (mkdir, createUploadSession, fail-PUT, chunks)
                 // are retried too: if the lost answer was a success, the retry reports EXISTS
                 // (409) / 416. Rare; upgrade: re-read the session's nextExpectedRanges.

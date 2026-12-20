@@ -804,6 +804,27 @@ mod tests {
         s.lock().unwrap().paths()
     }
 
+    /// A copy job runs many files at once (plugin.toml `parallel_files`): uploads and chunked
+    /// parallel reads of different files on one mount, all at the same time.
+    #[test]
+    fn parallel_files_on_one_mount() {
+        const N: usize = 16;
+        let (st, fs) = server("smb://a", marks);
+        let go = std::sync::Barrier::new(N);
+        std::thread::scope(|s| {
+            for i in 0..N {
+                let (fs, go) = (&fs, &go);
+                s.spawn(move || {
+                    let (p, d) = (format!("f{i}"), data(2500 + i));
+                    go.wait();
+                    put(fs, &p, &d, false).unwrap();
+                    assert_eq!(read_all(fs, &p, 0).unwrap(), d);
+                });
+            }
+        });
+        assert_eq!(files(&st).len(), N);
+    }
+
     #[test]
     fn bookmark_top() {
         let fs = Smb::open_with("smb://", marks, &|_| unreachable!()).unwrap();

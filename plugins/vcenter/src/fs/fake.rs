@@ -15,6 +15,10 @@ pub struct Fake {
     n: AtomicU64,
     /// The next authenticated call fails `NotAuthenticated` (a lost session).
     pub expire: AtomicBool,
+    /// The cookie of the live session (`None` = none: every call fails `NotAuthenticated`
+    /// until a Login, which starts a new one).
+    pub session: Mutex<Option<String>>,
+    logins: AtomicU64,
     /// SOAP methods called.
     pub log: Mutex<Vec<String>>,
 }
@@ -88,6 +92,8 @@ impl Fake {
             tasks: Mutex::default(),
             n: AtomicU64::new(1),
             expire: AtomicBool::new(false),
+            session: Mutex::default(),
+            logins: AtomicU64::new(0),
             log: Mutex::default(),
         });
         for d in ["ds1/web", "guest/tmp", "guest/etc"] {
@@ -234,6 +240,16 @@ impl Fake {
         )
     }
 
+    /// A fresh unauthenticated session cookie (real servers set one on calls without a valid
+    /// session).
+    fn anon(&self) -> (String, String) {
+        let k = self.n.fetch_add(1, Ordering::Relaxed);
+        (
+            "Set-Cookie".to_owned(),
+            format!("vmware_soap_session=\"anon{k}\"; Path=/; HttpOnly"),
+        )
+    }
+
     fn soap(&self, req: &str, cookie: Option<String>) -> Reply {
         let doc = roxmltree::Document::parse(req).unwrap();
         let call = doc
@@ -253,7 +269,8 @@ impl Fake {
         match m.as_str() {
             "RetrieveServiceContent" => {
                 let mo = |k: &str, ty: &str, v: &str| format!("<{k} type=\"{ty}\">{v}</{k}>");
-                return ok(
+                let live = cookie.is_some() && cookie == *self.session.lock().unwrap();
+                let (code, _, body) = ok(
                     &m,
                     &format!(
                         "<returnval>{}{}{}{}{}{}{}</returnval>",
@@ -278,14 +295,19 @@ impl Fake {
                         ),
                     ),
                 );
+                return (code, if live { vec![] } else { vec![self.anon()] }, body);
             }
             "Login" => {
                 return match t("password").as_str() {
                     "pw" => {
-                        let (code, _, body) = ok(&m, "<returnval><key>s1</key></returnval>");
+                        let k = self.logins.fetch_add(1, Ordering::Relaxed) + 1;
+                        let (code, _, body) =
+                            ok(&m, &format!("<returnval><key>s{k}</key></returnval>"));
+                        let cookie = format!("vmware_soap_session=\"s{k}\"");
+                        *self.session.lock().unwrap() = Some(cookie.clone());
                         let c = (
                             "Set-Cookie".to_owned(),
-                            "vmware_soap_session=\"s1\"; Path=/; HttpOnly".to_owned(),
+                            format!("{cookie}; Path=/; HttpOnly"),
                         );
                         (code, vec![c], body)
                     }
@@ -297,10 +319,12 @@ impl Fake {
             }
             _ => {}
         }
-        if cookie.as_deref() != Some("vmware_soap_session=\"s1\"")
+        if cookie.is_none()
+            || cookie != *self.session.lock().unwrap()
             || self.expire.swap(false, Ordering::Relaxed)
         {
-            return fault("NotAuthenticated", "The session is not authenticated.");
+            let (code, _, body) = fault("NotAuthenticated", "The session is not authenticated.");
+            return (code, vec![self.anon()], body);
         }
         let guest_ok = t("password") == "gpw";
         if (m.ends_with("InGuest") || m.starts_with("InitiateFileTransfer")) && !guest_ok {
