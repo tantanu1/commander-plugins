@@ -4,6 +4,29 @@ User-facing changes per release. The release workflows copy the `## vX.Y.Z` sect
 GitHub release notes (app: the whole section; plugins: its `### Plugins` part) and refuse to
 publish a tag that has no section here. Add the section in the version-bump commit.
 
+## v0.0.67
+
+### App
+- Folder sizes (Space, Alt+Shift+Enter, Calculate Occupied Space) no longer get stuck: a folder
+  whose size could not be read (for example on a hung SFTP connection) used to hold up every
+  later size request in that panel, even of local folders, and Esc did not help.
+- A copy that skips or fails thousands of files no longer fills the screen with their names:
+  Details shows the first five and "and N more", with the full list in a section you can open
+  and scroll. The operation log still records every file.
+- macOS: drag files from a panel to other apps (Chrome upload areas, Finder, Mail). A drag
+  copies; hold Shift to move.
+
+### Plugins
+- sftp 0.2.7: copies are much faster. Many files are copied at once (16 by default: Options >
+  Plugins > sftp > Settings > Files at once) and large files stream faster. In a test against
+  a local SSH server with a 20 ms delay, 1500 small files downloaded in 7.7 s (before: 111 s;
+  OpenSSH sftp: 145 s) and 4 x 100 MB in 2.2 s (before: 10.4 s).
+- ftp 0.2.6, ftps 0.2.5, smb 0.1.8, onedrive 0.1.3, gdrive 0.1.1, docker 0.1.5, adb 0.1.4,
+  wsl 0.1.4, vcenter 0.1.3: copy several files at once (new "Files at once" setting in each
+  plugin's Settings). FTP reuses signed-in connections instead of signing in for every file,
+  and when the server limits connections, files wait for a free one instead of failing.
+  vCenter signs in again only once when its session expires during a copy.
+
 ## v0.0.66
 
 ### App
