@@ -4,6 +4,18 @@ User-facing changes per release. The release workflows copy the `## vX.Y.Z` sect
 GitHub release notes (app: the whole section; plugins: its `### Plugins` part) and refuse to
 publish a tag that has no section here. Add the section in the version-bump commit.
 
+## v0.0.70
+
+### App
+- macOS: in-app update. Help › Check for updates › Update now downloads the notarized dmg, checks it against the signed update.json, then checks the copy that will run (Developer ID of the same team, Gatekeeper, bundle id, newer version), swaps it in atomically and restarts. Runs only from a signed Commander.app in a writable folder; otherwise it offers the download.
+- Signed updates: update.json is now signed with the release key, so Update now works on Windows and Linux too (first time).
+- SFTP: connections can be saved without a password; Commander asks for it on connect and keeps it only in memory.
+- Plugin rename/move can be cancelled (Esc / queue Cancel) and the app exits promptly during one; connections close off the UI thread.
+
+### Plugins
+- s3 0.4.8 / gcs 0.1.1: moving or renaming a folder copies server-side in parallel (Files at once setting) and deletes in batches, like `aws s3 mv` (2000 objects: 25 s → 1 s), and can be cancelled. A failed or cancelled move now leaves a partial move (as the aws cli does); the error lists how many objects moved and which were not. A copy is never counted done unless S3 confirmed it. Objects over 5 GiB move with multipart copy and keep their metadata.
+- sftp 0.2.9: connect without a saved password (password / keyboard-interactive prompt).
+
 ## v0.0.69
 
 ### App
