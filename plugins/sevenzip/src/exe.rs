@@ -175,16 +175,30 @@ fn installed() -> Vec<PathBuf> {
     Vec::new()
 }
 
-/// `7zz` (official) then `7z` (p7zip) in absolute PATH dirs only (a relative entry could
-/// pick up a planted binary from the current dir).
+/// Homebrew (arm / Intel) and MacPorts dirs, tried after PATH (a Finder-launched app has a
+/// minimal PATH).
+#[cfg(not(windows))]
+const UNIX_DIRS: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"];
+
+/// Windows: `7z.exe`, `7zz.exe`. Elsewhere `7zz` (official), `7z`, `7za` (p7zip; no rar/iso):
+/// each name anywhere beats the next name; PATH beats the fixed dirs within a name. Absolute
+/// PATH dirs only (a relative entry could pick up a planted binary from the current dir).
 fn on_path() -> Vec<PathBuf> {
     let names: &[&str] = match cfg!(windows) {
         true => &["7z.exe", "7zz.exe"],
-        false => &["7zz", "7z"],
+        false => &["7zz", "7z", "7za"],
     };
-    let dirs: Vec<PathBuf> = std::env::var_os("PATH")
+    #[cfg_attr(windows, allow(unused_mut))]
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).collect())
         .unwrap_or_default();
+    #[cfg(not(windows))]
+    dirs.extend(UNIX_DIRS.iter().map(PathBuf::from));
+    name_major(names, &dirs)
+}
+
+/// `dir/name` for every name (outer) and dir (inner), absolute ones only.
+fn name_major(names: &[&str], dirs: &[PathBuf]) -> Vec<PathBuf> {
     names
         .iter()
         .flat_map(|n| dirs.iter().map(move |d| d.join(n)))
@@ -392,6 +406,27 @@ mod tests {
         };
         assert!(failure(&killed, false).msg.contains("killed"));
         assert!(ok(&done(1, ""), true) && !ok(&done(1, ""), false) && ok(&done(0, ""), false));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn names_rank_before_dirs() {
+        let dirs = ["/usr/bin", "/opt/homebrew/bin"].map(PathBuf::from);
+        let v = name_major(&["7zz", "7z", "7za"], &dirs);
+        let at = |p: &str| v.iter().position(|c| c == Path::new(p)).unwrap();
+        assert!(
+            at("/opt/homebrew/bin/7zz") < at("/usr/bin/7z"),
+            "7zz anywhere first"
+        );
+        assert!(at("/usr/bin/7z") < at("/usr/bin/7za"));
+        assert!(at("/opt/homebrew/bin/7z") < at("/usr/bin/7za"), "7za last");
+        assert!(
+            at("/usr/bin/7zz") < at("/opt/homebrew/bin/7zz"),
+            "PATH dir first"
+        );
+        for want in ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"] {
+            assert!(UNIX_DIRS.contains(&want));
+        }
     }
 
     #[test]

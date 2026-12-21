@@ -583,6 +583,7 @@ mod tests {
             }
         });
         let cfg = Config {
+            flavor: crate::config::Flavor::S3,
             creds: Creds {
                 access_key: "a".into(),
                 secret_key: "s".into(),

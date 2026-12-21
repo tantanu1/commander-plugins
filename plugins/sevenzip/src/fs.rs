@@ -91,7 +91,7 @@ impl SevenZip {
         let exe = exe::find().ok_or_else(|| {
             Error::new(
                 UNSUPPORTED,
-                "7-Zip not found: install it (Windows: 7-zip.org; Linux/macOS: 7zz or 7z on PATH)",
+                "7-Zip not found: install it (Windows: 7-zip.org; macOS: `brew install sevenzip`; Linux: 7zz, 7z or 7za on PATH)",
             )
         })?;
         Self::with_engine(config, Arc::new(exe::Process(exe.to_path_buf())))

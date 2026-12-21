@@ -89,10 +89,11 @@ impl<'a> Req<'a> {
         self
     }
 
-    fn what(&self) -> String {
+    /// `scheme`: the mount's (`s3` / `gs`), the error text's prefix.
+    fn what(&self, scheme: &str) -> String {
         match self.bucket {
-            Some(b) => format!("s3: {} {b}/{}", self.method, self.key),
-            None => format!("s3: {} (bucket list)", self.method),
+            Some(b) => format!("{scheme}: {} {b}/{}", self.method, self.key),
+            None => format!("{scheme}: {} (bucket list)", self.method),
         }
     }
 }
@@ -162,7 +163,8 @@ impl Client {
     /// The settings for a request / transfer starting now (Options > Plugins edits apply to
     /// the next one; `s3.toml` is re-parsed only when its mtime / size changed).
     pub fn tuning(&self) -> Tuning {
-        self.tuning.unwrap_or_else(|| self.cache.get())
+        self.tuning
+            .unwrap_or_else(|| self.cache.get(self.cfg.flavor))
     }
 
     fn regions(&self) -> std::sync::MutexGuard<'_, HashMap<String, String>> {
@@ -277,7 +279,12 @@ impl Client {
         let max = if r.retry { t.retries } else { 0 };
         let mut retries = 0u32;
         let mut redirected = false;
-        let cancelled = || Error::new(abi::CANCELLED, format!("{}: cancelled", r.what()));
+        let cancelled = || {
+            Error::new(
+                abi::CANCELLED,
+                format!("{}: cancelled", r.what(self.cfg.flavor.scheme())),
+            )
+        };
         loop {
             if r.stopped() {
                 return Err(cancelled());
@@ -312,7 +319,10 @@ impl Client {
                                 | ureq::Error::HostNotFound
                         ) =>
                 {
-                    return Err(Error::new(abi::IO, format!("{}: {e}", r.what())));
+                    return Err(Error::new(
+                        abi::IO,
+                        format!("{}: {e}", r.what(self.cfg.flavor.scheme())),
+                    ));
                 }
                 Err(_) => {}
             }
@@ -330,14 +340,18 @@ impl Client {
     /// `send` + the body as text; a 200 carrying `<Error>` (CopyObject/Complete) is an error.
     pub fn send_text(&self, r: &Req) -> Result<String> {
         let mut resp = self.send(r)?;
-        let text = resp
-            .body_mut()
-            .read_to_string()
-            .map_err(|e| Error::new(abi::IO, format!("{}: {e}", r.what())))?;
+        let text = resp.body_mut().read_to_string().map_err(|e| {
+            Error::new(
+                abi::IO,
+                format!("{}: {e}", r.what(self.cfg.flavor.scheme())),
+            )
+        })?;
         match crate::xml::error(&text) {
-            Some((code, msg)) => {
-                Err(self.error(200, &code, format!("{}: {code}: {msg}", r.what())))
-            }
+            Some((code, msg)) => Err(self.error(
+                200,
+                &code,
+                format!("{}: {code}: {msg}", r.what(self.cfg.flavor.scheme())),
+            )),
             None => Ok(text),
         }
     }
@@ -368,7 +382,11 @@ impl Client {
         if code == "RequestTimeTooSkewed" {
             detail.push_str(" - check the system clock");
         }
-        self.error(http, &code, format!("{}: {detail}", r.what()))
+        self.error(
+            http,
+            &code,
+            format!("{}: {detail}", r.what(self.cfg.flavor.scheme())),
+        )
     }
 }
 
@@ -447,6 +465,7 @@ mod tests {
 
     fn client_with(endpoint: Option<&str>, path_style: bool, t: Tuning) -> Client {
         let cfg = Config {
+            flavor: crate::config::Flavor::S3,
             creds: Creds {
                 access_key: "a".into(),
                 secret_key: "s".into(),
@@ -598,6 +617,18 @@ mod tests {
         assert_eq!(
             (e.status, e.msg.as_str(), e.http),
             (abi::DENIED, "denied", 403)
+        );
+    }
+    #[test]
+    fn error_text_names_the_mount_scheme() {
+        let r = Req::new("GET", Some("b"), "k");
+        assert_eq!(
+            (r.what("gs"), r.what("s3")),
+            ("gs: GET b/k".into(), "s3: GET b/k".into())
+        );
+        assert_eq!(
+            Req::new("GET", None, "").what("gs"),
+            "gs: GET (bucket list)"
         );
     }
 }

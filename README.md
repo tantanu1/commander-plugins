@@ -47,6 +47,7 @@ Each plugin's user doc (setup, usage, config keys, limitations) is linked in the
 | Plugin | What it does | Source | Doc |
 |---|---|---|---|
 | S3 | Amazon S3 and S3-compatible storage (MinIO, R2, ...) as `s3://` | [plugins/s3](plugins/s3) | [doc](docs/plugins/s3.md) |
+| Google Cloud Storage | GCS buckets as `gs://` with an HMAC key; uses the s3 plugin's library | [plugins/gcs](plugins/gcs) | [doc](docs/plugins/gcs.md) |
 | FTP | FTP client: browse and copy files on FTP servers like a local folder | [plugins/ftp](plugins/ftp) | [doc](docs/plugins/ftp.md) |
 | FTPS | FTP over explicit TLS (`ftps://`); uses the ftp plugin's library | [plugins/ftps](plugins/ftps) | [doc](docs/plugins/ftps.md) |
 | SFTP | SFTP (SSH) client with key, agent and known_hosts checks | [plugins/sftp](plugins/sftp) | [doc](docs/plugins/sftp.md) |

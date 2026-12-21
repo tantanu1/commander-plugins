@@ -1,7 +1,7 @@
 id = "vault"
 name = "Vault"
 description = "Encrypted vaults: folders browsed as vault://<name>, unlocked with a passphrase (and this PC's TPM)"
-version = "0.1.1"
+version = "0.1.2"
 abi = 1
 transport = "dylib"
 kinds = ["vfs", "commands"]

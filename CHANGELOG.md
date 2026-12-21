@@ -4,6 +4,33 @@ User-facing changes per release. The release workflows copy the `## vX.Y.Z` sect
 GitHub release notes (app: the whole section; plugins: its `### Plugins` part) and refuse to
 publish a tag that has no section here. Add the section in the version-bump commit.
 
+## v0.0.68
+
+### App
+macOS release: Commander now behaves like a Mac app.
+- Launching from Finder or the Dock finds Homebrew tools (docker, adb, 7zz, the F9 terminal):
+  the PATH from /etc/paths and Homebrew is added at startup.
+- Copies keep Finder metadata: tags, comments, quarantine, resource forks, permissions (ACLs)
+  and the creation date. Copies on the same APFS disk are instant (clones). Locked files and
+  files with access rules still copy and replace correctly.
+- Delete (F8) moves to the Trash through macOS itself, without the Finder permission prompt,
+  and Ctrl+Z puts items back from the Trash.
+- Copy and paste files with Finder (Cmd+C / Cmd+V, and Cut).
+- Drops from Finder land on the panel and row under the pointer, on Retina screens and with
+  several monitors.
+- Mac menu bar: About, Settings (Cmd+,), Check for Updates, Hide, Quit, Window menu. Quit from
+  the menu or the Dock asks about unsaved work like the close button, and brings a hidden or
+  minimized window back first.
+- Open folders in Commander from Finder (Open With) or by dropping them on the Dock icon.
+- Mac shortcuts: Cmd+, Settings, Cmd+Backspace Delete, Cmd+Shift+. show hidden files,
+  Cmd+Shift+G go to folder, Cmd+[ / Cmd+] back and forward.
+- Enter on an app (.app) launches it; Cmd+PgDn or Show Package Contents browses inside.
+  Finder aliases open their target.
+- Real Finder file icons (folders on network drives use a generic icon so a slow share never
+  stalls the panel).
+- Files macOS marks hidden (like ~/Library) follow the show-hidden setting. The Attributes
+  dialog can set Hidden and Locked, and deleting or renaming a locked file says how to unlock it.
+
 ## v0.0.67
 
 ### App

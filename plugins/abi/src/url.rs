@@ -90,9 +90,31 @@ pub fn parse_authority(auth: &str, scheme: &str, no_password: &str) -> Result<Au
     })
 }
 
-/// `$<env>`, else `<file>` next to Commander's config.toml
-/// (keep in sync with `commander_core::config::config_path`; plugins can't depend on core)
-/// (`%APPDATA%\commander`, `$XDG_CONFIG_HOME/commander`, `~/.config/commander`).
+/// Config folder base (the parent of `commander/`) per OS. Keep in sync with
+/// `commander_core::config::config_base` (plugins can't depend on core): `%APPDATA%` on
+/// Windows; `$XDG_CONFIG_HOME` or `~/.config` on Linux; macOS `~/Library/Application Support`
+/// unless the old `commander` folder under `$XDG_CONFIG_HOME` (only if set) or `~/.config`
+/// exists (never split settings; `$XDG_CONFIG_HOME` is otherwise ignored on macOS).
+pub fn config_base(
+    os: &str,
+    appdata: Option<PathBuf>,
+    xdg: Option<PathBuf>,
+    home: Option<PathBuf>,
+    exists: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    if os == "windows" {
+        return appdata;
+    }
+    let xdg = xdg.filter(|p| !p.as_os_str().is_empty());
+    let dot_config = xdg.or_else(|| home.as_ref().map(|h| h.join(".config")));
+    if os == "macos" {
+        let old = dot_config.filter(|b| exists(&b.join("commander")));
+        return old.or_else(|| home.map(|h| h.join("Library").join("Application Support")));
+    }
+    dot_config
+}
+
+/// `$<env>`, else `<file>` next to Commander's config.toml (see [`config_base`]).
 pub fn config_file(env: &str, file: &str) -> Option<PathBuf> {
     let var = |k: &str| {
         std::env::var_os(k)
@@ -102,11 +124,18 @@ pub fn config_file(env: &str, file: &str) -> Option<PathBuf> {
     if let Some(p) = var(env) {
         return Some(p);
     }
-    let base = match cfg!(windows) {
-        true => var("APPDATA"),
-        false => var("XDG_CONFIG_HOME").or_else(|| var("HOME").map(|h| h.join(".config"))),
-    };
-    base.map(|b| b.join("commander").join(file))
+    // Once per process, like the host: the dir must not flip mid-session.
+    static BASE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    let base = BASE.get_or_init(|| {
+        config_base(
+            std::env::consts::OS,
+            var("APPDATA"),
+            var("XDG_CONFIG_HOME"),
+            var("HOME"),
+            |p| p.is_dir(),
+        )
+    });
+    base.as_ref().map(|b| b.join("commander").join(file))
 }
 
 /// File text; a missing file = `None`.
@@ -121,6 +150,31 @@ pub fn read_optional(p: &Path) -> Result<Option<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_base_per_os() {
+        let p = |s: &str| Some(PathBuf::from(s));
+        let none = |_: &Path| false;
+        assert_eq!(config_base("windows", p("A"), p("X"), p("H"), none), p("A"));
+        assert_eq!(config_base("windows", None, None, p("H"), none), None);
+        assert_eq!(config_base("linux", None, p("X"), p("H"), none), p("X"));
+        assert_eq!(
+            config_base("linux", None, p(""), p("H"), none),
+            p("H").map(|h| h.join(".config"))
+        );
+        assert_eq!(config_base("linux", None, None, None, none), None);
+        let new = p("H").map(|h| h.join("Library").join("Application Support"));
+        assert_eq!(config_base("macos", None, None, p("H"), none), new);
+        let old_dir = PathBuf::from("H").join(".config").join("commander");
+        let old = |d: &Path| d == old_dir;
+        assert_eq!(
+            config_base("macos", None, None, p("H"), old),
+            p("H").map(|h| h.join(".config"))
+        );
+        let xdg_old = |d: &Path| d == Path::new("X").join("commander");
+        assert_eq!(config_base("macos", None, p("X"), p("H"), xdg_old), p("X"));
+        assert_eq!(config_base("macos", None, None, None, none), None);
+    }
 
     fn a(s: &str) -> Authority {
         parse_authority(s, "x", "NOPW").unwrap()

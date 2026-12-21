@@ -1,5 +1,6 @@
 //! Transfer / connection tuning from `s3.toml` (Options > Plugins > s3 Settings edits it via
 //! plugin.toml `[settings]`). Read at use time: a changed file applies to the next request.
+use crate::config::Flavor;
 use commander_plugin_abi as abi;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
@@ -156,11 +157,6 @@ impl Tuning {
     }
 }
 
-/// `$COMMANDER_S3_CONFIG`, else `s3.toml` next to Commander's config.toml.
-fn path() -> Option<PathBuf> {
-    abi::url::config_file("COMMANDER_S3_CONFIG", "s3.toml")
-}
-
 /// What identifies one version of the file: path, mtime, size (`None` = no file).
 type Stamp = (PathBuf, Option<(SystemTime, u64)>);
 
@@ -170,8 +166,11 @@ type Stamp = (PathBuf, Option<(SystemTime, u64)>);
 pub struct Cache(Mutex<Option<(Stamp, Tuning)>>);
 
 impl Cache {
-    pub fn get(&self) -> Tuning {
-        path().map_or_else(Tuning::default, |p| self.get_at(p))
+    /// `flavor`'s file: `$COMMANDER_S3_CONFIG` / `s3.toml` (gs: `gcs`) next to config.toml.
+    pub fn get(&self, flavor: Flavor) -> Tuning {
+        flavor
+            .settings_file()
+            .map_or_else(Tuning::default, |p| self.get_at(p))
     }
 
     fn get_at(&self, path: PathBuf) -> Tuning {
@@ -246,7 +245,8 @@ mod tests {
         let t = Tuning::parse("download_parallel = \"x\"\nother = 1");
         assert_eq!(t, d, "bad value / unknown key: default");
         assert_eq!(Tuning::parse("[[broken"), d);
-        let _ = Cache::default().get(); // whatever this machine has: must not panic
+        let _ = Cache::default().get(Flavor::S3);
+        let _ = Cache::default().get(Flavor::Gcs); // whatever this machine has: must not panic
     }
 
     #[test]
@@ -312,5 +312,26 @@ mod tests {
                 "list_page_size",
             ]
         );
+    }
+    /// gs:// mounts read `gcs.toml` with this same parser: the gcs manifest's settings page
+    /// must offer the same keys, ranges and defaults.
+    #[test]
+    fn gcs_settings_schema_matches_s3() {
+        let items = |text: &str| {
+            let man = text.parse::<toml::Table>().unwrap();
+            let v = man["settings"]["items"].as_array().unwrap().clone();
+            v.into_iter()
+                .map(|mut i| {
+                    let t = i.as_table_mut().unwrap();
+                    t.remove("help");
+                    i
+                })
+                .collect::<Vec<_>>()
+        };
+        let gcs = include_str!("../../gcs/plugin.toml");
+        assert_eq!(items(include_str!("../plugin.toml")), items(gcs));
+        let man = gcs.parse::<toml::Table>().unwrap();
+        assert_eq!(man["settings"]["file"].as_str(), Some("gcs.toml"));
+        assert_eq!(man["vfs"]["scheme"].as_str(), Some(Flavor::Gcs.scheme()));
     }
 }

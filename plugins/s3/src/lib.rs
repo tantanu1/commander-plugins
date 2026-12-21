@@ -1,4 +1,5 @@
-//! S3 vfs plugin (C ABI v1). Mount `s3://` (bucket list) or `s3://bucket/...`.
+//! S3 vfs plugin (C ABI v1). Mount `s3://` (bucket list) or `s3://bucket/...`; the gcs plugin
+//! (a manifest only) mounts `gs://` with this same library (Google Cloud Storage, `config::Flavor`).
 //! This file only maps `fs` onto the shared ABI glue (`commander_plugin_abi::glue`); S3
 //! semantics live in `fs`, HTTP/signing in `client`/`sign`.
 mod client;

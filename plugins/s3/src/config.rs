@@ -9,7 +9,60 @@ use commander_plugin_abi::{self as abi, auth::Expired};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+/// Which service a mount talks to, from its URL scheme: the same library serves `s3://` and
+/// `gs://` (plugins/gcs: a manifest only, like ftps). Google Cloud Storage = its S3-compatible
+/// XML API with HMAC keys; its connections are AWS-style profiles in Commander's own
+/// `gcs/config` + `gcs/credentials` (never the AWS files or env, no AWS CLI).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum Flavor {
+    #[default]
+    S3,
+    Gcs,
+}
+
+/// GCS XML API endpoint (path style) and SigV4 region.
+pub const GCS_ENDPOINT: &str = "https://storage.googleapis.com";
+pub const GCS_REGION: &str = "auto";
+
+impl Flavor {
+    /// The flavor of `url` and what follows its `scheme://`.
+    pub fn split(url: &str) -> Option<(Self, &str)> {
+        [Self::S3, Self::Gcs]
+            .into_iter()
+            .find_map(|f| Some((f, url.strip_prefix(f.scheme())?.strip_prefix("://")?)))
+    }
+
+    pub fn scheme(self) -> &'static str {
+        match self {
+            Self::S3 => "s3",
+            Self::Gcs => "gs",
+        }
+    }
+
+    /// Settings file of the plugin (`[settings]` of plugins/s3 / plugins/gcs plugin.toml).
+    pub fn settings_file(self) -> Option<PathBuf> {
+        match self {
+            Self::S3 => abi::url::config_file("COMMANDER_S3_CONFIG", "s3.toml"),
+            Self::Gcs => abi::url::config_file("COMMANDER_GCS_CONFIG", "gcs.toml"),
+        }
+    }
+
+    /// What to do when there is no usable profile / connection.
+    pub fn no_profiles(self) -> &'static str {
+        match self {
+            Self::S3 => "s3: no AWS profiles: run `aws configure` or set AWS_ACCESS_KEY_ID",
+            Self::Gcs => "gs: no connections: open <New connection> to add one (HMAC key)",
+        }
+    }
+}
+
+/// Folder of the GCS connection files (Commander's core/src/plugin/s3.rs writes them).
+pub fn gcs_dir() -> Option<PathBuf> {
+    abi::url::config_file("COMMANDER_GCS_DIR", "gcs")
+}
+
 pub struct Config {
+    pub flavor: Flavor,
     pub creds: Creds,
     pub region: String,
     /// `scheme://host[:port]` of an S3-compatible server; `None` = AWS.
@@ -109,6 +162,7 @@ pub const INSTALL_HINT: &str = "Install the AWS CLI v2: \
 
 /// The AWS config files + env, read once.
 pub struct Aws {
+    pub flavor: Flavor,
     env: HashMap<&'static str, String>,
     creds: Ini,
     /// Config file sections keyed by profile name (non-profile sections dropped).
@@ -119,11 +173,27 @@ pub struct Aws {
 pub type CliFn = dyn Fn(&str) -> Result<String, String>;
 
 impl Aws {
-    /// The real environment and files.
-    pub fn load() -> Self {
-        Self::from(&|k| std::env::var(k).ok().filter(|v| !v.is_empty()), &|p| {
-            std::fs::read_to_string(p).ok()
-        })
+    /// The real environment and files. GCS: only its two files (no AWS env / files).
+    pub fn load(flavor: Flavor) -> Self {
+        let read = |p: &Path| std::fs::read_to_string(p).ok();
+        match flavor {
+            Flavor::S3 => Self::from(&|k| std::env::var(k).ok().filter(|v| !v.is_empty()), &read),
+            Flavor::Gcs => Self::gcs(gcs_dir(), &read),
+        }
+    }
+
+    /// GCS connections: `dir/config` + `dir/credentials` in the AWS file format.
+    fn gcs(dir: Option<PathBuf>, read: &dyn Fn(&Path) -> Option<String>) -> Self {
+        let file = |name| Some(dir.as_ref()?.join(name).to_string_lossy().into_owned());
+        let env = |k: &str| match k {
+            "AWS_CONFIG_FILE" => file("config"),
+            "AWS_SHARED_CREDENTIALS_FILE" => file("credentials"),
+            _ => None,
+        };
+        Self {
+            flavor: Flavor::Gcs,
+            ..Self::from(&env, read)
+        }
     }
 
     fn from(env: &dyn Fn(&str) -> Option<String>, read: &dyn Fn(&Path) -> Option<String>) -> Self {
@@ -146,7 +216,12 @@ impl Aws {
             .into_iter()
             .filter_map(|(s, kv)| Some((config_profile(&s)?.to_owned(), kv)))
             .collect();
-        Self { env, creds, config }
+        Self {
+            flavor: Flavor::S3,
+            env,
+            creds,
+            config,
+        }
     }
 
     /// Test fixture: these file texts, no env.
@@ -157,6 +232,16 @@ impl Aws {
             _ => Some(config.to_owned()),
         };
         Self::from(&|k| (k == "HOME").then(|| "/h".to_owned()), &read)
+    }
+
+    /// Test fixture: GCS connections with these file texts.
+    #[cfg(test)]
+    pub fn fixture_gcs(creds: &str, config: &str) -> Self {
+        let read = |p: &Path| match p.file_name()?.to_str()? {
+            "credentials" => Some(creds.to_owned()),
+            _ => Some(config.to_owned()),
+        };
+        Self::gcs(Some(PathBuf::from("/g")), &read)
     }
 
     fn env(&self, k: &str) -> Option<String> {
@@ -219,6 +304,8 @@ impl Aws {
             Source::Env
         } else if has("aws_access_key_id") && has("aws_secret_access_key") {
             Source::Static
+        } else if self.flavor == Flavor::Gcs {
+            Source::None // HMAC keys only: the AWS CLI knows nothing of these files
         } else if has("sso_session") || has("sso_start_url") {
             Source::Sso
         } else if has("login_session") {
@@ -264,7 +351,12 @@ impl Aws {
             Source::None => {
                 return Err(Error::new(
                     abi::AUTH,
-                    format!("s3: profile {p} has no credentials (see aws configure)"),
+                    match self.flavor {
+                        Flavor::S3 => {
+                            format!("s3: profile {p} has no credentials (see aws configure)")
+                        }
+                        Flavor::Gcs => format!("gs: connection {p} has no HMAC key"),
+                    },
                 ));
             }
             src => match cli(p).map(|out| parse_process_creds(&out)) {
@@ -285,12 +377,16 @@ impl Aws {
             .env("AWS_REGION")
             .or_else(|| self.env("AWS_DEFAULT_REGION"))
             .or_else(|| self.get(p, "region"))
-            .unwrap_or_else(|| "us-east-1".into());
+            .unwrap_or_else(|| match self.flavor {
+                Flavor::S3 => "us-east-1".into(),
+                Flavor::Gcs => GCS_REGION.into(),
+            });
         let endpoint = self
             .env("AWS_ENDPOINT_URL_S3")
             .or_else(|| self.env("AWS_ENDPOINT_URL"))
             .or_else(|| self.get(p, "s3.endpoint_url"))
             .or_else(|| self.get(p, "endpoint_url"))
+            .or_else(|| (self.flavor == Flavor::Gcs).then(|| GCS_ENDPOINT.into()))
             .map(|e| e.trim_end_matches('/').to_owned());
         if let Some(e) = &endpoint {
             check_endpoint(e).map_err(|m| Error::new(abi::INVALID, m))?;
@@ -306,6 +402,7 @@ impl Aws {
             },
         };
         Ok(Config {
+            flavor: self.flavor,
             creds,
             region,
             endpoint,
@@ -747,5 +844,59 @@ mod tests {
         let none = std::process::Command::new("commander-no-such-cli");
         let e = super::run(none, Duration::from_secs(5)).unwrap_err();
         assert_eq!(e, "commander-no-such-cli CLI not found on PATH");
+    }
+    #[test]
+    fn gcs_connections() {
+        assert_eq!(Flavor::split("gs://x"), Some((Flavor::Gcs, "x")));
+        assert_eq!(Flavor::split("s3://"), Some((Flavor::S3, "")));
+        assert_eq!(Flavor::split("gcs://x"), None);
+        let name = |f: Flavor| f.settings_file().map(|p| p.file_name().unwrap().to_owned());
+        assert_eq!(name(Flavor::Gcs), Some("gcs.toml".into()));
+        assert_eq!(name(Flavor::S3), Some("s3.toml".into()));
+        assert!(gcs_dir().is_some_and(|d| d.ends_with("gcs")));
+        // Its own two files only: the AWS files / env never leak in.
+        let seen = std::cell::RefCell::new(Vec::new());
+        let read = |p: &Path| {
+            seen.borrow_mut().push(p.to_path_buf());
+            match p.file_name()?.to_str()? {
+                "credentials" => Some(
+                    "[g]\naws_access_key_id = GOOG1\naws_secret_access_key = S\n\
+                     [sso]\nx = 1\n"
+                        .to_owned(),
+                ),
+                _ => Some(
+                    "[profile sso]\nsso_session = corp\n[profile own]\n\
+                     aws_access_key_id = K\naws_secret_access_key = S\nregion = us\n\
+                     endpoint_url = http://h:1/\ns3 =\n  addressing_style = virtual\n"
+                        .to_owned(),
+                ),
+            }
+        };
+        let a = Aws::gcs(Some(PathBuf::from("/g")), &read);
+        assert_eq!(
+            *seen.borrow(),
+            [Path::new("/g/credentials"), Path::new("/g/config")]
+        );
+        assert_eq!(a.profiles(), ["g", "own", "sso"]);
+        let c = a.config("g", &no_cli).unwrap();
+        assert_eq!(c.flavor, Flavor::Gcs);
+        assert_eq!(c.creds.access_key, "GOOG1");
+        assert_eq!(
+            (c.region.as_str(), c.endpoint.as_deref(), c.path_style),
+            (GCS_REGION, Some(GCS_ENDPOINT), true)
+        );
+        let c = a.config("own", &no_cli).unwrap();
+        assert_eq!(
+            (c.region.as_str(), c.endpoint.as_deref(), c.path_style),
+            ("us", Some("http://h:1"), false)
+        );
+        // No AWS CLI for these: an SSO-looking entry just has no key.
+        assert_eq!(a.source("sso"), Source::None);
+        let e = a.config("sso", &no_cli).err().unwrap();
+        assert_eq!(
+            (e.status, e.msg.as_str()),
+            (abi::AUTH, "gs: connection sso has no HMAC key")
+        );
+        assert!(Aws::gcs(None, &read).profiles().is_empty(), "no config dir");
     }
 }

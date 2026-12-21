@@ -1,10 +1,11 @@
 //! Filesystem semantics over S3: dirs = `/`-delimited prefixes (+ optional `dir/` markers).
+//! `gs://` (Google Cloud Storage, [`Flavor::Gcs`]) works the same over its S3-compatible API.
 //! Paths after `s3://`: `` = AWS profiles, `<profile>` = its buckets, `<profile>/<bucket>/key`;
 //! `<bucket>/key` (first segment not a profile) = the first profile that can list the bucket.
 //! The profile list starts with [`NEW_CONNECTION`]: Commander opens a form for it (a new
 //! profile in the AWS files, core/src/plugin/s3.rs); here every op on it is refused.
 use crate::client::{Client, Error, Req, Result};
-use crate::config::Aws;
+use crate::config::{Aws, Flavor};
 use crate::download;
 use crate::settings::{self, MIB, Tuning};
 use crate::xml::{self, Obj, Page};
@@ -132,6 +133,7 @@ pub fn target<'a>(full: &'a str, profiles: &[String]) -> Target<'a> {
 /// may fix it), else the first error.
 pub fn first_ok<T>(
     order: &[String],
+    none: &str,
     mut probe: impl FnMut(&str) -> Result<T>,
 ) -> Result<(String, T)> {
     let mut errs = Vec::new();
@@ -146,27 +148,15 @@ pub fn first_ok<T>(
         .iter()
         .position(|e| e.status == abi::AUTH_EXPIRED)
         .unwrap_or(0);
-    Err(errs.into_iter().nth(i).unwrap_or_else(|| {
-        Error::new(
-            abi::AUTH,
-            "s3: no AWS profiles: run `aws configure` or set AWS_ACCESS_KEY_ID",
-        )
-    }))
+    Err(errs
+        .into_iter()
+        .nth(i)
+        .unwrap_or_else(|| Error::new(abi::AUTH, none)))
 }
 
-/// bucket -> profile found by the fallback, for this process.
-static BUCKETS: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Mutex::default);
-
-/// After an op on `bucket`: a rejection (AUTH / DENIED) forgets its cached profile, so the next
-/// try runs the fallback again.
-fn checked<T>(bucket: &str, r: Result<T>) -> Result<T> {
-    if let Err(e) = &r
-        && matches!(e.status, abi::AUTH | abi::DENIED)
-    {
-        lock(&BUCKETS).remove(bucket);
-    }
-    r
-}
+/// (service, bucket) -> profile found by the fallback, for this process.
+type Picks = HashMap<(Flavor, String), String>;
+static BUCKETS: LazyLock<Mutex<Picks>> = LazyLock::new(Mutex::default);
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -213,17 +203,16 @@ enum At {
 }
 
 impl S3 {
-    /// `config` = `s3://` or `s3://<profile or bucket>`.
+    /// `config` = `s3://` or `s3://<profile or bucket>` (or `gs://...`).
     pub fn open(config: &str) -> Result<Self> {
-        let rest = config
-            .strip_prefix("s3://")
-            .ok_or_else(|| invalid(format!("{config}: not an s3:// mount")))?;
+        let (flavor, rest) = Flavor::split(config)
+            .ok_or_else(|| invalid(format!("{config}: not an s3:// or gs:// mount")))?;
         if rest.contains('/') {
             return Err(invalid(format!("{config}: bad bucket")));
         }
         Ok(Self {
             tuning: None,
-            ..Self::with(rest, Aws::load(), crate::config::aws_cli)
+            ..Self::with(rest, Aws::load(flavor), crate::config::aws_cli)
         })
     }
 
@@ -237,6 +226,25 @@ impl S3 {
             probe: |st, b| st.page(b, "", false, None, Some(1)).map(drop),
             tuning: Some(Tuning::default()),
         }
+    }
+
+    /// After an op on `bucket`: a rejection (AUTH / DENIED) forgets its cached profile, so the
+    /// next try runs the fallback again.
+    fn checked<T>(&self, bucket: &str, r: Result<T>) -> Result<T> {
+        if let Err(e) = &r
+            && matches!(e.status, abi::AUTH | abi::DENIED)
+        {
+            lock(&BUCKETS).remove(&self.pick(bucket));
+        }
+        r
+    }
+
+    fn pick(&self, bucket: &str) -> (Flavor, String) {
+        (self.aws.flavor, bucket.to_owned())
+    }
+
+    fn scheme(&self) -> &'static str {
+        self.aws.flavor.scheme()
     }
 
     /// Client of profile `p` (made on first use: may run the AWS CLI).
@@ -253,16 +261,17 @@ impl S3 {
 
     /// Store of the first profile that can list `bucket` (remembered per process).
     fn store_for_bucket(&self, bucket: &str) -> Result<Arc<Store>> {
-        let known = lock(&BUCKETS).get(bucket).cloned();
+        let known = lock(&BUCKETS).get(&self.pick(bucket)).cloned();
         if let Some(p) = known {
             return self.store(&p); // its error (e.g. expired) is the one to show
         }
-        let (p, st) = first_ok(&self.profiles, |p| {
+        let none = self.aws.flavor.no_profiles();
+        let (p, st) = first_ok(&self.profiles, none, |p| {
             let st = self.store(p)?;
             (self.probe)(&st, bucket)?;
             Ok(st)
         })?;
-        lock(&BUCKETS).insert(bucket.to_owned(), p);
+        lock(&BUCKETS).insert(self.pick(bucket), p);
         Ok(st)
     }
 
@@ -285,8 +294,8 @@ impl S3 {
                 bucket,
                 key,
             } => Some(match key {
-                "" => format!("s3://{bucket}"),
-                k => format!("s3://{bucket}/{k}"),
+                "" => format!("{}://{bucket}", self.scheme()),
+                k => format!("{}://{bucket}/{k}", self.scheme()),
             }),
             _ => None,
         }
@@ -297,8 +306,13 @@ impl S3 {
         Ok(match target(&full, &self.profiles) {
             Target::Profiles => At::Profiles,
             Target::New => {
+                let what = match self.aws.flavor {
+                    Flavor::S3 => "an S3",
+                    Flavor::Gcs => "a Google Cloud Storage",
+                };
                 return Err(invalid(format!(
-                    "s3: {NEW_CONNECTION} is not a folder: open it to add an S3 connection"
+                    "{}: {NEW_CONNECTION} is not a folder: open it to add {what} connection",
+                    self.scheme()
                 )));
             }
             Target::Buckets(p) => At::Buckets(self.store(p)?),
@@ -327,7 +341,7 @@ impl S3 {
     pub fn stat(&self, path: &str) -> Result<Item> {
         match self.at(path)? {
             At::Profiles | At::Buckets(_) => Ok(Item::dir("", None)),
-            At::Obj(st, b, k) => checked(&b, st.stat(&b, &k)),
+            At::Obj(st, b, k) => self.checked(&b, st.stat(&b, &k)),
         }
     }
 
@@ -341,7 +355,7 @@ impl S3 {
                 abi::ICON_ACCOUNT,
             )),
             At::Buckets(st) => st.buckets(),
-            At::Obj(st, b, k) => checked(&b, st.list(&b, &k)),
+            At::Obj(st, b, k) => self.checked(&b, st.list(&b, &k)),
         }
     }
 
@@ -353,27 +367,27 @@ impl S3 {
         c: Option<Cancel>,
     ) -> Result<Box<dyn Read + Send>> {
         let (st, b, k) = self.key(path)?;
-        checked(&b, st.reader(&b, &k, offset, c))
+        self.checked(&b, st.reader(&b, &k, offset, c))
     }
 
     pub fn writer(&self, path: &str, overwrite: bool, hint: u64) -> Result<Writer> {
         let (st, b, k) = self.key(path)?;
-        checked(&b, st.writer(&b, &k, overwrite, hint))
+        self.checked(&b, st.writer(&b, &k, overwrite, hint))
     }
 
     pub fn mkdir(&self, path: &str) -> Result<()> {
         let (st, b, k) = self.key(path)?;
-        checked(&b, st.mkdir(&b, &k))
+        self.checked(&b, st.mkdir(&b, &k))
     }
 
     pub fn remove_file(&self, path: &str) -> Result<()> {
         let (st, b, k) = self.key(path)?;
-        checked(&b, st.remove_file(&b, &k))
+        self.checked(&b, st.remove_file(&b, &k))
     }
 
     pub fn remove_dir(&self, path: &str) -> Result<()> {
         let (st, b, k) = self.key(path)?;
-        checked(&b, st.remove_dir(&b, &k))
+        self.checked(&b, st.remove_dir(&b, &k))
     }
 
     /// (objects, bytes) under a folder: one ListObjectsV2 without a delimiter (paginated)
@@ -393,7 +407,7 @@ impl S3 {
                     true => String::new(),
                     false => format!("{k}/"),
                 };
-                checked(&b, st.sum(&b, &prefix, cancelled, progress))
+                self.checked(&b, st.sum(&b, &prefix, cancelled, progress))
             }
         }
     }
@@ -410,19 +424,20 @@ impl S3 {
             _ => return Err(unsupported(path)),
         };
         let row = |n: &str, v: String| (n.to_owned(), v);
+        let s = self.scheme();
         if k.is_empty() {
-            return Ok(vec![row("URL", format!("s3://{b}")), row("Bucket", b)]);
+            return Ok(vec![row("URL", format!("{s}://{b}")), row("Bucket", b)]);
         }
         if cancelled() {
             return Err(Error::new(abi::CANCELLED, "cancelled"));
         }
-        match checked(&b, st.head_props(&b, &k))? {
+        match self.checked(&b, st.head_props(&b, &k))? {
             Some(mut rows) => {
-                rows.insert(0, row("URL", format!("s3://{b}/{k}")));
+                rows.insert(0, row("URL", format!("{s}://{b}/{k}")));
                 Ok(rows)
             }
             None => Ok(vec![
-                row("URL", format!("s3://{b}/{k}/")),
+                row("URL", format!("{s}://{b}/{k}/")),
                 row("Bucket", b),
                 row("Prefix", format!("{k}/")),
             ]),
@@ -436,10 +451,13 @@ impl S3 {
         if !Arc::ptr_eq(&fs, &ts) {
             return Err(Error::new(
                 abi::UNSUPPORTED,
-                "s3: moving between AWS profiles is not supported (copy instead)",
+                match self.aws.flavor {
+                    Flavor::S3 => "s3: moving between AWS profiles is not supported (copy instead)",
+                    Flavor::Gcs => "gs: moving between connections is not supported (copy instead)",
+                },
             ));
         }
-        checked(&fb, fs.rename(&fb, &fk, &tb, &tk, cancelled))
+        self.checked(&fb, fs.rename(&fb, &fk, &tb, &tk, cancelled))
     }
 }
 
@@ -893,7 +911,11 @@ fn object_props(b: &str, k: &str, h: &ureq::http::HeaderMap) -> Vec<(String, Str
     }
     add(
         "Storage class",
-        Some(get("x-amz-storage-class").unwrap_or_else(|| "STANDARD".into())),
+        Some(
+            get("x-amz-storage-class")
+                .or_else(|| get("x-goog-storage-class"))
+                .unwrap_or_else(|| "STANDARD".into()),
+        ),
     );
     for (label, n) in [
         ("Server-side encryption", "x-amz-server-side-encryption"),
@@ -906,7 +928,13 @@ fn object_props(b: &str, k: &str, h: &ureq::http::HeaderMap) -> Vec<(String, Str
         add(label, get(n));
     }
     let mut meta: Vec<_> = (h.iter())
-        .filter_map(|(n, v)| Some((n.as_str().strip_prefix("x-amz-meta-")?, v.as_bytes())))
+        .filter_map(|(n, v)| {
+            let n = n.as_str();
+            let n = n
+                .strip_prefix("x-amz-meta-")
+                .or(n.strip_prefix("x-goog-meta-"))?;
+            Some((n, v.as_bytes()))
+        })
         .map(|(n, v)| {
             (
                 format!("Metadata: {n}"),
@@ -1309,6 +1337,7 @@ mod tests {
             }
         });
         let cfg = crate::config::Config {
+            flavor: crate::config::Flavor::S3,
             creds: crate::sign::Creds {
                 access_key: "a".into(),
                 secret_key: "s".into(),
@@ -1655,7 +1684,7 @@ mod tests {
     fn fallback_order_and_error_choice() {
         let order: Vec<String> = ["default", "a", "b"].map(String::from).into();
         let mut tried = Vec::new();
-        let r = first_ok(&order, |p| {
+        let r = first_ok(&order, "", |p| {
             tried.push(p.to_owned());
             match p {
                 "a" => Ok(7),
@@ -1665,7 +1694,7 @@ mod tests {
         assert_eq!(r.unwrap(), ("a".to_owned(), 7));
         assert_eq!(tried, ["default", "a"], "stops at the first success");
         let all = |st: &dyn Fn(&str) -> i32| {
-            first_ok::<()>(&order, |p| Err(Error::new(st(p), p.to_owned()))).unwrap_err()
+            first_ok::<()>(&order, "", |p| Err(Error::new(st(p), p.to_owned()))).unwrap_err()
         };
         let e = all(&|_| abi::DENIED);
         assert_eq!(
@@ -1682,7 +1711,7 @@ mod tests {
             (abi::AUTH_EXPIRED, "b"),
             "a login may fix it"
         );
-        let e = first_ok::<()>(&[], |_| Ok(())).unwrap_err();
+        let e = first_ok::<()>(&[], Flavor::S3.no_profiles(), |_| Ok(())).unwrap_err();
         assert!(
             e.status == abi::AUTH && e.msg.contains("no AWS profiles"),
             "{}",
@@ -1787,7 +1816,7 @@ mod tests {
     #[test]
     fn bucket_fallback_uses_the_cache_and_reports_failures() {
         let fs = s3("", CREDS, CONF);
-        lock(&BUCKETS).insert("cached-bkt".into(), "dev".into());
+        lock(&BUCKETS).insert((Flavor::S3, "cached-bkt".into()), "dev".into());
         let (st, b, k) = fs.key("cached-bkt/a/b").unwrap();
         assert!(Arc::ptr_eq(&st, &fs.store("dev").unwrap()));
         assert_eq!((b.as_str(), k.as_str()), ("cached-bkt", "a/b"));
@@ -1819,25 +1848,32 @@ mod tests {
         let (st, b, _) = fs.key("fb-new/k").unwrap();
         assert!(Arc::ptr_eq(&st, &fs.store("dev").unwrap()) && b == "fb-new");
         assert_eq!(
-            lock(&BUCKETS).get("fb-new").map(String::as_str),
+            lock(&BUCKETS).get(&fs.pick("fb-new")).map(String::as_str),
             Some("dev")
         );
         // A rejection forgets the pick; other errors keep it.
-        assert!(checked("fb-new", Err::<(), _>(Error::new(abi::IO, "x"))).is_err());
-        assert!(lock(&BUCKETS).contains_key("fb-new"));
-        assert!(checked("fb-new", Err::<(), _>(Error::new(abi::DENIED, "x"))).is_err());
-        assert!(!lock(&BUCKETS).contains_key("fb-new"));
+        let pick = fs.pick("fb-new");
+        assert!(
+            fs.checked("fb-new", Err::<(), _>(Error::new(abi::IO, "x")))
+                .is_err()
+        );
+        assert!(lock(&BUCKETS).contains_key(&pick));
+        assert!(
+            fs.checked("fb-new", Err::<(), _>(Error::new(abi::DENIED, "x")))
+                .is_err()
+        );
+        assert!(!lock(&BUCKETS).contains_key(&pick));
         // NoSuchBucket from the first profile: that answer, nothing cached.
         fs.probe = |_, _| Err(Error::new(abi::NOT_FOUND, "NoSuchBucket"));
         assert_eq!(fs.stat("fb-gone/k").unwrap_err().status, abi::NOT_FOUND);
-        assert!(!lock(&BUCKETS).contains_key("fb-gone"));
+        assert!(!lock(&BUCKETS).contains_key(&fs.pick("fb-gone")));
     }
 
     #[test]
     fn not_found_stops_the_fallback() {
         let order: Vec<String> = ["a", "b"].map(String::from).into();
         let mut tried = 0;
-        let e = first_ok::<()>(&order, |_| {
+        let e = first_ok::<()>(&order, "", |_| {
             tried += 1;
             Err(Error::new(abi::NOT_FOUND, "NoSuchBucket"))
         })
@@ -2147,5 +2183,63 @@ mod tests {
         assert_eq!(rows[n - 2], ("Metadata: app".into(), "cmdr".into()));
         assert_eq!(rows[n - 1], ("Metadata: owner".into(), "me".into()));
         assert_eq!(st.head_props("b", "gone").unwrap(), None);
+    }
+    /// `gs://` = the same code over GCS connections: their own files, gs:// URLs and texts,
+    /// x-goog headers, bucket picks apart from s3's.
+    #[test]
+    fn gcs_mounts() {
+        let url = crate::client::mock(|m, p| match (m, p) {
+            ("GET", "/") => (
+                200,
+                "<ListAllMyBucketsResult xmlns=\"http://doc.s3.amazonaws.com/2006-03-01\">\
+                 <Buckets><Bucket><Name>gb</Name></Bucket></Buckets></ListAllMyBucketsResult>"
+                    .into(),
+            ),
+            ("GET", p) => (200, fake_list(p)),
+            _ => (404, String::new()),
+        });
+        let creds = "[g]\naws_access_key_id = GOOG1\naws_secret_access_key = S\n";
+        let conf = format!("[profile g]\nendpoint_url = {url}\n");
+        let fs = Arc::new(S3::with("", Aws::fixture_gcs(creds, &conf), no_cli));
+        let never = || false;
+        let names = |mut l: Lister| {
+            let v = l.next_batch(10, &never).unwrap();
+            v.into_iter().map(|i| i.name).collect::<Vec<_>>()
+        };
+        assert_eq!(names(fs.list("").unwrap()), [NEW_CONNECTION, "g"]);
+        assert_eq!(names(fs.list("g").unwrap()), ["gb"]);
+        assert_eq!(fs.dir_size("g/gb/d", &never, &|_| ()).unwrap(), (3, 15));
+        assert_eq!(fs.public_url("g/gb/k").as_deref(), Some("gs://gb/k"));
+        assert_eq!(fs.public_url("g/gb").as_deref(), Some("gs://gb"));
+        let rows = fs.properties("g/gb/d", &never).unwrap();
+        assert_eq!(rows[0], ("URL".into(), "gs://gb/d/".into()));
+        let e = fs.at(NEW_CONNECTION).err().unwrap();
+        assert!(e.msg.starts_with("gs: ") && e.msg.contains("Google Cloud Storage"));
+        assert_eq!(fs.pick("gb"), (Flavor::Gcs, "gb".to_owned()));
+        // No connection yet: say how to add one (not the AWS CLI).
+        let none = S3::with("", Aws::fixture_gcs("", ""), no_cli);
+        let e = none.stat("bkt/k").unwrap_err();
+        assert_eq!(
+            (e.status, e.msg.as_str()),
+            (abi::AUTH, Flavor::Gcs.no_profiles())
+        );
+        // The mount URL picks the service.
+        assert_eq!(S3::open("gs://a/b").err().unwrap().status, abi::INVALID);
+        assert_eq!(S3::open("gcs://").err().unwrap().status, abi::INVALID);
+    }
+
+    #[test]
+    fn gcs_head_headers_as_properties() {
+        let st = serve(
+            |_, _, _| {
+                let h = "x-goog-storage-class: NEARLINE\r\nx-goog-meta-owner: me\r\n";
+                (200, h.into(), String::new())
+            },
+            Tuning::default(),
+        );
+        let rows = st.head_props("b", "k").unwrap().unwrap();
+        let get = |n: &str| rows.iter().find(|(k, _)| k == n).map(|(_, v)| v.as_str());
+        assert_eq!(get("Storage class"), Some("NEARLINE"));
+        assert_eq!(get("Metadata: owner"), Some("me"));
     }
 }

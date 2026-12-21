@@ -9,7 +9,9 @@ use russh_sftp::protocol::{
     Status, StatusCode, Version,
 };
 use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
 
 #[derive(Default)]
@@ -34,6 +36,13 @@ pub struct State {
     pub hide_root: bool,
     /// Names per READDIR answer (0 = 2; OpenSSH sends up to 100).
     pub readdir_batch: usize,
+    /// READs after the first per handle: (those that came within `quick_gap` of the previous
+    /// reply on their handle, all). A pipelining client has the next read queued already; one
+    /// read in flight waits a whole round trip. Also written as "<quick> <all>" to
+    /// `reads_file` (the bin's tests read it).
+    pub reads: (u64, u64),
+    pub quick_gap: Duration,
+    pub reads_file: Option<PathBuf>,
 }
 
 pub type Shared = Arc<Mutex<State>>;
@@ -128,6 +137,8 @@ pub struct Srv {
     st: Shared,
     open: HashMap<Vec<u8>, Open>,
     next: u32,
+    /// Handle -> when its last READ was answered.
+    replied: HashMap<Vec<u8>, Instant>,
 }
 
 impl Srv {
@@ -136,6 +147,7 @@ impl Srv {
             st,
             open: HashMap::new(),
             next: 0,
+            replied: HashMap::new(),
         }
     }
 
@@ -229,6 +241,7 @@ impl russh_sftp::server::Handler for Srv {
         handle: SftpHandle,
     ) -> std::result::Result<Status, StatusCode> {
         self.open.remove(handle.as_bytes());
+        self.replied.remove(handle.as_bytes());
         Ok(ok(id))
     }
 
@@ -242,19 +255,31 @@ impl russh_sftp::server::Handler for Srv {
         let Some(Open::File(p)) = self.open.get(handle.as_bytes()) else {
             return Err(StatusCode::Failure);
         };
-        let st = self.st.lock().unwrap();
-        let Some(Some(d)) = st.tree.get(p) else {
-            return Err(StatusCode::NoSuchFile);
-        };
-        let off = usize::try_from(offset).unwrap_or(usize::MAX);
-        if off >= d.len() {
-            return Err(StatusCode::Eof);
+        let mut st = self.st.lock().unwrap();
+        if let Some(t) = self.replied.get(handle.as_bytes()) {
+            st.reads.0 += u64::from(t.elapsed() < st.quick_gap);
+            st.reads.1 += 1;
+            if let Some(f) = &st.reads_file {
+                std::fs::write(f, format!("{} {}", st.reads.0, st.reads.1)).unwrap();
+            }
         }
-        let end = d.len().min(off + len as usize);
-        Ok(Data {
-            id,
-            data: d[off..end].to_vec(),
-        })
+        let r = match st.tree.get(p) {
+            Some(Some(d)) => {
+                let off = usize::try_from(offset).unwrap_or(usize::MAX);
+                let end = d.len().min(off.saturating_add(len as usize));
+                match off < d.len() {
+                    true => Ok(Data {
+                        id,
+                        data: d[off..end].to_vec(),
+                    }),
+                    false => Err(StatusCode::Eof),
+                }
+            }
+            _ => Err(StatusCode::NoSuchFile),
+        };
+        self.replied
+            .insert(handle.as_bytes().to_vec(), Instant::now());
+        r
     }
 
     async fn write(
@@ -496,25 +521,26 @@ OSjBVPc3pAfmqg9UugJsAAAAAAECAwQF
 -----END OPENSSH PRIVATE KEY-----
 ";
 pub const USER_PUB: &str = "AAAAC3NzaC1lZDI1NTE5AAAAIErNW+mEYpdSVNdjuuBOZfVjOSjBVPc3pAfmqg9UugJs";
-/// Passphrase "secret".
+/// Passphrase "secret". bcrypt KDF at 1 round (`ssh-keygen -a 1`): the default 16-24 rounds
+/// take ~2 s per decrypt in a debug build, past the 30 s connect deadline under load (B80).
 pub const ENCRYPTED_KEY: &str = "-----BEGIN OPENSSH PRIVATE KEY-----
-b3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHIAAAAGYmNyeXB0AAAAGAAAABAQ1u/Vij
-nXbRH3evej/BZ2AAAAGAAAAAEAAAAzAAAAC3NzaC1lZDI1NTE5AAAAIMrJz8w9B4Nw9CeC
-VVuhlwkDhGnfga3RTW9J7LTe51v8AAAAkCPazjkWaHGtJScsV4eah0puF8H1WH88aakTQ9
-PelaqUIKzklz6VwRriXHdK7QfFWmtNHjuu3JbBxrq4EW70qNsZ5g1l+GPZuSTE7iTMi/Qr
-GiIKxqq8oAlfNCkU6G3QrmbAmdjD0zHW2KxqP46JW/LiIb+mlYVVprVPZvye1IwDiwDClK
-f1wRgqLPR30UhhXQ==
+b3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHIAAAAGYmNyeXB0AAAAGAAAABD1n90Bzv
+6dHXSo04RyjMXmAAAAAQAAAAEAAAAzAAAAC3NzaC1lZDI1NTE5AAAAIMrJz8w9B4Nw9CeC
+VVuhlwkDhGnfga3RTW9J7LTe51v8AAAAkO3zwdva5hwJ7RJ8R5VhIPrDWzMMCTcYX7cQP1
+EjLsnc+tEp7hoQiW+6CMUGJOfdc7H6ujaGWBy0V9OoIksZ0gAormB9pDCBJu7CzMRsSL1j
+GfR+4ODy6w5Om4BMOT4PP8fHxpSZGgc4hXsZzDj+Y2ktekwWX+yRj2thwJ8YlxJn3h68I0
+p3h/9v8zgVhDd7mg==
 -----END OPENSSH PRIVATE KEY-----
 ";
 
-/// Passphrase "other"; the test server does not accept this key.
+/// Passphrase "other" (1 KDF round); the test server does not accept this key.
 pub const OTHER_ENCRYPTED_KEY: &str = "-----BEGIN OPENSSH PRIVATE KEY-----
-b3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHIAAAAGYmNyeXB0AAAAGAAAABDH4dmxm8
-wQe0E8IBJ/UaNaAAAAGAAAAAEAAAAzAAAAC3NzaC1lZDI1NTE5AAAAILkrMouAk4CkaHnK
-q0aN0ldYnc/2zSb/dicajT/2wlgjAAAAkHJs5J4xW8nlD/QExu0SKjAv76jGaYIg3EucJZ
-gtMza6Co89PSFTqcDOpp8i/kiUSz2lshgMPAa62SOsAF6Owy/pUsO9nXmyG/1jjOsekqs5
-XJOvf316FKiZ98oIumNrdYjprlG9xC3cjHMGy2plE3S/jUPoL5p29UUZ9yNLYy2s0vDLMe
-naMo0QzRdcgGSGmA==
+b3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHIAAAAGYmNyeXB0AAAAGAAAABBzKDqDRb
+eggOXhK5y9eo/mAAAAAQAAAAEAAAAzAAAAC3NzaC1lZDI1NTE5AAAAILkrMouAk4CkaHnK
+q0aN0ldYnc/2zSb/dicajT/2wlgjAAAAkEsOkiU0tdgGwcnulgJWRm2XUPAKMXR7kd7uDb
+RykGJKdVB3SnKYjcQBaJ/aVVaIKSJkwa4SDBEogp8M5BTFMokX6e4jNR+Bu55VURBffnFq
+YhPbottNY8goLQ+kF4q5HbiDX9hTXmPBSyKxWewnmP+6aR7AkYU1USyk3eJRWjKCPyPssE
+9pb+/9kpDjzEVPgA==
 -----END OPENSSH PRIVATE KEY-----
 ";
 
