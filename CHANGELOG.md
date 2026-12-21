@@ -4,6 +4,34 @@ User-facing changes per release. The release workflows copy the `## vX.Y.Z` sect
 GitHub release notes (app: the whole section; plugins: its `### Plugins` part) and refuse to
 publish a tag that has no section here. Add the section in the version-bump commit.
 
+## v0.0.69
+
+### App
+More macOS, plus fixes for every OS.
+- macOS: Disks dialog lists your drives with Eject and Unmount (menu: Disks...).
+- macOS: right-click Open with (your apps, default first) and Reveal in Finder.
+- macOS: a folder macOS won't let Commander read (Desktop, Documents, Downloads, iCloud, ...)
+  explains why and offers an "Open Privacy settings" button.
+- macOS: iCloud files that aren't downloaded are dimmed, and Commander never downloads them by
+  accident (quick view, thumbnails, content search, duplicates and archive search skip them).
+- Names with accents match however they are stored (Finder stores "Café" decomposed): quick
+  search, Alt+F7, sorting, compare dirs and sync. Sync never pairs two such twins in one folder.
+- macOS: new installs keep settings in ~/Library/Application Support/commander (an existing
+  ~/.config/commander keeps being used). Plugins follow the same folder.
+- macOS: window position is restored only onto a screen that exists.
+- Shortcuts with punctuation (Cmd+, Cmd+[ ...) work on non-US keyboard layouts.
+- Quick search: Cmd+Backspace clears the search.
+- New connection form for Google Cloud Storage (gs://).
+
+### Plugins
+- gcs 0.1.0 (new): Google Cloud Storage as gs://. Works like S3: New connection (HMAC key from
+  Cloud Storage > Settings > Interoperability), parallel downloads, multipart uploads. Needs
+  Commander 0.0.69. Installing it also installs the s3 plugin it runs on.
+- s3 0.4.7: serves gs:// too; settings folder follows the app on macOS.
+- sevenzip 0.1.6: finds 7-Zip from Homebrew or MacPorts on macOS (7zz, then 7z, then 7za).
+- ftp 0.2.7, sftp 0.2.8, smb 0.1.9, gdrive 0.1.2, onedrive 0.1.4, proxmox 0.1.3, vault 0.1.2,
+  vcenter 0.1.4, vmware 0.2.5: settings folder follows the app on macOS.
+
 ## v0.0.68
 
 ### App
