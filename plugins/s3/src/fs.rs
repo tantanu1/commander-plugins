@@ -4,6 +4,8 @@
 //! `<bucket>/key` (first segment not a profile) = the first profile that can list the bucket.
 //! The profile list starts with [`NEW_CONNECTION`]: Commander opens a form for it (a new
 //! profile in the AWS files, core/src/plugin/s3.rs); here every op on it is refused.
+mod mv;
+
 use crate::client::{Client, Error, Req, Result};
 use crate::config::{Aws, Flavor};
 use crate::download;
@@ -755,14 +757,6 @@ impl Store {
         Ok(())
     }
 
-    /// Server-side copy (CopyObject: single objects up to 5 GiB).
-    fn copy(&self, fb: &str, fk: &str, tb: &str, tk: &str) -> Result<()> {
-        let src = format!("/{fb}/{}", crate::sign::uri_encode(fk, false));
-        self.c
-            .send_text(&Req::new("PUT", Some(tb), tk).h("x-amz-copy-source", src))
-            .map(drop)
-    }
-
     /// (objects, bytes) under `prefix` ("" = the bucket): ListObjectsV2 pages without a
     /// delimiter, `list_page_size` keys each; cancel checked between pages.
     fn sum(
@@ -808,8 +802,8 @@ impl Store {
         }
     }
 
-    /// Never replaces. Files: copy + delete. Dirs: copy every key, then delete the sources;
-    /// a failure/cancel during the copy phase deletes the copies made (source untouched).
+    /// Never replaces. Files: copy + delete. Dirs: [`Self::move_dir`] (parallel copies, batched
+    /// deletes; a source leaves only after its copy landed).
     fn rename(
         &self,
         fb: &str,
@@ -838,39 +832,13 @@ impl Store {
             ));
         };
         if !src.dir {
-            self.copy(fb, fk, tb, tk)?;
-            self.delete(fb, fk)?;
-            self.keep_parent(fb, fk);
-            return Ok(());
+            return self.move_obj((fb, fk, src.size), (tb, tk), cancelled);
         }
         let pre = format!("{fk}/");
         if fb == tb && tk.starts_with(&pre) {
             return Err(invalid("s3: cannot move a folder into itself".into()));
         }
-        let keys = self.all_keys(fb, &pre, cancelled)?;
-        let mut made: Vec<String> = Vec::with_capacity(keys.len());
-        for o in &keys {
-            let k = &o.key;
-            let dst = format!("{tk}/{}", &k[pre.len()..]);
-            let r = match cancelled() {
-                true => Err(Error::new(abi::CANCELLED, "cancelled")),
-                // Markers are empty: write them, as some servers (SeaweedFS) can't copy a "dir/" key.
-                false if k.ends_with('/') && o.size == 0 => self.put(tb, &dst, &[]),
-                false => self.copy(fb, k, tb, &dst),
-            };
-            if let Err(e) = r {
-                for m in &made {
-                    let _ = self.delete(tb, m);
-                }
-                return Err(e);
-            }
-            made.push(dst);
-        }
-        for o in &keys {
-            self.delete(fb, &o.key)?;
-        }
-        self.keep_parent(fb, fk);
-        Ok(())
+        self.move_dir((fb, &pre), (tb, tk), cancelled)
     }
 }
 
@@ -1212,7 +1180,7 @@ impl Drop for Writer {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::xml::Obj;
 
@@ -1300,6 +1268,15 @@ mod tests {
         answer: impl Fn(&str, &str, Vec<u8>) -> (u16, String, String) + Send + Sync + 'static,
         t: Tuning,
     ) -> Arc<Store> {
+        serve_as(Flavor::S3, move |m, p, _, body| answer(m, p, body), t)
+    }
+
+    /// [`serve`] for `flavor`; `answer` also gets the request's header lines (lowercase).
+    pub(super) fn serve_as(
+        flavor: Flavor,
+        answer: impl Fn(&str, &str, &str, Vec<u8>) -> (u16, String, String) + Send + Sync + 'static,
+        t: Tuning,
+    ) -> Arc<Store> {
         use std::io::{BufRead, BufReader, Write};
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", l.local_addr().unwrap());
@@ -1311,21 +1288,23 @@ mod tests {
                     let mut r = BufReader::new(&c);
                     let mut first = String::new();
                     let _ = r.read_line(&mut first);
-                    let mut len = 0;
+                    let (mut len, mut heads) = (0, String::new());
                     loop {
                         let mut h = String::new();
                         if r.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
                             break;
                         }
-                        if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                        let h = h.to_ascii_lowercase();
+                        if let Some(v) = h.strip_prefix("content-length:") {
                             len = v.trim().parse().unwrap_or(0);
                         }
+                        heads += &h;
                     }
                     let mut body = vec![0; len];
                     let _ = r.read_exact(&mut body);
                     let mut it = first.split(' ');
                     let (m, p) = (it.next().unwrap_or(""), it.next().unwrap_or(""));
-                    let (code, extra, text) = up(m, p, body);
+                    let (code, extra, text) = up(m, p, &heads, body);
                     let text = if m == "HEAD" { String::new() } else { text };
                     let _ = write!(
                         &c,
@@ -1337,7 +1316,7 @@ mod tests {
             }
         });
         let cfg = crate::config::Config {
-            flavor: crate::config::Flavor::S3,
+            flavor,
             creds: crate::sign::Creds {
                 access_key: "a".into(),
                 secret_key: "s".into(),
@@ -1363,6 +1342,37 @@ mod tests {
             w.write(piece)?;
         }
         w.finish()
+    }
+
+    /// A Complete answered 200 + `<Error>` after keep-alive whitespace fails the upload (the
+    /// host would delete a moved local source), and so does an unreadable 200 body.
+    #[test]
+    fn complete_errors_after_whitespace_fail_the_upload() {
+        let ws = "  \n<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+                  <Error><Code>InternalError</Code><Message>x</Message></Error>";
+        for body in [ws, "  <CompleteMultipartUploadResult"] {
+            let st = serve(
+                move |m, p, _| match m {
+                    "POST" if p.contains("uploads") => {
+                        (200, String::new(), "<R><UploadId>u1</UploadId></R>".into())
+                    }
+                    "PUT" if p.contains("partNumber") => {
+                        (200, "ETag: \"p\"\r\n".into(), String::new())
+                    }
+                    "POST" => (200, String::new(), body.into()),
+                    "GET" => (200, String::new(), "<ListBucketResult/>".into()),
+                    "HEAD" => (404, String::new(), String::new()),
+                    _ => (200, String::new(), String::new()),
+                },
+                Tuning {
+                    up_part: MIB,
+                    retries: 0,
+                    ..Tuning::default()
+                },
+            );
+            let e = upload(&st, &up_data(3 * MIB as usize)).unwrap_err();
+            assert_eq!(e.status, abi::IO, "{}", e.msg);
+        }
     }
 
     #[test]

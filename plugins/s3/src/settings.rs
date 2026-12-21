@@ -62,6 +62,9 @@ impl Drop for Lease {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Tuning {
+    /// `parallel_files` ("Files at once"): the host's files per copy job, and here the objects
+    /// a folder move / rename copies (and GCS deletes) at once.
+    pub files: usize,
     /// Ranged GETs in flight per read stream (1 = one plain GET).
     pub parallel: usize,
     /// Download chunk bytes (> 0); up to one chunk after the offset = a single GET.
@@ -84,6 +87,7 @@ pub struct Tuning {
 impl Default for Tuning {
     fn default() -> Self {
         Self {
+            files: 32,
             parallel: 8,
             chunk: 8 * MIB,
             tries: 3,
@@ -112,6 +116,9 @@ impl Tuning {
                 .map(|n| n.clamp(lo, hi))
         };
         let secs = |n: i64| Duration::from_secs(n as u64);
+        if let Some(n) = int("parallel_files", 1, 64) {
+            t.files = n as usize;
+        }
         if let Some(n) = int("download_parallel", 1, 32) {
             t.parallel = n as usize;
         }
@@ -276,12 +283,10 @@ mod tests {
         for i in items {
             let key = i["key"].as_str().unwrap();
             keys.push(key);
-            if key == "parallel_files" {
-                continue; // read by the host (copy jobs), not by the plugin
-            }
             let (lo, hi, def) = (num(i, "min"), num(i, "max"), num(i, "default"));
             let at = |n: i64| Tuning::parse(&format!("{key} = {n}"));
             let field = |t: Tuning| match key {
+                "parallel_files" => t.files as i64,
                 "download_parallel" => t.parallel as i64,
                 "download_chunk_mib" => (t.chunk / MIB) as i64,
                 "download_retries" => i64::from(t.tries),

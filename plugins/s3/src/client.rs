@@ -1,8 +1,9 @@
 //! Signed S3 HTTP requests (ureq, blocking): URL style, region redirects, retries, error mapping.
-use crate::config::Config;
+use crate::config::{Config, Flavor};
 use crate::settings::{self, Tuning};
 use crate::sign::{self, Canonical};
 use commander_plugin_abi::{self as abi, Status};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Mutex, PoisonError};
@@ -38,7 +39,7 @@ pub struct Req<'a> {
     pub bucket: Option<&'a str>,
     pub key: &'a str,
     pub query: Vec<(&'static str, String)>,
-    pub headers: Vec<(&'static str, String)>,
+    pub headers: Vec<(Cow<'static, str>, String)>,
     pub body: &'a [u8],
     /// Retry 5xx / network errors (off for non-idempotent CreateMultipartUpload).
     pub retry: bool,
@@ -79,8 +80,9 @@ impl<'a> Req<'a> {
         self
     }
 
-    pub fn h(mut self, k: &'static str, v: impl Into<String>) -> Self {
-        self.headers.push((k, v.into()));
+    /// `k` lowercase (a copied object's `x-amz-meta-*` names are not static).
+    pub fn h(mut self, k: impl Into<Cow<'static, str>>, v: impl Into<String>) -> Self {
+        self.headers.push((k.into(), v.into()));
         self
     }
 
@@ -177,6 +179,10 @@ impl Client {
             .unwrap_or_else(|| self.cfg.region.clone())
     }
 
+    pub fn flavor(&self) -> Flavor {
+        self.cfg.flavor
+    }
+
     /// (scheme, host, encoded path).
     #[cfg(test)]
     pub fn profile(&self) -> &str {
@@ -227,7 +233,7 @@ impl Client {
         }
         let (amz, plain): (Vec<_>, Vec<_>) =
             r.headers.iter().partition(|(k, _)| k.starts_with("x-amz-"));
-        signed.extend(amz.iter().map(|(k, v)| ((*k).to_owned(), v.clone())));
+        signed.extend(amz.iter().map(|(k, v)| (k.to_string(), v.clone())));
         signed.sort();
         let auth = sign::authorization(
             &self.cfg.creds,
@@ -247,7 +253,7 @@ impl Client {
         };
         let mut b = Request::builder().method(r.method).uri(url);
         let all = signed.iter().map(|(k, v)| (k.as_str(), v));
-        for (k, v) in all.chain(plain.iter().map(|(k, v)| (*k, v))) {
+        for (k, v) in all.chain(plain.iter().map(|(k, v)| (k.as_ref(), v))) {
             b = b.header(k, v.as_str());
         }
         b = b.header("authorization", auth);
@@ -352,6 +358,15 @@ impl Client {
                 &code,
                 format!("{}: {code}: {msg}", r.what(self.cfg.flavor.scheme())),
             )),
+            // Fail closed: a 200 whose body is not XML may be a CopyObject / Complete error
+            // we could not read; never take it for success (the source would be deleted).
+            None if !crate::xml::well_formed(&text) => Err(Error::new(
+                abi::IO,
+                format!(
+                    "{}: unreadable answer (HTTP 200)",
+                    r.what(self.cfg.flavor.scheme())
+                ),
+            )),
             None => Ok(text),
         }
     }
@@ -441,7 +456,8 @@ mod tests {
                 403,
                 "<Error><Code>RequestTimeTooSkewed</Code><Message>late</Message></Error>".into(),
             ),
-            ("GET", "/b/ok") => (200, "hi".into()),
+            ("GET", "/b/ok") => (200, "<Ok>hi</Ok>".into()),
+            ("GET", "/b/garbled") => (200, "hi".into()),
             _ => (404, String::new()),
         });
         let c = client(Some(&url), true);
@@ -455,8 +471,11 @@ mod tests {
         );
         assert_eq!(
             c.send_text(&Req::new("GET", Some("b"), "ok")).unwrap(),
-            "hi"
+            "<Ok>hi</Ok>"
         );
+        // Fail closed: a 200 that is not XML is never taken for success.
+        let e = c.send_text(&Req::new("GET", Some("b"), "garbled"));
+        assert_eq!(e.unwrap_err().status, abi::IO);
     }
 
     fn client(endpoint: Option<&str>, path_style: bool) -> Client {

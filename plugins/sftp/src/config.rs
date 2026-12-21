@@ -1,7 +1,8 @@
 //! Where to connect: a mount's authority is a bookmark name from `sftp.toml` or
 //! `[user@]host[:port]`, then completed from `~/.ssh/config` (what the bookmark or URL gives
-//! wins). Passwords come only from bookmarks, key passphrases only from the host prompt; neither
-//! reaches error text or `Debug`.
+//! wins). Passwords come from bookmarks or the host prompt (a bookmark without one: asked on
+//! connect, kept in memory only), key passphrases only from the host prompt; neither reaches
+//! error text or `Debug`.
 use crate::ssh_config::{self, Tokens};
 use commander_plugin_abi::url;
 use serde::Deserialize;
@@ -17,7 +18,7 @@ pub struct Spec {
     pub host: String,
     pub port: Option<u16>,
     pub user: Option<String>,
-    pub pass: Option<String>,
+    pub pass: Option<Zeroizing<String>>,
     pub identity: Option<PathBuf>,
 }
 
@@ -37,7 +38,7 @@ pub struct Target {
     pub host: String,
     pub port: u16,
     pub user: String,
-    pub pass: Option<String>,
+    pub pass: Option<Zeroizing<String>>,
     /// Key files (bookmark `identity`, then `~/.ssh/config` `IdentityFile`s); empty = agent +
     /// `~/.ssh/id_*`.
     pub identities: Vec<PathBuf>,
@@ -64,7 +65,7 @@ impl fmt::Debug for Target {
 
 /// Also shown by the connect dialog.
 pub const NO_URL_PASSWORD: &str = "sftp: no passwords in sftp:// addresses (they show in the path bar and history): \
-     put it in a bookmark in sftp.toml, or use ssh-agent / a key file";
+     leave it out (it is asked for on connect), put it in a bookmark in sftp.toml, or use ssh-agent / a key file";
 
 const PORT: u16 = 22;
 
@@ -188,7 +189,7 @@ pub fn parse_bookmarks(text: &str) -> Result<Bookmarks, String> {
                 user: b.user.filter(|u| !u.is_empty()),
                 host: b.host,
                 port: b.port,
-                pass: b.password.filter(|p| !p.is_empty()),
+                pass: b.password.filter(|p| !p.is_empty()).map(Zeroizing::new),
                 identity: b
                     .identity
                     .filter(|p| !p.is_empty())
@@ -282,7 +283,7 @@ mod tests {
             (w.host.as_str(), w.port, w.user.as_str()),
             ("example.com", 2222, "me")
         );
-        assert_eq!(w.pass.as_deref(), Some("pw"));
+        assert_eq!(w.pass.as_deref().map(String::as_str), Some("pw"));
         if let Some(h) = &home {
             assert_eq!(w.identities, [h.join(".ssh/work")]);
         }
@@ -379,7 +380,7 @@ mod tests {
     #[test]
     fn debug_hides_secrets() {
         let mut x = done(spec("h", None, Some("u")));
-        x.pass = Some("hunter2".into());
+        x.pass = Some(Zeroizing::new("hunter2".into()));
         x.passphrase = Some(Zeroizing::new("sesame".into()));
         let s = format!("{x:?}");
         assert!(
@@ -387,7 +388,7 @@ mod tests {
             "{s}"
         );
         let mut sp = spec("h", None, None);
-        sp.pass = Some("hunter2".into());
+        sp.pass = Some(Zeroizing::new("hunter2".into()));
         assert!(!format!("{sp:?}").contains("hunter2"));
         assert!(path().is_none_or(|p| p.ends_with("sftp.toml") || p.is_absolute()));
     }

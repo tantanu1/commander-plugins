@@ -5,13 +5,14 @@
 use crate::config::{self, Target};
 use crate::ssh::{self, Conn};
 use crate::ssh_config;
-use commander_plugin_abi::auth::HostKey;
+use commander_plugin_abi::auth::{HostKey, Passphrase};
 use commander_plugin_abi::glue::{Error, Item, PART_TRIES, Result, part_name, valid_name};
 use commander_plugin_abi::{self as abi, archive_url};
 use russh_sftp::client::SftpSession;
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::fs::{File, Metadata};
 use russh_sftp::protocol::{OpenFlags, StatusCode};
+use std::collections::BTreeSet;
 use std::io::{Read, SeekFrom};
 use std::sync::{Arc, Mutex, PoisonError};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
@@ -136,9 +137,35 @@ fn dial_user(t: &Target) -> Result<Conn> {
     ssh::connect(t, &ssh::Env::user())
 }
 
+/// Mounts (authority) whose last `NEED_PASSPHRASE` asked for the account password: their
+/// `open` secret is that password, not a key passphrase. Names only, never a secret.
+/// Process-wide: tests give each mount a unique name.
+static PASSWORD_MOUNTS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+fn password_mounts() -> std::sync::MutexGuard<'static, BTreeSet<String>> {
+    PASSWORD_MOUNTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Records what a dial of `mount` asked the user for (see [`PASSWORD_MOUNTS`]).
+fn noted(mount: &str, r: Result<Conn>) -> Result<Conn> {
+    if let Err(e) = &r
+        && e.status == abi::NEED_PASSPHRASE
+    {
+        match Passphrase::parse(&e.msg).password {
+            true => password_mounts().insert(mount.to_owned()),
+            false => password_mounts().remove(mount),
+        };
+    }
+    r
+}
+
 pub struct Sftp {
     /// `None` = the `sftp://` top (bookmark list).
     target: Option<Target>,
+    /// The mount's authority (bookmark name or `[user@]host[:port]`).
+    mount: String,
     conn: Mutex<Option<Arc<Conn>>>,
     dial: Dial,
     /// Bookmark source (`sftp.toml`; injected by tests).
@@ -151,8 +178,9 @@ pub struct Sftp {
 
 impl Sftp {
     /// `config` = `sftp://<authority>` (empty = bookmark list).
-    /// A secret after `archive_url::SECRET_SEP` = the key passphrase the user typed after a
-    /// `NEED_PASSPHRASE`, or the host key fingerprint trusted after an `UNKNOWN_HOST_KEY`.
+    /// A secret after `archive_url::SECRET_SEP` = what the user typed after a `NEED_PASSPHRASE`
+    /// (the account password if it asked for one, else the key passphrase; used for this mount
+    /// only, never saved), or the host key fingerprint trusted after an `UNKNOWN_HOST_KEY`.
     pub fn open(config: &str) -> Result<Self> {
         Self::open_with(config, config::bookmarks, ssh_config::user_text, dial_user)
     }
@@ -169,6 +197,7 @@ impl Sftp {
             .ok_or_else(|| Error::new(abi::INVALID, "sftp: mount must be sftp://..."))?;
         let mut fs = Self {
             target: None,
+            mount: auth.to_owned(),
             conn: Mutex::default(),
             dial,
             marks,
@@ -180,11 +209,18 @@ impl Sftp {
                 config::resolve_in(auth, marks, &ssh()).map_err(|m| Error::new(abi::INVALID, m))?;
             match secret.map(|s| (HostKey::trusted(s), s)) {
                 Some((Some(fp), _)) => t.trust = Some(fp.to_owned()),
+                // A key of this mount still waiting for its passphrase: a stale passphrase
+                // prompt answered; never send it to the server as the password.
+                Some((None, s))
+                    if password_mounts().contains(auth) && !ssh::awaits_passphrase(&t) =>
+                {
+                    t.pass = Some(Zeroizing::new(s.to_owned()))
+                }
                 Some((None, s)) => t.passphrase = Some(Zeroizing::new(s.to_owned())),
                 None => {}
             }
             // Connect now: a wrong host/key fails the mount, not the first listing.
-            let c = dial(&t)?;
+            let c = noted(auth, dial(&t))?;
             // Best effort: a server without realpath only loses `~` and drive mapping.
             let home = ssh::rt()?.block_on(c.sftp.canonicalize("."));
             fs.home = home.ok().and_then(|h| h.into_string().ok());
@@ -214,7 +250,7 @@ impl Sftp {
         if let Some(c) = g.as_ref().filter(|c| !c.closed()) {
             return Ok(Arc::clone(c));
         }
-        let c = Arc::new((self.dial)(t)?);
+        let c = Arc::new(noted(&self.mount, (self.dial)(t))?);
         *g = Some(Arc::clone(&c));
         Ok(c)
     }
@@ -1083,6 +1119,118 @@ mod tests {
             e.msg
         );
         assert_eq!(names(&fs, "e"), [], "a really empty dir stays empty");
+    }
+
+    /// The SSH test server of [`bookmark_without_password_asks_on_connect`] and its scratch dir
+    /// (`sftp.toml` + `known_hosts`): `Marks` / `Dial` are plain fns.
+    static PW_SERVER: std::sync::OnceLock<(u16, std::path::PathBuf)> = std::sync::OnceLock::new();
+
+    fn pw_server() -> &'static (u16, std::path::PathBuf) {
+        PW_SERVER.get_or_init(|| {
+            let st = Shared::default();
+            st.lock().unwrap().tree.insert("/hello".into(), None);
+            let port = fake::ssh_server(st, "hunter2-pw");
+            let d = std::env::temp_dir().join(format!("cmdr-sftp-ask-{}", std::process::id()));
+            std::fs::create_dir_all(&d).unwrap();
+            let name = crate::known_hosts::lookup_name("127.0.0.1", port);
+            std::fs::write(
+                d.join("known_hosts"),
+                format!("{name} {}\n", fake::HOST_PUB),
+            )
+            .unwrap();
+            let enc = d.join("enc");
+            std::fs::write(&enc, fake::ENCRYPTED_KEY).unwrap();
+            let marks = format!(
+                "[box]\nhost = \"127.0.0.1\"\nport = {port}\nuser = \"me\"\n\
+                 [boxkey]\nhost = \"127.0.0.1\"\nport = {port}\nuser = \"me\"\nidentity = '{}'\n",
+                enc.display()
+            );
+            std::fs::write(d.join("sftp.toml"), marks).unwrap();
+            (port, d)
+        })
+    }
+
+    fn pw_marks() -> std::result::Result<Bookmarks, String> {
+        config::parse_bookmarks(&std::fs::read_to_string(pw_server().1.join("sftp.toml")).unwrap())
+    }
+
+    fn pw_dial(t: &Target) -> Result<Conn> {
+        let env = ssh::Env {
+            known_hosts: Some(pw_server().1.join("known_hosts")),
+            default_keys: Vec::new(),
+            agent: false, // never the developer's real agent
+            timeout: ssh::TIMEOUT,
+        };
+        ssh::connect(t, &env)
+    }
+
+    /// A bookmark without a password: the host is asked (wrong -> asked again, saying so), the
+    /// typed one logs in, re-dials reuse it, and it is written nowhere.
+    #[test]
+    fn bookmark_without_password_asks_on_connect() {
+        let (port, d) = pw_server();
+        let open = |secret: Option<&str>| {
+            let url = match secret {
+                Some(s) => format!("sftp://box{}{s}", archive_url::SECRET_SEP),
+                None => "sftp://box".into(),
+            };
+            Sftp::open_with(&url, pw_marks, String::new, pw_dial)
+        };
+        let asked = |secret| {
+            let e = open(secret).err().expect("asks");
+            assert_eq!(e.status, abi::NEED_PASSPHRASE, "{}", e.msg);
+            assert!(!e.msg.contains("hunter2"), "{}", e.msg);
+            Passphrase::parse(&e.msg)
+        };
+        let p = asked(None);
+        let who = format!("me@[127.0.0.1]:{port}");
+        assert!(p.password && !p.wrong && p.key == who, "{p:?}");
+        assert!(
+            password_mounts().contains("box"),
+            "the next secret is the password"
+        );
+        let p = asked(Some("hunter2"));
+        assert!(p.password && p.wrong, "wrong: asked again: {p:?}");
+        let fs = open(Some("hunter2-pw")).unwrap();
+        assert_eq!(names(&fs, "")[0].0, "hello");
+        // A dropped connection re-dials with the typed password: no new prompt.
+        fs.drop_conn(&fs.session().unwrap());
+        assert_eq!(names(&fs, "").len(), 1);
+        let t = fs.target.as_ref().unwrap();
+        assert!(!format!("{t:?}").contains("hunter2"), "{t:?}");
+        // Saved nowhere: the bookmark and known_hosts are as they were.
+        for f in ["sftp.toml", "known_hosts"] {
+            let text = std::fs::read_to_string(d.join(f)).unwrap();
+            assert!(
+                !text.contains("password") && !text.contains("hunter2"),
+                "{f}: {text}"
+            );
+        }
+        assert!(pw_marks().unwrap()["box"].pass.is_none());
+    }
+
+    /// A stale key-passphrase prompt answered after the mount moved on to asking for the
+    /// password: while that key still waits for its passphrase, the secret goes to the key,
+    /// never to the server as the password.
+    #[test]
+    fn a_passphrase_is_never_sent_as_the_password() {
+        let open = |secret: &str| {
+            let url = format!("sftp://boxkey{}{secret}", archive_url::SECRET_SEP);
+            Sftp::open_with(&url, pw_marks, String::new, pw_dial)
+        };
+        let e = Sftp::open_with("sftp://boxkey", pw_marks, String::new, pw_dial)
+            .err()
+            .expect("asks");
+        assert!(
+            !Passphrase::parse(&e.msg).password,
+            "the key first: {}",
+            e.msg
+        );
+        assert!(!password_mounts().contains("boxkey"));
+        // As if another panel's password prompt for this mount came in between.
+        password_mounts().insert("boxkey".into());
+        let fs = open("secret").expect("the passphrase unlocked the key");
+        assert_eq!(fs.target.as_ref().unwrap().pass, None);
     }
 
     /// Live server: `COMMANDER_SFTP_TEST_URL=sftp://user@host[:port]/dir` (auth: agent or

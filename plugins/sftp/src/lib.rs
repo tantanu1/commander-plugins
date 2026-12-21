@@ -1,8 +1,9 @@
 //! SFTP vfs plugin (C ABI v1): `sftp://[user@]host[:port]/path`, `sftp://<bookmark>` from
 //! `sftp.toml`, `sftp://` = bookmark list; hosts may be `~/.ssh/config` aliases. Auth: key
 //! files (passphrase via `NEED_PASSPHRASE` + the host prompt), ssh-agent / Pageant, bookmark
-//! password; host keys must be in `~/.ssh/known_hosts`. This file only maps `fs` onto the
-//! shared ABI glue.
+//! password, else the password from the host prompt (`NEED_PASSPHRASE` + `password=1`; memory
+//! only, never saved); host keys must be in `~/.ssh/known_hosts`. This file only maps `fs` onto
+//! the shared ABI glue.
 mod config;
 #[cfg(test)]
 mod fake;

@@ -3,7 +3,7 @@
 id = "gcs"
 name = "Google Cloud Storage"
 description = "Browse Google Cloud Storage buckets as a drive: gs://<connection>/bucket/path. Sign in with an HMAC key (installs the s3 plugin's library with it)."
-version = "0.1.0"
+version = "0.1.1"
 abi = 1
 transport = "dylib"
 kinds = ["vfs"]
@@ -31,7 +31,7 @@ label = "Files at once"
 min = 1
 max = 64
 default = 32
-help = "Files one copy job (F5 / F6 to or from GCS) transfers at once (Commander 0.0.65+). Many small files go much faster with more; large files also split into parallel ranges / parts (below), within a shared memory budget."
+help = "Files one copy job (F5 / F6 to or from GCS) transfers at once (Commander 0.0.65+). Many small files go much faster with more; large files also split into parallel ranges / parts (below), within a shared memory budget. Also the objects a move / rename inside one connection copies (and on GCS deletes) at once."
 
 [[settings.items]]
 key = "download_parallel"

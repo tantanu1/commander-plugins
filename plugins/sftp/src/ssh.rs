@@ -1,6 +1,6 @@
 //! SSH transport: one shared tokio runtime (host threads `block_on` it), connect + host-key
-//! check against `known_hosts` + auth (agent, key files, bookmark password), then the `sftp`
-//! subsystem. Secrets never reach error text.
+//! check against `known_hosts` + auth (agent, key files, bookmark or prompted password), then
+//! the `sftp` subsystem. Secrets never reach error text.
 use crate::config::{self, Target};
 use crate::known_hosts;
 use commander_plugin_abi as abi;
@@ -8,10 +8,11 @@ use commander_plugin_abi::auth::{HostKey, Passphrase};
 use commander_plugin_abi::glue::{Error, Result};
 use commander_plugin_abi::url;
 use data_encoding::BASE64;
-use russh::client::{self, Handle};
+use russh::client::{self, AuthResult, Handle};
 use russh::keys::{
     self, Algorithm, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate,
 };
+use russh::{MethodKind, MethodSet};
 use russh_sftp::client::SftpSession;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -267,6 +268,21 @@ fn asked() -> std::sync::MutexGuard<'static, BTreeSet<PathBuf>> {
     ASKED.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// One of the key files [`plan`] tries for `t` (its identities, else the user's default
+/// `~/.ssh/id_*`) still waits for the passphrase a `NEED_PASSPHRASE` asked for.
+pub fn awaits_passphrase(t: &Target) -> bool {
+    let defaults;
+    let keys = match t.identities.is_empty() {
+        true => {
+            defaults = Env::user().default_keys;
+            &defaults
+        }
+        false => &t.identities,
+    };
+    let a = asked();
+    keys.iter().any(|k| a.contains(k))
+}
+
 /// Load key file `p`; an encrypted one with its cached passphrase, else, if the user was asked
 /// about `p`, with `fresh` (the one just typed: taken, so it is tried on one key only); cached
 /// when it works.
@@ -299,14 +315,99 @@ fn load_key(
     }
 }
 
+/// `r` let us in; a refusal records what the server still takes.
+fn passed(r: AuthResult, methods: &mut Option<MethodSet>) -> bool {
+    match r {
+        AuthResult::Success => true,
+        AuthResult::Failure {
+            remaining_methods, ..
+        } => {
+            *methods = Some(remaining_methods);
+            false
+        }
+    }
+}
+
+/// How the server takes a password: `password`, else `keyboard-interactive` (PAM servers with
+/// `PasswordAuthentication no`), else not at all (`None`).
+fn password_method(m: &MethodSet) -> Option<MethodKind> {
+    [MethodKind::Password, MethodKind::KeyboardInteractive]
+        .into_iter()
+        .find(|k| m.contains(k))
+}
+
+/// [`password_method`] from the server's last refusal (`methods`), else by asking it (`auth
+/// none`). Outer `None` = that let us in. Asked before the password is sent, as a refused
+/// password may drop the method from the list (russh servers do).
+async fn takes_password(
+    s: &mut Handle<Client>,
+    user: &str,
+    methods: &Option<MethodSet>,
+) -> std::result::Result<Option<Option<MethodKind>>, russh::Error> {
+    Ok(match methods {
+        Some(m) => Some(password_method(m)),
+        None => match s.authenticate_none(user).await? {
+            AuthResult::Success => None,
+            AuthResult::Failure {
+                remaining_methods, ..
+            } => Some(password_method(&remaining_methods)),
+        },
+    })
+}
+
+/// Keyboard-interactive with `pass`: answers the first hidden question (rounds without a
+/// question: no answer), at most [`KBD_ROUNDS`] rounds. `None` = it asked something else (a
+/// second hidden question such as an OTP, a visible one, several at once): we give up, never
+/// sending the password twice.
+async fn kbd_password(
+    s: &mut Handle<Client>,
+    user: &str,
+    pass: &str,
+    methods: &mut Option<MethodSet>,
+) -> std::result::Result<Option<bool>, russh::Error> {
+    use client::KeyboardInteractiveAuthResponse as R;
+    let mut r = s
+        .authenticate_keyboard_interactive_start(user, None)
+        .await?;
+    let mut answered = false;
+    for _ in 0..KBD_ROUNDS {
+        let answers = match r {
+            R::Success => return Ok(Some(true)),
+            R::Failure {
+                remaining_methods, ..
+            } => {
+                *methods = Some(remaining_methods);
+                return Ok(Some(false));
+            }
+            R::InfoRequest { prompts, .. } => match prompts.as_slice() {
+                [] => Vec::new(),
+                [p] if !p.echo && !answered => {
+                    answered = true;
+                    vec![pass.to_owned()]
+                }
+                _ => return Ok(None),
+            },
+        };
+        r = s.authenticate_keyboard_interactive_respond(answers).await?;
+    }
+    Ok(matches!(r, R::Success).then_some(true))
+}
+
+/// Keyboard-interactive rounds answered before giving up.
+const KBD_ROUNDS: usize = 3;
+
 /// Runs [`plan`]; `Err` lists what was tried (never a secret). All failed and a key file needs
-/// a passphrase: `NEED_PASSPHRASE` for the first such key (the host asks and reopens).
+/// a passphrase: `NEED_PASSPHRASE` for the first such key (the host asks and reopens). Else, no
+/// password (or a refused one) and the server takes passwords: `NEED_PASSPHRASE` +
+/// `password=1` for `user@host` (the host asks; the answer is used for this mount only).
 async fn authenticate(s: &mut Handle<Client>, t: &Target, env: &Env) -> Result<()> {
     let name = format!("{}@{}", t.user, known_hosts::lookup_name(&t.host, t.port));
     let io = |e: russh::Error| Error::new(abi::IO, format!("sftp: {name}: {e}"));
     let rsa = s.best_supported_rsa_hash().await.map_err(io)?.flatten();
     let mut tried = Vec::new();
     let mut fresh = t.passphrase.clone();
+    let mut methods = None;
+    let mut offered = None;
     let mut ask: Option<(PathBuf, Passphrase)> = None;
     for a in plan(t, env) {
         let ok = match &a {
@@ -320,7 +421,9 @@ async fn authenticate(s: &mut Handle<Client>, t: &Target, env: &Env) -> Result<(
                 for id in ids {
                     let key = id.public_key().into_owned();
                     let r = s.authenticate_publickey_with(&t.user, key, rsa, &mut ag);
-                    if r.await.is_ok_and(|r| r.success()) {
+                    if let Ok(r) = r.await
+                        && passed(r, &mut methods)
+                    {
                         ok = true;
                         break;
                     }
@@ -333,10 +436,8 @@ async fn authenticate(s: &mut Handle<Client>, t: &Target, env: &Env) -> Result<(
                     Ok(k) => {
                         tried.push(shown.to_string());
                         let k = PrivateKeyWithHashAlg::new(Arc::new(k), rsa);
-                        s.authenticate_publickey(&t.user, k)
-                            .await
-                            .map_err(io)?
-                            .success()
+                        let r = s.authenticate_publickey(&t.user, k).await.map_err(io)?;
+                        passed(r, &mut methods)
                     }
                     Err(KeyErr::Locked { wrong }) => {
                         let (why, msg) = match wrong {
@@ -362,12 +463,38 @@ async fn authenticate(s: &mut Handle<Client>, t: &Target, env: &Env) -> Result<(
                 }
             }
             Auth::Password => {
-                tried.push("password".into());
-                let pass = t.pass.clone().unwrap_or_default();
-                s.authenticate_password(&t.user, pass)
-                    .await
-                    .map_err(io)?
-                    .success()
+                let Some(how) = takes_password(s, &t.user, &methods).await.map_err(io)? else {
+                    return Ok(());
+                };
+                offered = Some(how);
+                let pass = t.pass.as_deref().map_or("", String::as_str);
+                match how {
+                    None => {
+                        tried.push("password (the server takes none)".into());
+                        false
+                    }
+                    Some(MethodKind::Password) => {
+                        tried.push("password".into());
+                        let r = s.authenticate_password(&t.user, pass).await.map_err(io)?;
+                        passed(r, &mut methods)
+                    }
+                    Some(_) => {
+                        let r = kbd_password(s, &t.user, pass, &mut methods).await;
+                        match r.map_err(io)? {
+                            Some(ok) => {
+                                tried.push("password (keyboard-interactive)".into());
+                                ok
+                            }
+                            None => {
+                                tried.push(
+                                    "keyboard-interactive (asks more than a password)".into(),
+                                );
+                                offered = Some(None);
+                                false
+                            }
+                        }
+                    }
+                }
             }
         };
         if ok {
@@ -377,6 +504,27 @@ async fn authenticate(s: &mut Handle<Client>, t: &Target, env: &Env) -> Result<(
     if let Some((key, p)) = ask {
         asked().insert(key);
         return Err(Error::new(abi::NEED_PASSPHRASE, p.detail()));
+    }
+    let offered = match offered {
+        Some(how) => how,
+        None => match takes_password(s, &t.user, &methods).await.map_err(io)? {
+            Some(how) => how,
+            None => return Ok(()),
+        },
+    };
+    // No password or a refused one, and the server takes passwords: the host asks the user.
+    if offered.is_some() {
+        let why = match t.pass.is_some() {
+            true => "wrong password",
+            false => "password needed",
+        };
+        let x = Passphrase {
+            msg: format!("sftp: {why} for {name}"),
+            key: name,
+            wrong: t.pass.is_some(),
+            password: true,
+        };
+        return Err(Error::new(abi::NEED_PASSPHRASE, x.detail()));
     }
     let tried = match tried.is_empty() {
         true => "nothing: no agent, key file or bookmark password".to_owned(),
@@ -501,7 +649,7 @@ mod tests {
             host: "h".into(),
             port: 22,
             user: "u".into(),
-            pass: pass.then(|| "pw".into()),
+            pass: pass.then(|| Zeroizing::new("pw".into())),
             identities: identity.into_iter().map(Into::into).collect(),
             identities_only: false,
             passphrase: None,
@@ -567,7 +715,7 @@ mod tests {
             host: "127.0.0.1".into(),
             port,
             user: "me".into(),
-            pass: pass.map(Into::into),
+            pass: pass.map(|p| Zeroizing::new(p.into())),
             identities: identity.into_iter().map(Into::into).collect(),
             identities_only: false,
             passphrase: None,
@@ -608,7 +756,24 @@ mod tests {
         let c = connect(&local(port, Some("pw"), None), &e).unwrap();
         assert!(list(&c).contains(&"hello".to_string()));
         assert!(!c.closed());
-        let err = connect(&local(port, Some("wrong-pw"), None), &e)
+        // No password, or a refused one: the host is asked for it (account named, no secret).
+        let ask = |pass| {
+            let err = connect(&local(port, pass, None), &e).err().unwrap();
+            assert_eq!(err.status, abi::NEED_PASSPHRASE, "{}", err.msg);
+            assert!(!err.msg.contains("wrong-pw"), "{}", err.msg);
+            Passphrase::parse(&err.msg)
+        };
+        let who = format!("me@[127.0.0.1]:{port}");
+        let p = ask(None);
+        assert!(p.password && !p.wrong && p.key == who, "{p:?}");
+        assert!(p.msg.contains("password needed"), "{}", p.msg);
+        let p = ask(Some("wrong-pw"));
+        assert!(p.password && p.wrong && p.key == who, "{p:?}");
+        assert!(p.msg.contains("wrong password"), "{}", p.msg);
+        // A server that takes no passwords: never asks, says what was tried.
+        let keys_only = fake::ssh_server(served(), "");
+        let e = env(&d, keys_only, &format!("{{name}} {}\n", fake::HOST_PUB));
+        let err = connect(&local(keys_only, Some("wrong-pw"), None), &e)
             .err()
             .unwrap();
         assert_eq!(err.status, abi::AUTH);
@@ -620,9 +785,56 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
+    /// PAM style (`PasswordAuthentication no`): the password goes by keyboard-interactive,
+    /// and is asked for like a plain one.
+    #[test]
+    fn keyboard_interactive_password() {
+        let port = fake::ssh_server(served(), "kbd:hunter2-pw");
+        let d = scratch("kbd");
+        let e = env(&d, port, &format!("{{name}} {}\n", fake::HOST_PUB));
+        let c = connect(&local(port, Some("hunter2-pw"), None), &e).unwrap();
+        assert!(list(&c).contains(&"hello".to_string()));
+        for (pass, wrong) in [(None, false), (Some("hunter2"), true)] {
+            let err = connect(&local(port, pass, None), &e).err().unwrap();
+            assert_eq!(err.status, abi::NEED_PASSPHRASE, "{}", err.msg);
+            assert!(!err.msg.contains("hunter2"), "{}", err.msg);
+            let p = Passphrase::parse(&err.msg);
+            assert!(p.password && p.wrong == wrong, "{p:?}");
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Password, then a hidden OTP ("Verification code:"): the password is never sent as the
+    /// code; it gives up with AUTH instead of asking for the password again and again.
+    #[test]
+    fn keyboard_interactive_otp_gives_up() {
+        let port = fake::ssh_server(served(), "otp:hunter2-pw");
+        let d = scratch("otp");
+        let e = env(&d, port, &format!("{{name}} {}\n", fake::HOST_PUB));
+        let err = connect(&local(port, Some("hunter2-pw"), None), &e)
+            .err()
+            .unwrap();
+        assert_eq!(err.status, abi::AUTH, "{}", err.msg);
+        assert!(err.msg.contains("asks more than a password"), "{}", err.msg);
+        assert!(!err.msg.contains("hunter2"), "{}", err.msg);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn password_method_prefers_password() {
+        use MethodKind::{KeyboardInteractive, Password, PublicKey};
+        let m = |k: &[MethodKind]| password_method(&k.into());
+        assert_eq!(
+            m(&[PublicKey, KeyboardInteractive, Password]),
+            Some(Password)
+        );
+        assert_eq!(m(&[KeyboardInteractive]), Some(KeyboardInteractive));
+        assert_eq!(m(&[PublicKey]), None);
+    }
+
     #[test]
     fn key_file_login_and_encrypted_key() {
-        let port = fake::ssh_server(served(), "pw");
+        let port = fake::ssh_server(served(), ""); // keys only: a failure is AUTH, not a prompt
         let d = scratch("key");
         let e = env(&d, port, &format!("{{name}} {}\n", fake::HOST_PUB));
         let key = d.join("id");
@@ -678,7 +890,7 @@ mod tests {
         // A password that works wins over asking.
         passphrases().remove(&enc);
         let t = Target {
-            pass: Some("pw".into()),
+            pass: Some(Zeroizing::new("pw".into())),
             ..with(None)
         };
         assert!(connect(&t, &e).is_ok());

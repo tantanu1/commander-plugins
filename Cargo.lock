@@ -649,6 +649,7 @@ version = "0.0.69"
 dependencies = [
  "commander_plugin_abi",
  "hmac 0.12.1",
+ "md-5 0.10.6",
  "roxmltree",
  "sha2 0.10.9",
  "toml",

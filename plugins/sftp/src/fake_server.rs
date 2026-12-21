@@ -551,6 +551,9 @@ struct SshSrv {
     /// Accepted client keys ([`USER_KEY`], [`ENCRYPTED_KEY`]).
     keys: Vec<PublicKey>,
     chans: HashMap<ChannelId, Channel<Msg>>,
+    /// Keyboard-interactive asks a hidden "Verification code:" after the right password (and
+    /// refuses every code); `true` once the password was right.
+    otp: Option<bool>,
 }
 
 impl russh::server::Handler for SshSrv {
@@ -564,6 +567,37 @@ impl russh::server::Handler for SshSrv {
         Ok(match pw == self.pass {
             true => Auth::Accept,
             false => Auth::reject(),
+        })
+    }
+
+    /// One hidden question, "Password: " (PAM style); the answer must be the password.
+    async fn auth_keyboard_interactive<'a>(
+        &'a mut self,
+        _user: &str,
+        _submethods: &str,
+        response: Option<russh::server::Response<'a>>,
+    ) -> std::result::Result<Auth, Self::Error> {
+        Ok(match response {
+            None => Auth::Partial {
+                name: "".into(),
+                instructions: "".into(),
+                prompts: vec![("Password: ".into(), false)].into(),
+            },
+            Some(mut r) => {
+                let right = r.next().is_some_and(|a| a.as_ref() == self.pass.as_bytes());
+                match (self.otp, right) {
+                    (Some(false), true) => {
+                        self.otp = Some(true);
+                        Auth::Partial {
+                            name: "".into(),
+                            instructions: "".into(),
+                            prompts: vec![("Verification code: ".into(), false)].into(),
+                        }
+                    }
+                    (None, true) => Auth::Accept,
+                    _ => Auth::reject(),
+                }
+            }
         })
     }
 
@@ -608,8 +642,15 @@ impl russh::server::Handler for SshSrv {
 }
 
 /// SSH server on 127.0.0.1 serving `st` (on `rt`) (host key [`HOST_KEY`], password `pass`, client key
-/// [`USER_KEY`]); returns the port.
+/// [`USER_KEY`]); `pass` empty = keys only (no password method offered); `kbd:<pass>` = the
+/// password only by keyboard-interactive (PAM style); `otp:<pass>` = that, then a hidden
+/// verification code nobody knows. Returns the port.
 pub fn ssh_server(rt: &Runtime, st: Shared, pass: &'static str) -> u16 {
+    let (kbd, otp, pass) = match (pass.strip_prefix("kbd:"), pass.strip_prefix("otp:")) {
+        (Some(p), _) => (true, false, p),
+        (_, Some(p)) => (true, true, p),
+        _ => (false, false, pass),
+    };
     let l = rt
         .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
         .unwrap();
@@ -623,6 +664,14 @@ pub fn ssh_server(rt: &Runtime, st: Shared, pass: &'static str) -> u16 {
         // russh's session loop, so the client's WINDOW_ADJUST is never read: deadlock (a russh
         // server limit, not OpenSSH's). Room for every request a parallel copy has in flight.
         channel_buffer_size: 1 << 14,
+        methods: {
+            use russh::MethodKind::{KeyboardInteractive, PublicKey};
+            match (pass.is_empty(), kbd) {
+                (true, _) => (&[PublicKey][..]).into(),
+                (false, true) => (&[PublicKey, KeyboardInteractive][..]).into(),
+                (false, false) => russh::server::Config::default().methods,
+            }
+        },
         ..Default::default()
     });
     // An encrypted key's public half is readable without the passphrase.
@@ -636,6 +685,7 @@ pub fn ssh_server(rt: &Runtime, st: Shared, pass: &'static str) -> u16 {
                 pass,
                 keys: keys.clone(),
                 chans: HashMap::new(),
+                otp: otp.then_some(false),
             };
             let cfg = Arc::clone(&cfg);
             tokio::spawn(async move {

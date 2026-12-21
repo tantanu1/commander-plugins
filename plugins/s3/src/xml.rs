@@ -19,8 +19,10 @@ pub struct Page {
     pub next: Option<String>,
 }
 
+/// Whitespace before `<?xml` is legal on the wire (S3 keep-alive spaces during a long
+/// CopyObject / Complete) but not for roxmltree: trimmed first.
 fn doc(xml: &str) -> Result<Document<'_>, String> {
-    Document::parse(xml).map_err(|e| format!("bad S3 XML: {e}"))
+    Document::parse(xml.trim_start()).map_err(|e| format!("bad S3 XML: {e}"))
 }
 
 fn text<'a>(n: Node<'a, '_>, tag: &str) -> Option<&'a str> {
@@ -82,7 +84,7 @@ pub fn upload_id(xml: &str) -> Result<String, String> {
 
 /// `<Error>` body -> (Code, Message). Also catches 200-with-error (CopyObject, Complete).
 pub fn error(xml: &str) -> Option<(String, String)> {
-    let d = Document::parse(xml).ok()?;
+    let d = doc(xml).ok()?;
     let r = d.root_element();
     r.has_tag_name("Error").then(|| {
         (
@@ -92,10 +94,16 @@ pub fn error(xml: &str) -> Option<(String, String)> {
     })
 }
 
+/// An empty body, or one that parses (after leading whitespace).
+pub fn well_formed(xml: &str) -> bool {
+    xml.trim().is_empty() || doc(xml).is_ok()
+}
+
 fn escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+        .replace('\r', "&#13;") // a raw CR in a key would be read back as LF
 }
 
 /// CompleteMultipartUpload body; part numbers are 1-based in order.
@@ -112,6 +120,38 @@ pub fn complete_body(etags: &[String]) -> String {
         })
         .collect();
     format!("<CompleteMultipartUpload>{parts}</CompleteMultipartUpload>")
+}
+
+/// DeleteObjects body (quiet: the answer lists only the keys that failed).
+pub fn delete_body<'a>(keys: impl IntoIterator<Item = &'a str>) -> String {
+    let objs: String = keys
+        .into_iter()
+        .map(|k| format!("<Object><Key>{}</Key></Object>", escape(k)))
+        .collect();
+    format!("<Delete><Quiet>true</Quiet>{objs}</Delete>")
+}
+
+/// DeleteObjects answer (HTTP 200): the keys not deleted, with "Code: Message".
+pub fn delete_errors(xml: &str) -> Result<Vec<(String, String)>, String> {
+    let d = doc(xml)?;
+    Ok(all(d.root_element(), "Error")
+        .map(|e| {
+            let key = text(e, "Key").unwrap_or_default().to_owned();
+            let code = text(e, "Code").unwrap_or("Unknown");
+            (
+                key,
+                format!("{code}: {}", text(e, "Message").unwrap_or_default()),
+            )
+        })
+        .collect())
+}
+
+/// UploadPartCopy answer: the part's ETag (in the body, not a header).
+pub fn copy_part_etag(xml: &str) -> Result<String, String> {
+    let d = doc(xml)?;
+    text(d.root_element(), "ETag")
+        .map(str::to_owned)
+        .ok_or_else(|| "S3: no ETag in UploadPartCopy response".to_owned())
 }
 
 #[cfg(test)]
@@ -165,6 +205,33 @@ mod tests {
         let e = "<Error><Code>NoSuchKey</Code><Message>gone</Message></Error>";
         assert_eq!(error(e), Some(("NoSuchKey".into(), "gone".into())));
         assert_eq!(error(&id), None);
+        // S3 keep-alive whitespace before the declaration of a 200-with-error.
+        let ws = "  \n<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>InternalError</Code>\
+                  <Message>x</Message></Error>";
+        assert_eq!(error(ws), Some(("InternalError".into(), "x".into())));
+        assert!(well_formed(ws) && well_formed("") && well_formed(" \n "));
+        assert!(!well_formed("<CopyObjectResult>") && !well_formed("oops"));
+    }
+
+    #[test]
+    fn delete_objects_body_and_partial_errors() {
+        assert_eq!(
+            delete_body(["a", "b&<c\r"]),
+            "<Delete><Quiet>true</Quiet><Object><Key>a</Key></Object>\
+             <Object><Key>b&amp;&lt;c&#13;</Key></Object></Delete>"
+        );
+        let r = format!(
+            "<DeleteResult {NS}><Deleted><Key>a</Key></Deleted><Error><Key>b</Key>\
+             <Code>AccessDenied</Code><Message>no</Message></Error></DeleteResult>"
+        );
+        assert_eq!(
+            delete_errors(&r).unwrap(),
+            [("b".to_owned(), "AccessDenied: no".to_owned())]
+        );
+        assert_eq!(delete_errors("<DeleteResult/>").unwrap(), []);
+        let c = format!("<CopyPartResult {NS}><ETag>\"e1\"</ETag></CopyPartResult>");
+        assert_eq!(copy_part_etag(&c).unwrap(), "\"e1\"");
+        assert!(copy_part_etag("<CopyPartResult/>").is_err());
     }
 
     #[test]
