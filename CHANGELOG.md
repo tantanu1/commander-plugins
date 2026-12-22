@@ -4,6 +4,20 @@ User-facing changes per release. The release workflows copy the `## vX.Y.Z` sect
 GitHub release notes (app: the whole section; plugins: its `### Plugins` part) and refuse to
 publish a tag that has no section here. Add the section in the version-bump commit.
 
+## v0.0.71
+
+### App
+- Moves to another drive are crash-safe: each copy is flushed to disk (in batches) before its source is deleted, and only sources whose copy matches are deleted; files added or changed during the move are kept and reported. macOS also flushes the drive's write cache before deleting sources.
+- Copies and downloads land under a temporary name and are renamed into place only when complete, so a crash never leaves a half-written file under the real name.
+- Big folders are faster: sort, quick filter, search and select-by-mask use all cores; re-sorting 500,000 files no longer freezes the window (about 20 ms instead of up to 0.25 s); Linux/macOS listings stat in parallel.
+- macOS: names with accents typed one way match names stored the other way (NFC/NFD) in rename conflicts, copy clashes, compare and select same name.
+- Stability: fixes for crashes on malformed tar/MP4/documents, a crash notice on the next start, path bar no longer hangs on a dead network drive, Windows shell icons on one thread.
+- Fixes: uninstalling a plugin no longer removes a library another plugin still uses; the queue strip stays clickable over dialogs.
+
+### Plugins
+- gcs 0.1.2: sign in with your Google account (`gcloud auth login`), no access key or secret needed; the default for new connections. The token stays in memory only.
+- s3 0.4.9 / gcs 0.1.2: no-data-loss checks on every transfer (Content-MD5 on upload, size confirmed after copy, download checksum verified), smarter retries (Retry-After, SlowDown, adaptive request limit), streaming folder move with parallel batch deletes, F5 within a connection copies server-side, KMS and tags kept on copies over 5 GiB.
+
 ## v0.0.70
 
 ### App
