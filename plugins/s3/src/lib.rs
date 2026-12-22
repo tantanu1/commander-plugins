@@ -6,6 +6,7 @@ mod client;
 mod config;
 mod download;
 mod fs;
+mod google;
 mod settings;
 mod sign;
 mod verify;

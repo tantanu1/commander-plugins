@@ -1245,12 +1245,17 @@ pub(super) mod tests {
     #[derive(Default)]
     struct Up {
         active: Mutex<(usize, usize)>,
+        joined: std::sync::Condvar,
+        /// Part PUTs are held until this many have been in flight at once (or a timeout).
+        together: usize,
+        /// Part PUTs answered.
+        answered: std::sync::atomic::AtomicUsize,
         parts: Mutex<HashMap<usize, Vec<u8>>>,
         complete: Mutex<String>,
         lines: Mutex<Vec<String>>,
         /// Part number answered 500 (always).
         fail: usize,
-        /// Every part answered 500.
+        /// Every part answered 500 with `Retry-After: 60`.
         fail_all: bool,
     }
 
@@ -1267,10 +1272,22 @@ pub(super) mod tests {
                         let mut a = lock(&self.active);
                         a.0 += 1;
                         a.1 = a.1.max(a.0);
+                        self.joined.notify_all();
+                        // not timing: on a loaded box a body alone can take seconds to arrive
+                        let wait = std::time::Duration::from_secs(10);
+                        drop(
+                            self.joined
+                                .wait_timeout_while(a, wait, |a| a.1 < self.together),
+                        );
                     }
+                    // time for one PUT too many to show up in the peak
                     std::thread::sleep(std::time::Duration::from_millis(100));
                     lock(&self.active).0 -= 1;
-                    if n == self.fail || self.fail_all {
+                    self.answered.fetch_add(1, Relaxed);
+                    if self.fail_all {
+                        return (500, "Retry-After: 60\r\n".into(), String::new());
+                    }
+                    if n == self.fail {
                         return (500, String::new(), String::new());
                     }
                     lock(&self.parts).insert(n, body);
@@ -1372,11 +1389,11 @@ pub(super) mod tests {
         });
         let cfg = crate::config::Config {
             flavor,
-            creds: crate::sign::Creds {
+            auth: crate::config::Auth::Keys(crate::sign::Creds {
                 access_key: "a".into(),
                 secret_key: "s".into(),
                 token: None,
-            },
+            }),
             region: "us-east-1".into(),
             endpoint: Some(url),
             path_style: true,
@@ -1629,7 +1646,10 @@ pub(super) mod tests {
         // 1 MiB parts (tests only: the setting starts at 5): 5.5 MiB = 6 parts
         let data = up_data(11 * (MIB as usize) / 2);
         for (parallel, most) in [(1, 1), (3, 3)] {
-            let up = Arc::new(Up::default());
+            let up = Arc::new(Up {
+                together: most,
+                ..Up::default()
+            });
             let t = Tuning {
                 up_part: MIB,
                 up_parallel: parallel,
@@ -1738,6 +1758,7 @@ pub(super) mod tests {
     fn cancel_stops_part_retries_and_aborts() {
         let up = Arc::new(Up {
             fail_all: true,
+            together: 4,
             ..Up::default()
         });
         let t = Tuning {
@@ -1749,11 +1770,17 @@ pub(super) mod tests {
         let st = up_server(&up, t);
         let mut w = st.writer("b", "k", true, 8 * MIB).unwrap();
         w.write(&up_data(4 * MIB as usize)).unwrap(); // 4 parts in flight
+        let start = std::time::Instant::now();
+        while up.answered.load(Relaxed) < 4 {
+            assert!(start.elapsed().as_secs() < 60, "4 parts never answered");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         std::thread::sleep(std::time::Duration::from_millis(300)); // all in their backoff
         let at = std::time::Instant::now();
         drop(w); // = the host cancelling the copy
         let took = at.elapsed();
-        assert!(took < std::time::Duration::from_secs(1), "{took:?}");
+        // well under the 60 s the server asked each part to wait
+        assert!(took < std::time::Duration::from_secs(30), "{took:?}");
         let lines = lock(&up.lines);
         assert!(
             lines

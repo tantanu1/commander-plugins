@@ -584,11 +584,11 @@ mod tests {
         });
         let cfg = Config {
             flavor: crate::config::Flavor::S3,
-            creds: Creds {
+            auth: crate::config::Auth::Keys(Creds {
                 access_key: "a".into(),
                 secret_key: "s".into(),
                 token: None,
-            },
+            }),
             region: "us-east-1".into(),
             endpoint: Some(url),
             path_style: true,

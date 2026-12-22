@@ -1,5 +1,6 @@
 //! Signed S3 HTTP requests (ureq, blocking): URL style, region redirects, retries, error mapping.
-use crate::config::{Config, Flavor};
+//! GCS with a Google account: Bearer tokens instead of SigV4 ([`crate::google`]).
+use crate::config::{Auth, Config, Flavor};
 use crate::settings::{self, Tuning};
 use crate::sign::{self, Canonical};
 use commander_plugin_abi::{self as abi, Status};
@@ -369,14 +370,26 @@ impl Client {
         }
     }
 
+    /// One attempt. `bearer`: (access token, project id for a bucket list) of a Google
+    /// account; else SigV4 with the keys.
     fn send_once(
         &self,
         r: &Req,
         region: &str,
         t: &Tuning,
+        bearer: Option<(&str, Option<&str>)>,
     ) -> std::result::Result<Resp, ureq::Error> {
         let (scheme, host, path) = self.target(region, r.bucket, r.key);
         let query = sign::canonical_query(&r.query);
+        let url = match query.is_empty() {
+            true => format!("{scheme}://{host}{path}"),
+            false => format!("{scheme}://{host}{path}?{query}"),
+        };
+        let keys = match (self.cfg.keys(), bearer) {
+            (Some(k), _) => k,
+            (None, Some(b)) => return self.send_bearer(r, url, t, b),
+            (None, None) => return Err(ureq::Error::BadUri("no credentials".into())),
+        };
         let payload_sha = sign::sha256_hex(r.body);
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -387,7 +400,7 @@ impl Client {
             ("x-amz-content-sha256".into(), payload_sha.clone()),
             ("x-amz-date".into(), amz_date.clone()),
         ];
-        if let Some(t) = &self.cfg.creds.token {
+        if let Some(t) = &keys.token {
             signed.push(("x-amz-security-token".into(), t.clone()));
         }
         let (amz, plain): (Vec<_>, Vec<_>) =
@@ -395,7 +408,7 @@ impl Client {
         signed.extend(amz.iter().map(|(k, v)| (k.to_string(), v.clone())));
         signed.sort();
         let auth = sign::authorization(
-            &self.cfg.creds,
+            keys,
             &Canonical {
                 method: r.method,
                 path: &path,
@@ -406,16 +419,47 @@ impl Client {
                 region,
             },
         );
-        let url = match query.is_empty() {
-            true => format!("{scheme}://{host}{path}"),
-            false => format!("{scheme}://{host}{path}?{query}"),
-        };
         let mut b = Request::builder().method(r.method).uri(url);
         let all = signed.iter().map(|(k, v)| (k.as_str(), v));
         for (k, v) in all.chain(plain.iter().map(|(k, v)| (k.as_ref(), v))) {
             b = b.header(k, v.as_str());
         }
         b = b.header("authorization", auth);
+        self.send_built(r, b, t)
+    }
+
+    /// GCS with a Google account: `Authorization: Bearer`, no SigV4; `x-amz-*` request headers
+    /// as their `x-goog-*` twins (the XML API's own names); a bucket list names the project.
+    fn send_bearer(
+        &self,
+        r: &Req,
+        url: String,
+        t: &Tuning,
+        (token, project): (&str, Option<&str>),
+    ) -> std::result::Result<Resp, ureq::Error> {
+        let mut b = Request::builder().method(r.method).uri(url);
+        for (k, v) in &r.headers {
+            b = match k.strip_prefix("x-amz-") {
+                Some(rest) => b.header(format!("x-goog-{rest}"), v.as_str()),
+                None => b.header(k.as_ref(), v.as_str()),
+            };
+        }
+        if let Some(p) = project {
+            b = b.header("x-goog-project-id", p);
+        }
+        let auth = zeroize::Zeroizing::new(format!("Bearer {token}"));
+        let mut v = ureq::http::HeaderValue::from_str(&auth).map_err(ureq::http::Error::from)?;
+        v.set_sensitive(true); // never in a Debug print
+        b = b.header("authorization", v);
+        self.send_built(r, b, t)
+    }
+
+    fn send_built(
+        &self,
+        r: &Req,
+        b: ureq::http::request::Builder,
+        t: &Tuning,
+    ) -> std::result::Result<Resp, ureq::Error> {
         match (r.method, r.body.is_empty()) {
             ("GET" | "HEAD" | "DELETE", true) => self.run(b.body(())?, t),
             _ => self.run(b.body(r.body)?, t),
@@ -446,6 +490,17 @@ impl Client {
         let max = if r.retry { t.retries } else { 0 };
         let mut retries = 0u32;
         let mut redirected = false;
+        let google = match &self.cfg.auth {
+            Auth::Google(g) => Some(g),
+            Auth::Keys(_) => None,
+        };
+        // ListBuckets with OAuth names the project (`x-goog-project-id`).
+        let project = match (google, r.bucket) {
+            (Some(g), None) => Some(g.project()?),
+            _ => None,
+        };
+        // A refused token is renewed once per request.
+        let mut renewed = false;
         let cancelled = || {
             Error::new(
                 abi::CANCELLED,
@@ -456,18 +511,26 @@ impl Client {
             if r.stopped() {
                 return Err(cancelled());
             }
+            // Before the gate: a gcloud run never holds a request slot.
+            let token = google.map(|g| g.token()).transpose()?;
             let Some(permit) = self.gate.enter(r.stop) else {
                 return Err(cancelled());
             };
+            let bearer = token.as_ref().map(|tk| (tk.as_str(), project.as_deref()));
             let region = self.region(r.bucket);
             let mut wait = Duration::ZERO;
-            match self.send_once(r, &region, &t) {
+            match self.send_once(r, &region, &t, bearer) {
                 Ok(resp) if resp.status().is_success() => {
                     self.gate.ok();
                     return Ok(resp);
                 }
                 Ok(resp) => {
                     let st = resp.status().as_u16();
+                    if let (401, Some(g), Some(tk), false) = (st, google, &token, renewed) {
+                        g.invalidate(tk);
+                        renewed = true;
+                        continue;
+                    }
                     let other = resp
                         .headers()
                         .get("x-amz-bucket-region")
@@ -562,9 +625,17 @@ impl Client {
 
     /// Mapped S3 error; expired credentials get the profile's login hint.
     fn error(&self, http: u16, code: &str, msg: String) -> Error {
-        let status = status_of(http, code, self.cfg.creds.token.is_some());
-        let msg = match status {
-            abi::AUTH_EXPIRED => {
+        let temp = self.cfg.keys().is_some_and(|k| k.token.is_some());
+        let status = status_of(http, code, temp);
+        let msg = match (status, &self.cfg.auth) {
+            // A Google account the server refuses (401, after one renewal): sign in again.
+            (_, Auth::Google(g))
+                if http == 401 || matches!(status, abi::AUTH | abi::AUTH_EXPIRED) =>
+            {
+                let e = g.expired(&msg);
+                return Error { http, ..e };
+            }
+            (abi::AUTH_EXPIRED, _) => {
                 crate::config::expired_error(&self.cfg.profile, self.cfg.login.clone(), &msg).msg
             }
             _ => msg,
@@ -676,11 +747,11 @@ mod tests {
     fn client_with(endpoint: Option<&str>, path_style: bool, t: Tuning) -> Client {
         let cfg = Config {
             flavor: crate::config::Flavor::S3,
-            creds: Creds {
+            auth: Auth::Keys(Creds {
                 access_key: "a".into(),
                 secret_key: "s".into(),
                 token: None,
-            },
+            }),
             region: "eu-west-1".into(),
             endpoint: endpoint.map(str::to_owned),
             path_style,
@@ -886,7 +957,10 @@ mod tests {
         }
         // The error text carries the profile and its login argv.
         let mut c = client(None, false);
-        c.cfg.creds.token = Some("t".into());
+        let Auth::Keys(k) = &mut c.cfg.auth else {
+            unreachable!()
+        };
+        k.token = Some("t".into());
         c.cfg.login = vec!["aws".into(), "login".into()];
         let e = c.error(403, "InvalidToken", "s3: GET b/k: InvalidToken: x".into());
         assert_eq!(e.status, abi::AUTH_EXPIRED);
@@ -903,6 +977,110 @@ mod tests {
             (abi::DENIED, "denied", 403)
         );
     }
+    /// Server recording each request's first line + lowercase header lines; the n-th request
+    /// (0-based) gets status `codes(n)` and an empty `<Ok/>` body.
+    fn recording(codes: fn(usize) -> u16) -> (String, Arc<Mutex<Vec<String>>>) {
+        use std::io::{BufRead, BufReader, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for s in l.incoming().flatten() {
+                let mut r = BufReader::new(&s);
+                let (mut all, mut line) = (String::new(), String::new());
+                while r.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                    all += &line.to_ascii_lowercase();
+                    line.clear();
+                }
+                let n = {
+                    let mut v = log.lock().unwrap();
+                    v.push(all);
+                    v.len() - 1
+                };
+                let body = "<Ok/>";
+                let _ = write!(
+                    &s,
+                    "HTTP/1.1 {} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    codes(n),
+                    body.len()
+                );
+            }
+        });
+        (url, seen)
+    }
+
+    /// A Google-account (`auth = gcloud`) client of `url`; gcloud calls counted.
+    fn google_client(url: &str) -> (Client, Arc<AtomicUsize>) {
+        let n = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::clone(&n);
+        let gcloud = move |a: &[&str]| match a {
+            ["auth", "print-access-token"] => Ok(format!("ya29.T{}\n", calls.fetch_add(1, SeqCst))),
+            _ => Ok("proj-1\n".into()),
+        };
+        let g = crate::google::Google::fake(gcloud, None, "http://unused");
+        let cfg = Config {
+            flavor: Flavor::Gcs,
+            auth: Auth::Google(g),
+            region: "auto".into(),
+            endpoint: Some(url.to_owned()),
+            path_style: true,
+            profile: "g".into(),
+            login: Vec::new(),
+        };
+        let t = Tuning {
+            retries: 0,
+            ..Tuning::default()
+        };
+        (Client::new(cfg, Some(t)), n)
+    }
+
+    #[test]
+    fn google_account_sends_bearer_not_sigv4() {
+        let (url, seen) = recording(|_| 200);
+        let (c, n) = google_client(&url);
+        c.send(&Req::new("GET", None, "")).unwrap();
+        let copy = Req::new("PUT", Some("b"), "k").h("x-amz-copy-source", "/b/src");
+        c.send(&copy).unwrap();
+        let v = seen.lock().unwrap();
+        assert!(v[0].starts_with("get / http/1.1"), "{}", v[0]);
+        assert!(v[0].contains("x-goog-project-id: proj-1\r\n"), "{}", v[0]);
+        for h in &*v {
+            assert!(h.contains("authorization: bearer ya29.t0\r\n"), "{h}");
+            assert!(!h.contains("x-amz-") && !h.contains("aws4-hmac"), "{h}");
+        }
+        assert!(v[1].contains("x-goog-copy-source: /b/src\r\n"), "{}", v[1]);
+        assert!(
+            !v[1].contains("x-goog-project-id"),
+            "only on the bucket list"
+        );
+        assert_eq!(n.load(SeqCst), 1, "the token is cached across requests");
+    }
+
+    #[test]
+    fn google_401_renews_the_token_once() {
+        // First answer 401, then 200: one renewal, one retry.
+        let (url, seen) = recording(|n| if n == 0 { 401 } else { 200 });
+        let (c, n) = google_client(&url);
+        c.send(&Req::new("GET", Some("b"), "k")).unwrap();
+        let v = seen.lock().unwrap().clone();
+        assert_eq!(v.len(), 2);
+        assert!(v[0].contains("bearer ya29.t0") && v[1].contains("bearer ya29.t1"));
+        assert_eq!(n.load(SeqCst), 2);
+        // Always 401: renewed once, then a sign-in error without the token.
+        let (url, seen) = recording(|_| 401);
+        let (c, n) = google_client(&url);
+        let e = c.send(&Req::new("GET", Some("b"), "k")).unwrap_err();
+        assert_eq!((e.status, e.http), (abi::AUTH_EXPIRED, 401));
+        assert_eq!((seen.lock().unwrap().len(), n.load(SeqCst)), (2, 2));
+        assert!(e.msg.contains("gcloud auth login"), "{}", e.msg);
+        assert!(!e.msg.to_ascii_lowercase().contains("ya29"), "{}", e.msg);
+        // 403 stays "access denied".
+        let (url, _) = recording(|_| 403);
+        let e = google_client(&url).0.send(&Req::new("GET", Some("b"), "k"));
+        assert_eq!(e.unwrap_err().status, abi::DENIED);
+    }
+
     #[test]
     fn error_text_names_the_mount_scheme() {
         let r = Req::new("GET", Some("b"), "k");

@@ -11,8 +11,9 @@ use std::path::{Path, PathBuf};
 
 /// Which service a mount talks to, from its URL scheme: the same library serves `s3://` and
 /// `gs://` (plugins/gcs: a manifest only, like ftps). Google Cloud Storage = its S3-compatible
-/// XML API with HMAC keys; its connections are AWS-style profiles in Commander's own
-/// `gcs/config` + `gcs/credentials` (never the AWS files or env, no AWS CLI).
+/// XML API with an HMAC key or a Google account (`auth = gcloud`, [`crate::google`]); its
+/// connections are AWS-style profiles in Commander's own `gcs/config` + `gcs/credentials`
+/// (never the AWS files or env, no AWS CLI).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum Flavor {
     #[default]
@@ -51,7 +52,9 @@ impl Flavor {
     pub fn no_profiles(self) -> &'static str {
         match self {
             Self::S3 => "s3: no AWS profiles: run `aws configure` or set AWS_ACCESS_KEY_ID",
-            Self::Gcs => "gs: no connections: open <New connection> to add one (HMAC key)",
+            Self::Gcs => {
+                "gs: no connections: open <New connection> to add one (Google account or HMAC key)"
+            }
         }
     }
 }
@@ -61,9 +64,17 @@ pub fn gcs_dir() -> Option<PathBuf> {
     abi::url::config_file("COMMANDER_GCS_DIR", "gcs")
 }
 
+/// How requests are authorized.
+pub enum Auth {
+    /// SigV4 with these keys (S3, GCS HMAC).
+    Keys(Creds),
+    /// GCS: OAuth2 Bearer tokens of a Google account.
+    Google(crate::google::Google),
+}
+
 pub struct Config {
     pub flavor: Flavor,
-    pub creds: Creds,
+    pub auth: Auth,
     pub region: String,
     /// `scheme://host[:port]` of an S3-compatible server; `None` = AWS.
     pub endpoint: Option<String>,
@@ -71,6 +82,21 @@ pub struct Config {
     /// Profile name (error text) and the login argv for an expired-credentials error.
     pub profile: String,
     pub login: Vec<String>,
+}
+
+impl Config {
+    /// The SigV4 keys (`None`: a Google account).
+    pub fn keys(&self) -> Option<&Creds> {
+        match &self.auth {
+            Auth::Keys(c) => Some(c),
+            Auth::Google(_) => None,
+        }
+    }
+
+    #[cfg(test)]
+    fn creds(&self) -> &Creds {
+        self.keys().expect("keys")
+    }
 }
 
 /// section -> key -> value. Nested keys (`s3 =` + indented lines) flatten to `s3.key`.
@@ -137,6 +163,8 @@ pub enum Source {
     Login,
     /// credential_process / role_arn / web identity: the CLI resolves it.
     Cli,
+    /// GCS `auth = gcloud`: a Google account's access tokens ([`crate::google`]).
+    Google,
     None,
 }
 
@@ -302,6 +330,8 @@ impl Aws {
         let has = |k| self.get(p, k).is_some();
         if p == self.env_profile() && self.env_keys() {
             Source::Env
+        } else if self.flavor == Flavor::Gcs && self.get(p, "auth").as_deref() == Some("gcloud") {
+            Source::Google
         } else if has("aws_access_key_id") && has("aws_secret_access_key") {
             Source::Static
         } else if self.flavor == Flavor::Gcs {
@@ -338,6 +368,19 @@ impl Aws {
     /// Credentials + endpoint settings of profile `p`. `cli` runs the AWS CLI export.
     pub fn config(&self, p: &str, cli: &CliFn) -> Result<Config, Error> {
         let creds = match self.source(p) {
+            Source::Google => {
+                let g =
+                    crate::google::Google::new(p, self.get(p, "account"), self.get(p, "project"))?;
+                return Ok(Config {
+                    flavor: self.flavor,
+                    auth: Auth::Google(g),
+                    region: GCS_REGION.into(),
+                    endpoint: Some(GCS_ENDPOINT.into()),
+                    path_style: true,
+                    profile: p.to_owned(),
+                    login: Vec::new(),
+                });
+            }
             Source::Env => Creds {
                 access_key: self.env("AWS_ACCESS_KEY_ID").unwrap_or_default(),
                 secret_key: self.env("AWS_SECRET_ACCESS_KEY").unwrap_or_default(),
@@ -403,7 +446,7 @@ impl Aws {
         };
         Ok(Config {
             flavor: self.flavor,
-            creds,
+            auth: Auth::Keys(creds),
             region,
             endpoint,
             path_style,
@@ -447,7 +490,7 @@ fn check_endpoint(e: &str) -> Result<(), String> {
 }
 
 /// String value of `"key": "..."` in a flat JSON object (credential_process output).
-fn json_str(text: &str, key: &str) -> Option<String> {
+pub(crate) fn json_str(text: &str, key: &str) -> Option<String> {
     let at = text.find(&format!("\"{key}\""))? + key.len() + 2;
     let rest = text[at..].trim_start().strip_prefix(':')?.trim_start();
     let body = rest.strip_prefix('"')?;
@@ -488,7 +531,10 @@ pub fn aws_cli(p: &str) -> Result<String, String> {
 /// Run `cmd` (no stdin, no console window): stdout on success, else stderr. Both pipes are
 /// drained on threads (a chatty child never blocks on a full pipe). After `timeout` the child
 /// is killed and reaped.
-fn run(mut cmd: std::process::Command, timeout: std::time::Duration) -> Result<String, String> {
+pub(crate) fn run(
+    mut cmd: std::process::Command,
+    timeout: std::time::Duration,
+) -> Result<String, String> {
     use std::io::Read;
     use std::process::Stdio;
     use std::thread::JoinHandle;
@@ -640,10 +686,10 @@ mod tests {
     fn default_profile_from_files() {
         let c = run(&[("HOME", "/h")], "default").unwrap();
         assert_eq!(
-            (c.creds.access_key.as_str(), c.creds.secret_key.as_str()),
+            (c.creds().access_key.as_str(), c.creds().secret_key.as_str()),
             ("AK1", "SK1")
         );
-        assert!(c.creds.token.is_none());
+        assert!(c.creds().token.is_none());
         assert_eq!(c.region, "eu-west-1");
         assert!(c.endpoint.is_none() && !c.path_style);
         assert_eq!(c.profile, "default");
@@ -652,8 +698,8 @@ mod tests {
     #[test]
     fn named_profile_nested_keys_and_endpoint() {
         let c = run(&[("USERPROFILE", "C:/u")], "work").unwrap();
-        assert_eq!(c.creds.access_key, "AK2");
-        assert_eq!(c.creds.token.as_deref(), Some("T2"));
+        assert_eq!(c.creds().access_key, "AK2");
+        assert_eq!(c.creds().token.as_deref(), Some("T2"));
         assert_eq!(c.region, "us-west-2");
         assert_eq!(c.endpoint.as_deref(), Some("http://localhost:9000"));
         assert!(
@@ -673,12 +719,12 @@ mod tests {
             ("AWS_ENDPOINT_URL", "https://acct.r2.cloudflarestorage.com"),
         ];
         let c = run(&v, "default").unwrap();
-        assert_eq!(c.creds.access_key, "EK");
-        assert_eq!(c.creds.token.as_deref(), Some("ET"));
+        assert_eq!(c.creds().access_key, "EK");
+        assert_eq!(c.creds().token.as_deref(), Some("ET"));
         assert_eq!(c.region, "ap-south-1");
         assert!(c.path_style);
         assert_eq!(
-            run(&v, "work").unwrap().creds.access_key,
+            run(&v, "work").unwrap().creds().access_key,
             "AK2",
             "env keys only for the env profile"
         );
@@ -703,10 +749,10 @@ mod tests {
         };
         let c = a.config("sso", &ok).unwrap();
         assert_eq!(
-            (c.creds.access_key.as_str(), c.creds.secret_key.as_str()),
+            (c.creds().access_key.as_str(), c.creds().secret_key.as_str()),
             ("ASIA1", "s/k")
         );
-        assert_eq!(c.creds.token.as_deref(), Some("tok"));
+        assert_eq!(c.creds().token.as_deref(), Some("tok"));
         assert_eq!((c.region.as_str(), c.login.len()), ("eu-central-1", 5));
         let garbage = |_: &str| Ok("not json".to_owned());
         assert_eq!(a.config("sso", &garbage).err().unwrap().status, abi::AUTH);
@@ -750,7 +796,7 @@ mod tests {
         );
         assert_eq!(a.profiles(), ["m"]);
         let c = a.config("m", &no_cli).unwrap();
-        assert_eq!(c.creds.access_key, "AK");
+        assert_eq!(c.creds().access_key, "AK");
         assert_eq!(c.endpoint.as_deref(), Some("http://h:9000"));
         assert!(c.path_style && c.region == "us-east-1");
     }
@@ -880,7 +926,7 @@ mod tests {
         assert_eq!(a.profiles(), ["g", "own", "sso"]);
         let c = a.config("g", &no_cli).unwrap();
         assert_eq!(c.flavor, Flavor::Gcs);
-        assert_eq!(c.creds.access_key, "GOOG1");
+        assert_eq!(c.creds().access_key, "GOOG1");
         assert_eq!(
             (c.region.as_str(), c.endpoint.as_deref(), c.path_style),
             (GCS_REGION, Some(GCS_ENDPOINT), true)
@@ -898,5 +944,35 @@ mod tests {
             (abi::AUTH, "gs: connection sso has no HMAC key")
         );
         assert!(Aws::gcs(None, &read).profiles().is_empty(), "no config dir");
+    }
+
+    /// What Commander's New connection form writes for a Google account (`auth = gcloud`).
+    #[test]
+    fn gcs_gcloud_connections() {
+        let a = Aws::fixture_gcs(
+            "",
+            "[profile g]\nregion = auto\nendpoint_url = https://storage.googleapis.com\n\
+             auth = gcloud\naccount = user@example.com\nproject = p-1\n\
+             s3 =\n    addressing_style = path\n\
+             [profile bare]\nauth = gcloud\n[profile bad]\nauth = gcloud\naccount = a b\n",
+        );
+        assert_eq!(a.profiles(), ["bad", "bare", "g"]);
+        assert_eq!(a.source("g"), Source::Google);
+        let c = a.config("g", &no_cli).unwrap();
+        assert!(c.keys().is_none() && c.login.is_empty());
+        assert_eq!(
+            (c.endpoint.as_deref(), c.path_style),
+            (Some(GCS_ENDPOINT), true)
+        );
+        let Auth::Google(g) = &c.auth else { panic!() };
+        assert_eq!(g.project().unwrap(), "p-1");
+        assert!(
+            a.config("bare", &no_cli).is_ok(),
+            "account / project optional"
+        );
+        assert_eq!(a.config("bad", &no_cli).err().unwrap().status, abi::INVALID);
+        // Only GCS knows `auth = gcloud`.
+        let s3 = Aws::fixture("", "[profile g]\nauth = gcloud\n");
+        assert_eq!(s3.source("g"), Source::None);
     }
 }

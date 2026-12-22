@@ -1169,6 +1169,15 @@ mod tests {
         }
     }
 
+    /// Holds a worker until `n` have been in flight at once (or 10 s): on a loaded box a
+    /// short sleep alone does not make them overlap.
+    fn wait_for_peak(most: &AtomicUsize, n: usize) {
+        let t = std::time::Instant::now();
+        while most.load(Relaxed) < n && t.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     #[test]
     fn slots_cap_part_copies_across_objects() {
         let slots = Slots::new(3);
@@ -1179,6 +1188,7 @@ mod tests {
             let _slot = slots.take(s).unwrap();
             let n = now.fetch_add(1, Relaxed) + 1;
             most.fetch_max(n, Relaxed);
+            wait_for_peak(&most, 3);
             std::thread::sleep(Duration::from_millis(5));
             now.fetch_sub(1, Relaxed);
             Ok(())
@@ -1252,6 +1262,7 @@ mod tests {
         let res = par_each(&items, 8, &stop, &|| false, |&i, _| {
             let n = now.fetch_add(1, Relaxed) + 1;
             most.fetch_max(n, Relaxed);
+            wait_for_peak(&most, 8);
             std::thread::sleep(Duration::from_millis(10));
             now.fetch_sub(1, Relaxed);
             Ok(i * 2)

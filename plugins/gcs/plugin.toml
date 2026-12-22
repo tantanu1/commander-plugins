@@ -1,8 +1,9 @@
 # Same library as plugins/s3 (installed next to it): one manifest per URL scheme (like ftps).
-# gs:// = Google Cloud Storage over its S3-compatible XML API with HMAC keys.
+# gs:// = Google Cloud Storage over its XML API: a Google account (gcloud auth login, OAuth2
+# Bearer tokens) or an HMAC key.
 id = "gcs"
 name = "Google Cloud Storage"
-description = "Browse Google Cloud Storage buckets as a drive: gs://<connection>/bucket/path. Sign in with an HMAC key (installs the s3 plugin's library with it)."
+description = "Browse Google Cloud Storage buckets as a drive: gs://<connection>/bucket/path. Sign in with your Google account (gcloud auth login; no keys needed) or an HMAC key (installs the s3 plugin's library with it)."
 version = "0.1.2"
 abi = 1
 transport = "dylib"

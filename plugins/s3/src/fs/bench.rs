@@ -314,11 +314,11 @@ pub fn start(sim: &Arc<Sim>, flavor: Flavor, t: Tuning) -> Arc<Store> {
     });
     let cfg = Config {
         flavor,
-        creds: crate::sign::Creds {
+        auth: crate::config::Auth::Keys(crate::sign::Creds {
             access_key: "a".into(),
             secret_key: "s".into(),
             token: None,
-        },
+        }),
         region: "us-east-1".into(),
         endpoint: Some(url),
         path_style: true,
