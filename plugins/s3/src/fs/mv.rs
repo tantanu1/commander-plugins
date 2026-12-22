@@ -1575,8 +1575,10 @@ mod tests {
     /// Cancel: no new batches; what went stays gone, the rest stays.
     #[test]
     fn remove_tree_cancel_keeps_the_rest() {
+        // 50 ms a request (> POLL): the cancel poll lands while a batch is on the wire; at
+        // 5 ms a fast Mac runner finished every batch between two polls.
         let b = Arc::new(Bucket {
-            delay: Duration::from_millis(5),
+            delay: Duration::from_millis(50),
             ..Bucket::with(keys(5000))
         });
         let st = store(Flavor::S3, &b, 1);
