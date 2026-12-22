@@ -14,6 +14,50 @@ pub fn sha256_hex(data: &[u8]) -> String {
     hex(&Sha256::digest(data))
 }
 
+/// Standard base64 (Content-MD5).
+pub fn base64(b: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::with_capacity(b.len().div_ceil(3) * 4);
+    for c in b.chunks(3) {
+        let n = (c.iter().enumerate()).fold(0u32, |n, (i, &x)| n | u32::from(x) << (16 - 8 * i));
+        for i in 0..4 {
+            s.push(match i <= c.len() {
+                true => A[(n >> (18 - 6 * i)) as usize & 63] as char,
+                false => '=',
+            });
+        }
+    }
+    s
+}
+
+/// `Content-MD5` of a request body: the server refuses the body if it does not match.
+pub fn content_md5(body: &[u8]) -> String {
+    base64(&md5::Md5::digest(body))
+}
+
+/// S3 Express One Zone directory bucket: no Content-MD5 there (PutObject, UploadPart,
+/// DeleteObjects), a flexible checksum instead.
+pub fn express(bucket: &str) -> bool {
+    bucket.ends_with("--x-s3")
+}
+
+/// `x-amz-checksum-crc32` value (base64 of the big-endian CRC32).
+pub fn crc32_b64(body: &[u8]) -> String {
+    base64(&crate::verify::crc32(body).to_be_bytes())
+}
+
+/// Integrity headers for a request body to `bucket`: Content-MD5, or on directory buckets
+/// `x-amz-checksum-crc32` (+ the algorithm). The server refuses a body that does not match.
+pub fn body_check(bucket: Option<&str>, body: &[u8]) -> Vec<(&'static str, String)> {
+    match bucket.is_some_and(express) {
+        true => vec![
+            ("x-amz-sdk-checksum-algorithm", "CRC32".into()),
+            ("x-amz-checksum-crc32", crc32_b64(body)),
+        ],
+        false => vec![("content-md5", content_md5(body))],
+    }
+}
+
 fn hex(b: &[u8]) -> String {
     b.iter()
         .fold(String::with_capacity(b.len() * 2), |mut s, x| {
@@ -171,6 +215,27 @@ pub fn parse_http_date(s: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn base64_of_md5() {
+        assert_eq!(content_md5(b""), "1B2M2Y8AsgTpgAmY7PhCfg==");
+        // directory buckets: CRC32 instead of Content-MD5
+        assert_eq!(
+            body_check(Some("b"), b""),
+            [("content-md5", "1B2M2Y8AsgTpgAmY7PhCfg==".to_owned())]
+        );
+        assert_eq!(
+            body_check(Some("d--use1-az4--x-s3"), b"123456789"),
+            [
+                ("x-amz-sdk-checksum-algorithm", "CRC32".to_owned()),
+                ("x-amz-checksum-crc32", "y/Q5Jg==".to_owned())
+            ]
+        );
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foo"), "Zm9v");
+        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+    }
 
     fn example_creds() -> Creds {
         // AWS documentation example keys (public, not real).

@@ -106,16 +106,27 @@ fn escape(s: &str) -> String {
         .replace('\r', "&#13;") // a raw CR in a key would be read back as LF
 }
 
+/// One uploaded part: its ETag, and its CRC32 (base64) when the upload declared one
+/// (S3 Express directory buckets).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Part {
+    pub etag: String,
+    pub crc32: Option<String>,
+}
+
 /// CompleteMultipartUpload body; part numbers are 1-based in order.
-pub fn complete_body(etags: &[String]) -> String {
-    let parts: String = etags
+pub fn complete_body(parts: &[Part]) -> String {
+    let parts: String = parts
         .iter()
         .enumerate()
-        .map(|(i, e)| {
+        .map(|(i, p)| {
+            let crc = (p.crc32.as_deref())
+                .map(|c| format!("<ChecksumCRC32>{}</ChecksumCRC32>", escape(c)))
+                .unwrap_or_default();
             format!(
-                "<Part><PartNumber>{}</PartNumber><ETag>{}</ETag></Part>",
+                "<Part><PartNumber>{}</PartNumber><ETag>{}</ETag>{crc}</Part>",
                 i + 1,
-                escape(e)
+                escape(&p.etag)
             )
         })
         .collect();
@@ -142,6 +153,26 @@ pub fn delete_errors(xml: &str) -> Result<Vec<(String, String)>, String> {
                 key,
                 format!("{code}: {}", text(e, "Message").unwrap_or_default()),
             )
+        })
+        .collect())
+}
+
+/// A CopyObject answer that confirms the copy: `<CopyObjectResult>` with an ETag.
+pub fn copy_result(xml: &str) -> bool {
+    doc(xml).is_ok_and(|d| {
+        let r = d.root_element();
+        r.has_tag_name("CopyObjectResult") && text(r, "ETag").is_some()
+    })
+}
+
+/// GetObjectTagging answer: (key, value) in order.
+pub fn tags(xml: &str) -> Result<Vec<(String, String)>, String> {
+    let d = doc(xml)?;
+    Ok(d.descendants()
+        .filter(|n| n.has_tag_name("Tag"))
+        .map(|t| {
+            let get = |n| text(t, n).unwrap_or_default().to_owned();
+            (get("Key"), get("Value"))
         })
         .collect())
 }
@@ -236,7 +267,16 @@ mod tests {
 
     #[test]
     fn complete_body_numbers_parts() {
-        let b = complete_body(&["\"a\"".into(), "\"b&\"".into()]);
+        let part = |e: &str| Part {
+            etag: e.into(),
+            crc32: None,
+        };
+        let b = complete_body(&[part("\"a\""), part("\"b&\"")]);
+        let crc = complete_body(&[Part {
+            etag: "e".into(),
+            crc32: Some("AAAAAA==".into()),
+        }]);
+        assert!(crc.contains("<ETag>e</ETag><ChecksumCRC32>AAAAAA==</ChecksumCRC32>"));
         assert_eq!(
             b,
             "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>\"a\"</ETag></Part>\

@@ -4,13 +4,15 @@
 //! `<bucket>/key` (first segment not a profile) = the first profile that can list the bucket.
 //! The profile list starts with [`NEW_CONNECTION`]: Commander opens a form for it (a new
 //! profile in the AWS files, core/src/plugin/s3.rs); here every op on it is refused.
+#[cfg(test)]
+mod bench;
 mod mv;
 
 use crate::client::{Client, Error, Req, Result};
 use crate::config::{Aws, Flavor};
-use crate::download;
 use crate::settings::{self, MIB, Tuning};
 use crate::xml::{self, Obj, Page};
+use crate::{download, verify};
 use commander_plugin_abi::{self as abi, glue::Cancel};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
@@ -446,6 +448,17 @@ impl S3 {
         }
     }
 
+    /// Same-mount F5: a server-side copy within one profile. Across profiles: UNSUPPORTED
+    /// (the host streams it instead).
+    pub fn copy(&self, from: &str, to: &str, cancelled: &dyn Fn() -> bool) -> Result<()> {
+        let (fs, fb, fk) = self.key(from)?;
+        let (ts, tb, tk) = self.key(to)?;
+        if !Arc::ptr_eq(&fs, &ts) {
+            return Err(Error::new(abi::UNSUPPORTED, "s3: copy between connections"));
+        }
+        self.checked(&fb, fs.copy_file((&fb, &fk), (&tb, &tk), cancelled))
+    }
+
     /// Within one profile only.
     pub fn rename(&self, from: &str, to: &str, cancelled: &dyn Fn() -> bool) -> Result<()> {
         let (fs, fb, fk) = self.key(from)?;
@@ -503,6 +516,25 @@ impl Store {
         }
         let max = max.unwrap_or_else(|| self.tuning().page);
         r = r.q("max-keys", max.to_string());
+        xml::list_objects(&self.c.send_text(&r)?).map_err(|m| Error::new(abi::IO, m))
+    }
+
+    /// A no-delimiter page whose request (and its retries) gives up once `stop` is set.
+    fn page_until(
+        &self,
+        b: &str,
+        prefix: &str,
+        token: Option<&str>,
+        stop: &AtomicBool,
+    ) -> Result<Page> {
+        let mut r = Req::new("GET", Some(b), "")
+            .q("list-type", "2")
+            .q("prefix", prefix)
+            .q("max-keys", self.tuning().page.to_string())
+            .stop(stop);
+        if let Some(t) = token {
+            r = r.q("continuation-token", t);
+        }
         xml::list_objects(&self.c.send_text(&r)?).map_err(|m| Error::new(abi::IO, m))
     }
 
@@ -592,10 +624,10 @@ impl Store {
         }
     }
 
+    /// PutObject with `Content-MD5` / CRC32 (the server refuses a body that arrived changed).
     fn put(&self, b: &str, k: &str, body: &[u8]) -> Result<()> {
-        self.c
-            .send(&Req::new("PUT", Some(b), k).body(body))
-            .map(drop)
+        let r = Req::new("PUT", Some(b), k).checked_body(body);
+        self.c.send(&r).map(drop)
     }
 
     fn delete(&self, b: &str, k: &str) -> Result<()> {
@@ -656,7 +688,8 @@ impl Store {
 
     /// GetObject from `offset`. With `c` and `download_parallel` > 1 the first request asks
     /// for one chunk (learning the size + ETag) and the other chunks follow in parallel
-    /// (`download`); else (or when the server gives no size / ETag) one plain GET.
+    /// (`download`); else (or when the server gives no size / ETag) one plain GET. From
+    /// offset 0 the stream is checked against the stored hash at its end ([`verify`]).
     pub(crate) fn reader(
         self: &Arc<Self>,
         b: &str,
@@ -673,11 +706,21 @@ impl Store {
         } else if offset > 0 {
             r = r.h("range", format!("bytes={offset}-"));
         }
+        // S3 Express directory buckets (`--x-s3`) have no MD5 ETags
+        let md5_etags = self.c.md5_etags && !b.ends_with("--x-s3");
+        let check = |resp: &crate::client::Resp| match offset {
+            0 => verify::expected(resp.headers(), self.c.flavor(), md5_etags),
+            _ => None, // a resumed read has only the tail: nothing to check it against
+        };
+        let what = || format!("{}: {b}/{k}", self.c.flavor().scheme());
         match (self.c.send(&r), c) {
-            (Ok(resp), Some(c)) => match download::stream(self, (b, k), (offset, tune), resp, c)? {
-                Some(s) => Ok(s),
-                None => self.reader(b, k, offset, None),
-            },
+            (Ok(resp), Some(c)) => {
+                let want = check(&resp);
+                match download::stream(self, (b, k), (offset, tune), resp, c)? {
+                    Some(s) => Ok(verify::wrap(s, want, what())),
+                    None => self.reader(b, k, offset, None),
+                }
+            }
             (Ok(resp), None) if offset > 0 && resp.status().as_u16() != 206 => Err(Error::new(
                 abi::IO,
                 format!(
@@ -685,7 +728,11 @@ impl Store {
                     resp.status()
                 ),
             )),
-            (Ok(resp), None) => Ok(Box::new(resp.into_body().into_reader())),
+            (Ok(resp), None) => {
+                let want = check(&resp);
+                let body = Box::new(resp.into_body().into_reader());
+                Ok(verify::wrap(body, want, what()))
+            }
             (Err(e), _) if e.http == 416 => Ok(Box::new(std::io::empty())),
             (Err(e), _) if e.status == abi::NOT_FOUND => Err(self.missing(b, k, false)),
             (Err(e), _) => Err(e),
@@ -781,23 +828,6 @@ impl Store {
             token = p.next;
             if token.is_none() {
                 return Ok((n, bytes));
-            }
-        }
-    }
-
-    /// Every object under `prefix` (no delimiter).
-    fn all_keys(&self, b: &str, prefix: &str, cancelled: &dyn Fn() -> bool) -> Result<Vec<Obj>> {
-        let mut keys = Vec::new();
-        let mut token = None;
-        loop {
-            if cancelled() {
-                return Err(Error::new(abi::CANCELLED, "cancelled"));
-            }
-            let p = self.page(b, prefix, false, token.as_deref(), None)?;
-            keys.extend(p.files);
-            token = p.next;
-            if token.is_none() {
-                return Ok(keys);
             }
         }
     }
@@ -957,32 +987,33 @@ impl Lister {
     }
 }
 
-/// UploadPart `n` of upload `id`: its ETag. `stop` (writer dropped / failed) = CANCELLED
-/// before the first attempt and between retries.
+/// UploadPart `n` of upload `id` (with Content-MD5, or CRC32 on directory buckets). `stop`
+/// (writer dropped / failed) = CANCELLED before the first attempt and between retries.
 fn upload_part(
     st: &Store,
     (b, k): (&str, &str),
     id: &str,
     (n, body): (usize, &[u8]),
     stop: &AtomicBool,
-) -> Result<String> {
+) -> Result<xml::Part> {
     let resp = st.c.send(
         &Req::new("PUT", Some(b), k)
             .q("partNumber", n.to_string())
             .q("uploadId", id)
-            .body(body)
+            .checked_body(body)
             .stop(stop),
     )?;
-    resp.headers()
-        .get("etag")
+    let etag = (resp.headers().get("etag"))
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned)
-        .ok_or_else(|| Error::new(abi::IO, "s3: UploadPart without ETag"))
+        .ok_or_else(|| Error::new(abi::IO, "s3: UploadPart without ETag"))?;
+    let crc32 = crate::sign::express(b).then(|| crate::sign::crc32_b64(body));
+    Ok(xml::Part { etag, crc32 })
 }
 
-type PartJob = std::thread::JoinHandle<Result<String>>;
+type PartJob = std::thread::JoinHandle<Result<xml::Part>>;
 
-fn join(h: PartJob) -> Result<String> {
+fn join(h: PartJob) -> Result<xml::Part> {
     h.join()
         .unwrap_or_else(|_| Err(Error::new(abi::INTERNAL, "s3: upload thread panicked")))
 }
@@ -1004,8 +1035,8 @@ pub struct Writer {
     buf: Vec<u8>,
     /// Bytes accepted so far.
     total: u64,
-    /// (upload id, ETags of the parts done, in order).
-    upload: Option<(String, Vec<String>)>,
+    /// (upload id, the parts done, in order).
+    upload: Option<(String, Vec<xml::Part>)>,
     /// Parts being sent, oldest first (they follow the ETags in `upload`).
     inflight: VecDeque<PartJob>,
     /// Set on failure / drop: parts in flight give up instead of retrying.
@@ -1076,10 +1107,12 @@ impl Writer {
     fn flush_part(&mut self) -> Result<()> {
         let (b, k) = (Some(self.bucket.as_str()), self.key.as_str());
         if self.upload.is_none() {
-            let text = self
-                .s3
-                .c
-                .send_text(&Req::new("POST", b, k).q("uploads", "").no_retry())?;
+            let mut start = Req::new("POST", b, k).q("uploads", "").no_retry();
+            if crate::sign::express(&self.bucket) {
+                // the parts carry CRC32s (no Content-MD5 on directory buckets)
+                start = start.h("x-amz-checksum-algorithm", "CRC32");
+            }
+            let text = self.s3.c.send_text(&start)?;
             let id = xml::upload_id(&text).map_err(|m| Error::new(abi::IO, m))?;
             self.upload = Some((id, Vec::new()));
             // One part in flight always; more while the shared budget lasts (the part being
@@ -1145,18 +1178,23 @@ impl Writer {
                     .q("uploadId", id.as_str())
                     .body(body.as_bytes()),
             );
-            match r {
-                // A retried Complete whose first response was lost: the upload is already
-                // gone (NoSuchUpload). Accept if the object is there with our size.
-                Err(e) if e.status == abi::NOT_FOUND => {
-                    match self.s3.head(&self.bucket, &self.key)? {
-                        Some(o) if o.size == self.total => {}
-                        _ => return Err(e),
-                    }
-                }
-                r => {
-                    r?;
-                }
+            // A retried Complete whose first response was lost: the upload is already gone
+            // (NoSuchUpload); the HEAD below decides.
+            let lost = match r {
+                Err(e) if e.status == abi::NOT_FOUND => Some(e),
+                r => r.map(|_| None)?,
+            };
+            // Confirmed only when the object is there with every byte written: a host move
+            // deletes its source after this.
+            let size = self.s3.head(&self.bucket, &self.key)?.map(|o| o.size);
+            if size != Some(self.total) {
+                let scheme = self.s3.c.flavor().scheme();
+                let (b, k, n) = (&self.bucket, &self.key, self.total);
+                return Err(lost.unwrap_or_else(|| {
+                    let msg =
+                        format!("{scheme}: {b}/{k}: uploaded {n} bytes, the object has {size:?}");
+                    Error::new(abi::IO, msg)
+                }));
             }
         }
         self.upload = None; // completed: nothing to abort
@@ -1250,6 +1288,10 @@ pub(super) mod tests {
                     )
                 }
                 ("GET", _) => (200, String::new(), "<ListBucketResult/>".into()),
+                ("HEAD", _) if !lock(&self.complete).is_empty() => {
+                    let n: usize = lock(&self.parts).values().map(Vec::len).sum();
+                    (200, format!("Content-Length: {n}\r\n"), String::new())
+                }
                 ("HEAD", _) => (404, String::new(), String::new()),
                 _ => (200, String::new(), String::new()),
             }
@@ -1276,6 +1318,16 @@ pub(super) mod tests {
         flavor: Flavor,
         answer: impl Fn(&str, &str, &str, Vec<u8>) -> (u16, String, String) + Send + Sync + 'static,
         t: Tuning,
+    ) -> Arc<Store> {
+        serve_with(flavor, answer, t, false)
+    }
+
+    /// [`serve_as`]; `md5_etags`: the server's plain ETags are MD5s (as on AWS).
+    pub(super) fn serve_with(
+        flavor: Flavor,
+        answer: impl Fn(&str, &str, &str, Vec<u8>) -> (u16, String, String) + Send + Sync + 'static,
+        t: Tuning,
+        md5_etags: bool,
     ) -> Arc<Store> {
         use std::io::{BufRead, BufReader, Write};
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1305,12 +1357,15 @@ pub(super) mod tests {
                     let mut it = first.split(' ');
                     let (m, p) = (it.next().unwrap_or(""), it.next().unwrap_or(""));
                     let (code, extra, text) = up(m, p, &heads, body);
+                    // HEAD: the object's length comes in `extra` (or is the text's), no body
+                    let len = match extra.to_ascii_lowercase().contains("content-length:") {
+                        true => String::new(),
+                        false => format!("Content-Length: {}\r\n", text.len()),
+                    };
                     let text = if m == "HEAD" { String::new() } else { text };
                     let _ = write!(
                         &c,
-                        "HTTP/1.1 {code} X\r\n{extra}Content-Length: {}\r\n\
-                         Connection: close\r\n\r\n{text}",
-                        text.len()
+                        "HTTP/1.1 {code} X\r\n{extra}{len}Connection: close\r\n\r\n{text}"
                     );
                 });
             }
@@ -1328,7 +1383,9 @@ pub(super) mod tests {
             profile: "p".into(),
             login: Vec::new(),
         };
-        Arc::new(Store::new(Client::new(cfg, Some(t))))
+        let mut c = Client::new(cfg, Some(t));
+        c.md5_etags = md5_etags;
+        Arc::new(Store::new(c))
     }
 
     fn up_data(n: usize) -> Vec<u8> {
@@ -1372,6 +1429,198 @@ pub(super) mod tests {
             );
             let e = upload(&st, &up_data(3 * MIB as usize)).unwrap_err();
             assert_eq!(e.status, abi::IO, "{}", e.msg);
+        }
+    }
+
+    /// Every PUT / UploadPart carries the Content-MD5 of its body (the fake checks it like S3).
+    /// A Complete that answers 200 but leaves fewer bytes than written fails the upload.
+    #[test]
+    fn uploads_send_content_md5_and_confirm_the_size() {
+        for short in [false, true] {
+            let parts = Arc::new(Mutex::new(0u64));
+            let seen = Arc::clone(&parts);
+            let st = serve_as(
+                Flavor::S3,
+                move |m, p, heads, body| {
+                    let md5 = heads.lines().find_map(|l| l.strip_prefix("content-md5: "));
+                    match m {
+                        "PUT" => {
+                            // the fake lowercases headers: compare lowercased
+                            let want = crate::sign::content_md5(&body).to_ascii_lowercase();
+                            if md5 != Some(want.as_str()) {
+                                let x = "<Error><Code>BadDigest</Code><Message>m</Message></Error>";
+                                return (400, String::new(), x.into());
+                            }
+                            *lock(&seen) += body.len() as u64;
+                            (200, "ETag: \"p\"\r\n".into(), String::new())
+                        }
+                        "POST" if p.contains("uploads") => {
+                            (200, String::new(), "<R><UploadId>u1</UploadId></R>".into())
+                        }
+                        "POST" => (
+                            200,
+                            String::new(),
+                            "<CompleteMultipartUploadResult/>".into(),
+                        ),
+                        "GET" => (200, String::new(), "<ListBucketResult/>".into()),
+                        "HEAD" => {
+                            let n = *lock(&seen) - u64::from(short);
+                            (200, format!("Content-Length: {n}\r\n"), String::new())
+                        }
+                        _ => (200, String::new(), String::new()),
+                    }
+                },
+                Tuning {
+                    up_part: MIB,
+                    retries: 0,
+                    ..Tuning::default()
+                },
+            );
+            upload(&st, b"small").unwrap(); // one PUT
+            *lock(&parts) = 0;
+            let r = upload(&st, &up_data(3 * MIB as usize + 7));
+            match short {
+                false => r.unwrap(),
+                true => {
+                    let e = r.unwrap_err();
+                    assert!(e.msg.contains("the object has Some("), "{}", e.msg);
+                }
+            }
+        }
+    }
+
+    /// S3 Express directory buckets take no Content-MD5: PUTs and parts carry a CRC32 (the
+    /// upload declares it, Complete lists each part's).
+    #[test]
+    fn directory_buckets_get_crc32_instead_of_content_md5() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        let st = serve_as(
+            Flavor::S3,
+            move |m, p, heads, body| {
+                let h = |n: &str| heads.lines().any(|l| l.starts_with(n));
+                lock(&log).push((m.to_owned(), p.to_owned(), heads.to_owned()));
+                match m {
+                    "PUT" => {
+                        let want = crate::sign::crc32_b64(&body).to_ascii_lowercase();
+                        let ok = !h("content-md5:")
+                            && heads.contains(&format!("x-amz-checksum-crc32: {want}"))
+                            && h("x-amz-sdk-checksum-algorithm: crc32");
+                        let code = if ok { 200 } else { 400 };
+                        (code, "ETag: \"p\"\r\n".into(), String::new())
+                    }
+                    "POST" if p.contains("uploads") => {
+                        assert!(h("x-amz-checksum-algorithm: crc32"), "{heads}");
+                        (200, String::new(), "<R><UploadId>u1</UploadId></R>".into())
+                    }
+                    "POST" => {
+                        let b = String::from_utf8_lossy(&body).into_owned();
+                        assert_eq!(b.matches("<ChecksumCRC32>").count(), 3, "{b}");
+                        (
+                            200,
+                            String::new(),
+                            "<CompleteMultipartUploadResult/>".into(),
+                        )
+                    }
+                    "GET" => (200, String::new(), "<ListBucketResult/>".into()),
+                    "HEAD" => (
+                        200,
+                        format!("Content-Length: {}\r\n", 3 * MIB),
+                        String::new(),
+                    ),
+                    _ => (200, String::new(), String::new()),
+                }
+            },
+            Tuning {
+                up_part: MIB,
+                retries: 0,
+                ..Tuning::default()
+            },
+        );
+        let bucket = "d--use1-az4--x-s3";
+        let put = |data: &[u8]| {
+            let mut w = st.writer(bucket, "k", true, data.len() as u64)?;
+            w.write(data)?;
+            w.finish()
+        };
+        put(b"small").unwrap();
+        put(&up_data(3 * MIB as usize)).unwrap();
+        assert!(lock(&seen).iter().filter(|r| r.0 == "PUT").count() == 4);
+    }
+
+    /// Downloads check the stored hash at the end (parallel ranges and one plain GET): a
+    /// mismatch fails the stream (the host drops the partial file, a move keeps its source).
+    #[test]
+    fn downloads_check_the_stored_hash() {
+        use md5::Digest;
+        let data: String = (0..3 * MIB as usize + 5)
+            .map(|i| char::from(b'a' + (i % 26) as u8))
+            .collect();
+        let md5 = crate::sign::base64(&md5::Md5::digest(data.as_bytes()));
+        let hex: String = (md5::Md5::digest(data.as_bytes()).iter())
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let bad = "AAAAAAAAAAAAAAAAAAAAAA==";
+        let etag = |e: &str| format!("ETag: \"{e}\"\r\n");
+        let cases = [
+            (
+                Flavor::Gcs,
+                format!("{}x-goog-hash: md5={md5}\r\n", etag("v")),
+                true,
+            ),
+            (
+                Flavor::Gcs,
+                format!("{}x-goog-hash: md5={bad}\r\n", etag("v")),
+                false,
+            ),
+            (
+                Flavor::Gcs,
+                format!("{}x-goog-hash: crc32c=AAAAAA==\r\n", etag("v")),
+                false,
+            ),
+            (Flavor::S3, etag(&hex), true),
+            (Flavor::S3, etag("0123456789abcdef0123456789abcdef"), false),
+        ];
+        for (flavor, extra, good) in cases {
+            for parallel in [4, 1] {
+                let (data, hdrs) = (data.clone(), extra.clone());
+                let st = serve_with(
+                    flavor,
+                    move |_, _, heads, _| {
+                        let n = data.len();
+                        let (a, z) = heads
+                            .lines()
+                            .find_map(|l| l.strip_prefix("range: bytes="))
+                            .and_then(|r| r.split_once('-'))
+                            .map_or((0, n), |(a, z)| {
+                                (
+                                    a.parse().unwrap(),
+                                    z.parse().map_or(n, |z: usize| (z + 1).min(n)),
+                                )
+                            });
+                        let cr = format!("Content-Range: bytes {a}-{}/{n}\r\n", z - 1);
+                        (206, hdrs.clone() + &cr, data[a..z].to_owned())
+                    },
+                    Tuning {
+                        parallel,
+                        chunk: MIB,
+                        retries: 0,
+                        ..Tuning::default()
+                    },
+                    true,
+                );
+                let mut r = st.reader("b", "k", 0, Some(Box::new(|| false))).unwrap();
+                let mut got = Vec::new();
+                let res = r.read_to_end(&mut got);
+                assert_eq!(res.is_ok(), good, "{flavor:?} {parallel} {extra}: {res:?}");
+                if !good {
+                    let e = res.unwrap_err();
+                    assert!(e.to_string().contains("checksum mismatch"), "{e}");
+                }
+                // a resumed read (offset > 0) has nothing to check its tail against
+                let mut r = st.reader("b", "k", 5, Some(Box::new(|| false))).unwrap();
+                assert!(r.read_to_end(&mut Vec::new()).is_ok());
+            }
         }
     }
 
@@ -1967,6 +2216,11 @@ pub(super) mod tests {
                 "<ListAllMyBucketsResult><Buckets><Bucket><Name>b</Name></Bucket>\
                  </Buckets></ListAllMyBucketsResult>"
                     .into(),
+            ),
+            // the rename's CopyObject (an empty 200 would need a HEAD of the copy)
+            ("PUT", "/b/g") => (
+                200,
+                "<CopyObjectResult><ETag>\"e\"</ETag></CopyObjectResult>".into(),
             ),
             ("PUT" | "DELETE", _) => (200, String::new()),
             _ => (404, String::new()),

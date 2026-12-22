@@ -8,6 +8,7 @@ mod download;
 mod fs;
 mod settings;
 mod sign;
+mod verify;
 mod xml;
 
 use client::{Error, Result};
@@ -110,6 +111,10 @@ impl glue::Fs for S3 {
 
     fn rename(&self, from: &str, to: &str, cancelled: &dyn Fn() -> bool) -> Result<()> {
         S3::rename(self, from, to, cancelled)
+    }
+
+    fn copy(&self, from: &str, to: &str, cancelled: &dyn Fn() -> bool) -> Option<Result<()>> {
+        Some(S3::copy(self, from, to, cancelled))
     }
 
     fn public_url(&self, path: &str) -> Option<String> {

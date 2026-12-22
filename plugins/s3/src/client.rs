@@ -6,7 +6,7 @@ use commander_plugin_abi::{self as abi, Status};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ureq::http::Request;
 
@@ -91,6 +91,14 @@ impl<'a> Req<'a> {
         self
     }
 
+    /// `body` + its integrity header(s) ([`crate::sign::body_check`]).
+    pub fn checked_body(mut self, b: &'a [u8]) -> Self {
+        for (k, v) in crate::sign::body_check(self.bucket, b) {
+            self = self.h(k, v);
+        }
+        self.body(b)
+    }
+
     /// `scheme`: the mount's (`s3` / `gs`), the error text's prefix.
     fn what(&self, scheme: &str) -> String {
         match self.bucket {
@@ -132,6 +140,144 @@ fn dns_bucket(b: &str) -> bool {
         .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
 }
 
+/// Worth another attempt: server errors, 429, and S3's throttle / timeout codes (a 400
+/// `RequestTimeout` = the upload body was too slow; sending it again is safe).
+fn retryable(http: u16, code: &str) -> bool {
+    http >= 500 || throttled(http, code) || retryable_code(code)
+}
+
+/// An S3 error code worth another attempt whatever the HTTP status (S3 sends some inside a 200
+/// to CopyObject / UploadPartCopy / CompleteMultipartUpload).
+fn retryable_code(code: &str) -> bool {
+    matches!(
+        code,
+        "InternalError" | "ServiceUnavailable" | "RequestTimeout"
+    ) || throttled(0, code)
+}
+
+/// The server asks for fewer requests (503 SlowDown, 429, throttling codes).
+fn throttled(http: u16, code: &str) -> bool {
+    matches!(http, 503 | 429)
+        || matches!(
+            code,
+            "SlowDown"
+                | "Throttling"
+                | "ThrottlingException"
+                | "RequestLimitExceeded"
+                | "TooManyRequests"
+                | "rateLimitExceeded"
+        )
+}
+
+/// `Retry-After: <seconds>` (capped at a minute); zero without one.
+fn retry_after(resp: &Resp) -> Duration {
+    let secs = (resp.headers().get("retry-after"))
+        .and_then(|v| v.to_str().ok()?.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    Duration::from_secs(secs.min(60))
+}
+
+/// Wait before retry `n` (1-based): 300 ms x 4^n (n capped at 3: 1.2 s, 4.8 s, 19.2 s), the
+/// upper half random ("equal jitter") so parallel requests that failed together spread out.
+fn backoff(n: u32) -> Duration {
+    use std::hash::BuildHasher;
+    let base = 300u64 << (2 * n.min(3));
+    let rand = std::collections::hash_map::RandomState::new().hash_one(Instant::now());
+    Duration::from_millis(base / 2 + rand % (base / 2 + 1))
+}
+
+/// Sleeps `d` in 50 ms naps; `false` when `r` was stopped meanwhile.
+fn pause(r: &Req, d: Duration) -> bool {
+    let wake = Instant::now() + d;
+    while let Some(left) = wake.checked_duration_since(Instant::now()) {
+        if r.stopped() {
+            return false;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(50)));
+    }
+    true
+}
+
+/// Above this the [`Gate`] is open again (no limit).
+const OPEN: f64 = 256.0;
+
+/// Requests in flight on one connection (profile), AIMD like the AWS SDKs' adaptive mode: a
+/// throttle answer cuts the limit to half of what is in flight (at most once a second); every
+/// success adds `1 / limit` (about +1 per limit's worth of requests) until it opens again.
+#[derive(Default)]
+pub(crate) struct Gate {
+    st: Mutex<GateState>,
+    cv: Condvar,
+}
+
+#[derive(Default)]
+struct GateState {
+    active: usize,
+    /// `None` = no limit.
+    limit: Option<f64>,
+    cut: Option<Instant>,
+}
+
+/// One request in flight; leaves the gate on drop.
+pub(crate) struct Permit<'a>(&'a Gate);
+
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        self.0.state().active -= 1;
+        self.0.cv.notify_one();
+    }
+}
+
+impl Gate {
+    fn state(&self) -> std::sync::MutexGuard<'_, GateState> {
+        self.st.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Waits for room; `None` once `stop` is set.
+    pub(crate) fn enter(&self, stop: Option<&AtomicBool>) -> Option<Permit<'_>> {
+        let mut s = self.state();
+        while s
+            .limit
+            .is_some_and(|l| s.active as f64 >= l.floor().max(1.0))
+        {
+            if stop.is_some_and(|f| f.load(Relaxed)) {
+                return None;
+            }
+            s = (self.cv.wait_timeout(s, Duration::from_millis(50)))
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        s.active += 1;
+        Some(Permit(self))
+    }
+
+    /// Throttled: half of what is in flight now (the caller's request included).
+    pub(crate) fn slow_down(&self) {
+        let mut s = self.state();
+        if s.cut.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+            return;
+        }
+        let half = (s.active.max(1) as f64 / 2.0).max(1.0);
+        s.limit = Some(s.limit.map_or(half, |l| l.min(half)));
+        s.cut = Some(Instant::now());
+    }
+
+    /// A success: the limit grows back.
+    pub(crate) fn ok(&self) {
+        let mut s = self.state();
+        if let Some(l) = s.limit {
+            s.limit = Some(l + 1.0 / l).filter(|&l| l < OPEN);
+            self.cv.notify_one();
+        }
+    }
+
+    /// The limit now (`None` = open).
+    #[cfg(test)]
+    pub(crate) fn limit(&self) -> Option<f64> {
+        self.state().limit
+    }
+}
+
 pub struct Client {
     agent: ureq::Agent,
     cfg: Config,
@@ -140,6 +286,11 @@ pub struct Client {
     /// Fixed tuning (tests); `None` = `s3.toml` via `cache`.
     tuning: Option<Tuning>,
     cache: settings::Cache,
+    /// Requests in flight, lowered on throttling.
+    gate: Gate,
+    /// A plain single-part ETag is the object's MD5 here (AWS itself: documented; other
+    /// S3-compatible servers differ, e.g. with their own encryption): downloads check it.
+    pub(crate) md5_etags: bool,
 }
 
 impl Client {
@@ -149,16 +300,24 @@ impl Client {
             .http_status_as_error(false)
             .max_redirects(0)
             // parallel files x parallel ranges / parts: keep their connections (default 3)
-            .max_idle_connections(256)
-            .max_idle_connections_per_host(128)
+            .max_idle_connections(512)
+            .max_idle_connections_per_host(256)
             .build()
             .new_agent();
+        let md5_etags = cfg.flavor == Flavor::S3
+            && cfg.endpoint.as_deref().is_none_or(|e| {
+                let host = e.split_once("://").map_or(e, |(_, h)| h);
+                let host = host.split(['/', ':']).next().unwrap_or(host);
+                host.ends_with(".amazonaws.com")
+            });
         Self {
+            md5_etags,
             agent,
             cfg,
             regions: Mutex::default(),
             tuning,
             cache: settings::Cache::default(),
+            gate: Gate::default(),
         }
     }
 
@@ -277,9 +436,11 @@ impl Client {
         self.agent.run(req)
     }
 
-    /// 2xx response or a mapped error. Retries 5xx / transport errors `request_retries`
-    /// times (backoff 1.2 s, 4.8 s, then 19.2 s each); follows one wrong-region answer
-    /// (`x-amz-bucket-region`). `Req::stop` cuts the retries short (CANCELLED).
+    /// 2xx response or a mapped error. Retries 5xx / 429 / throttle and timeout codes /
+    /// transport errors `request_retries` times (backoff about 1.2 s, 4.8 s, then 19.2 s each,
+    /// half of it random, at least the server's `Retry-After`); follows one wrong-region answer
+    /// (`x-amz-bucket-region`). A throttle answer also lowers the requests in flight ([`Gate`]).
+    /// `Req::stop` cuts the waits short (CANCELLED).
     pub fn send(&self, r: &Req) -> Result<Resp> {
         let t = self.tuning();
         let max = if r.retry { t.retries } else { 0 };
@@ -295,9 +456,16 @@ impl Client {
             if r.stopped() {
                 return Err(cancelled());
             }
+            let Some(permit) = self.gate.enter(r.stop) else {
+                return Err(cancelled());
+            };
             let region = self.region(r.bucket);
+            let mut wait = Duration::ZERO;
             match self.send_once(r, &region, &t) {
-                Ok(resp) if resp.status().is_success() => return Ok(resp),
+                Ok(resp) if resp.status().is_success() => {
+                    self.gate.ok();
+                    return Ok(resp);
+                }
                 Ok(resp) => {
                     let st = resp.status().as_u16();
                     let other = resp
@@ -312,8 +480,13 @@ impl Client {
                         redirected = true;
                         continue;
                     }
-                    if st < 500 || retries == max {
-                        return Err(self.http_error(r, resp));
+                    wait = retry_after(&resp);
+                    let (e, code) = self.http_error(r, resp);
+                    if throttled(st, &code) {
+                        self.gate.slow_down();
+                    }
+                    if !retryable(st, &code) || retries == max {
+                        return Err(e);
                     }
                 }
                 Err(e)
@@ -332,41 +505,57 @@ impl Client {
                 }
                 Err(_) => {}
             }
+            drop(permit);
             retries += 1;
-            let wake = Instant::now() + Duration::from_millis(300 << (2 * retries.min(3)));
-            while let Some(left) = wake.checked_duration_since(Instant::now()) {
-                if r.stopped() {
-                    return Err(cancelled());
-                }
-                std::thread::sleep(left.min(Duration::from_millis(50)));
+            if !pause(r, backoff(retries).max(wait)) {
+                return Err(cancelled());
             }
         }
     }
 
-    /// `send` + the body as text; a 200 carrying `<Error>` (CopyObject/Complete) is an error.
+    /// `send` + the body as text; a 200 carrying `<Error>` (CopyObject, UploadPartCopy,
+    /// Complete) is an error, retried like an HTTP one when its code is (InternalError,
+    /// SlowDown...): `request_retries` times, with the backoff, the gate and `Req::stop`.
     pub fn send_text(&self, r: &Req) -> Result<String> {
-        let mut resp = self.send(r)?;
+        let max = if r.retry { self.tuning().retries } else { 0 };
+        let mut retries = 0;
+        loop {
+            match self.send_text_once(r) {
+                Err((_, code)) if retries < max && retryable_code(&code) => {
+                    if throttled(0, &code) {
+                        self.gate.slow_down();
+                    }
+                    retries += 1;
+                    if !pause(r, backoff(retries)) {
+                        let what = r.what(self.cfg.flavor.scheme());
+                        return Err(Error::new(abi::CANCELLED, format!("{what}: cancelled")));
+                    }
+                }
+                r => return r.map_err(|(e, _)| e),
+            }
+        }
+    }
+
+    /// One `send` + its text; a 200 `<Error>` gives its code too ("" for other errors).
+    fn send_text_once(&self, r: &Req) -> std::result::Result<String, (Error, String)> {
+        let mut resp = self.send(r).map_err(|e| (e, String::new()))?;
         let text = resp.body_mut().read_to_string().map_err(|e| {
-            Error::new(
-                abi::IO,
-                format!("{}: {e}", r.what(self.cfg.flavor.scheme())),
-            )
+            let msg = format!("{}: {e}", r.what(self.cfg.flavor.scheme()));
+            (Error::new(abi::IO, msg), String::new())
         })?;
         match crate::xml::error(&text) {
-            Some((code, msg)) => Err(self.error(
-                200,
-                &code,
-                format!("{}: {code}: {msg}", r.what(self.cfg.flavor.scheme())),
-            )),
+            Some((code, msg)) => {
+                let what = r.what(self.cfg.flavor.scheme());
+                let e = self.error(200, &code, format!("{what}: {code}: {msg}"));
+                Err((e, code))
+            }
             // Fail closed: a 200 whose body is not XML may be a CopyObject / Complete error
             // we could not read; never take it for success (the source would be deleted).
-            None if !crate::xml::well_formed(&text) => Err(Error::new(
-                abi::IO,
-                format!(
-                    "{}: unreadable answer (HTTP 200)",
-                    r.what(self.cfg.flavor.scheme())
-                ),
-            )),
+            None if !crate::xml::well_formed(&text) => {
+                let what = r.what(self.cfg.flavor.scheme());
+                let e = Error::new(abi::IO, format!("{what}: unreadable answer (HTTP 200)"));
+                Err((e, String::new()))
+            }
             None => Ok(text),
         }
     }
@@ -383,7 +572,8 @@ impl Client {
         Error { status, msg, http }
     }
 
-    fn http_error(&self, r: &Req, mut resp: Resp) -> Error {
+    /// The mapped error + S3's error code ("" without one).
+    fn http_error(&self, r: &Req, mut resp: Resp) -> (Error, String) {
         let http = resp.status().as_u16();
         let body = match r.method {
             "HEAD" => String::new(),
@@ -397,11 +587,12 @@ impl Client {
         if code == "RequestTimeTooSkewed" {
             detail.push_str(" - check the system clock");
         }
-        self.error(
+        let e = self.error(
             http,
             &code,
             format!("{}: {detail}", r.what(self.cfg.flavor.scheme())),
-        )
+        );
+        (e, code)
     }
 }
 
@@ -548,6 +739,80 @@ mod tests {
         c.send(&Req::new("POST", Some("b"), "k").no_retry())
             .unwrap_err();
         assert_eq!(n.load(SeqCst), 1);
+    }
+
+    /// 503 SlowDown + `Retry-After: 2`, then 200: the retry waits for the server's time (not the
+    /// ~1 s backoff) and the gate now limits the requests in flight.
+    #[test]
+    fn slow_down_backs_off_and_lowers_the_limit() {
+        use std::io::{BufRead, BufReader, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let n = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&n);
+        std::thread::spawn(move || {
+            for s in l.incoming().flatten() {
+                let mut r = BufReader::new(&s);
+                let mut line = String::new();
+                while r.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                    line.clear();
+                }
+                let _ = match seen.fetch_add(1, SeqCst) {
+                    0 => {
+                        let b = "<Error><Code>SlowDown</Code><Message>m</Message></Error>";
+                        write!(
+                            &s,
+                            "HTTP/1.1 503 X\r\nRetry-After: 2\r\nContent-Length: {}\r\n\
+                             Connection: close\r\n\r\n{b}",
+                            b.len()
+                        )
+                    }
+                    _ => write!(
+                        &s,
+                        "HTTP/1.1 200 X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    ),
+                };
+            }
+        });
+        let c = client(Some(&url), true);
+        let at = Instant::now();
+        c.send(&Req::new("GET", Some("b"), "k")).unwrap();
+        assert!(at.elapsed() >= Duration::from_secs(2), "{:?}", at.elapsed());
+        assert_eq!(n.load(SeqCst), 2);
+        assert_eq!(c.gate.limit(), Some(2.0), "cut to 1, +1 after the success");
+    }
+
+    #[test]
+    fn gate_halves_on_throttle_and_grows_back() {
+        let g = Gate::default();
+        let held: Vec<_> = (0..8).map(|_| g.enter(None).unwrap()).collect();
+        g.slow_down();
+        assert_eq!(g.limit(), Some(4.0));
+        g.slow_down();
+        assert_eq!(g.limit(), Some(4.0), "one cut a second");
+        let stop = AtomicBool::new(true);
+        assert!(g.enter(Some(&stop)).is_none(), "8 in flight, limit 4");
+        drop(held);
+        let _one = g.enter(Some(&stop)).unwrap();
+        for _ in 0..40_000 {
+            g.ok();
+        }
+        assert_eq!(g.limit(), None, "open again");
+    }
+
+    #[test]
+    fn retry_rules() {
+        assert!(retryable(500, "") && retryable(503, "SlowDown") && retryable(429, ""));
+        assert!(retryable(400, "RequestTimeout") && !retryable(400, "InvalidArgument"));
+        assert!(!retryable(403, "AccessDenied") && !retryable(404, ""));
+        assert!(throttled(503, "") && throttled(400, "SlowDown") && !throttled(500, ""));
+        assert!(retryable_code("InternalError") && retryable_code("SlowDown"));
+        assert!(!retryable_code("AccessDenied") && !retryable_code(""));
+        for n in 1..6 {
+            let base = 300u64 << (2 * n.min(3));
+            let d = backoff(n).as_millis() as u64;
+            assert!((base / 2..=base).contains(&d), "{n}: {d}");
+        }
     }
 
     #[test]
