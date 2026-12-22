@@ -1,15 +1,18 @@
-# Windows only (x64 + arm64): no linux/macos library (scripts/package.sh skips it there).
-# A TC lister plugin (WLX exports) hosted by Commander 0.0.49+ in the Lister (F3) and quick
-# view (Ctrl+Q). The release zip bundles libVLC (LGPL-2.1+) in libvlc\ (see LIBVLC-LICENSES.md).
+# Windows (x64 + arm64) and macOS (Apple silicon + Intel); no linux library (package.sh skips
+# it there). A TC lister plugin (WLX exports) hosted by Commander in the Lister (F3) and quick
+# view (Ctrl+Q): Windows 0.0.49+, macOS 0.0.73+. The Windows zips bundle libVLC (LGPL-2.1+) in
+# libvlc\ (see LIBVLC-LICENSES.md); macOS plays with the system's AVFoundation (nothing to
+# install; MP4, MOV, M4V, 3GP, MP3, M4A, WAV, FLAC).
 id = "videopreview"
-name = "Video preview (libVLC)"
-description = "Plays videos and audio in the Lister (F3) and quick view (Ctrl+Q) with libVLC from VideoLAN, with play/pause, seek, volume and full screen."
-version = "0.1.1"
+name = "Video preview"
+description = "Plays videos and audio in the Lister (F3) and quick view (Ctrl+Q), with play/pause, seek, volume and full screen. Windows: libVLC from VideoLAN; macOS: the system player."
+version = "0.1.2"
 abi = 1
 transport = "dylib"
 kinds = ["wlx"]
 [entry]
 windows = "commander_videopreview.dll"
+macos = "libcommander_videopreview.dylib"
 
 [settings]
 file = "videopreview.toml"
@@ -36,6 +39,6 @@ default = false
 [[settings.items]]
 key = "vlc_dir"
 type = "string"
-label = "libVLC folder (optional)"
+label = "libVLC folder (Windows, optional)"
 default = ""
 help = "An absolute folder path holding libvlc.dll, libvlccore.dll and plugins\\ (64-bit, VLC 3.x). Used when the bundled libVLC is missing; empty = an installed VLC media player (registry, then Program Files). Applies after a restart."

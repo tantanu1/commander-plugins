@@ -288,6 +288,30 @@ pub trait Fs: Send + Sync + Sized + 'static {
         to: &str,
         cancelled: &dyn Fn() -> bool,
     ) -> std::result::Result<(), Self::Error>;
+    /// [`Self::rename`] with the host's progress: `progress(bytes moved, bytes listed so far)`
+    /// (C ABI job progress; a no-op on hosts before 0.0.73). Call it from the calling thread.
+    /// Default: plain [`Self::rename`].
+    fn rename_progress(
+        &self,
+        from: &str,
+        to: &str,
+        cancelled: &dyn Fn() -> bool,
+        _progress: &dyn Fn(u64, u64),
+    ) -> std::result::Result<(), Self::Error> {
+        self.rename(from, to, cancelled)
+    }
+    /// Remove dir `path` and everything under it in one call (C ABI `remove_tree`, exported by
+    /// [`vtable_ext`]; F8 on a folder): never anything outside `path`.
+    /// `progress(objects removed, objects listed so far)` from the calling thread. `None` =
+    /// not offered: the host walks and removes each item (default).
+    fn remove_tree(
+        &self,
+        _path: &str,
+        _cancelled: &dyn Fn() -> bool,
+        _progress: &dyn Fn(u64, u64),
+    ) -> Option<std::result::Result<(), Self::Error>> {
+        None
+    }
     /// Public text form of `path` (C ABI `public_url`): pure, no I/O, any thread. `None` = the
     /// host's own path (default).
     fn public_url(&self, _path: &str) -> Option<String> {
@@ -378,8 +402,8 @@ struct JobRef(*const Job);
 unsafe impl Send for JobRef {}
 
 impl JobRef {
-    /// Host progress callback `(done, 0)`; no-op without a job / callback (or an older Job).
-    fn progress(self, done: u64) {
+    /// Host progress callback `(done, total)`; no-op without a job / callback (or an older Job).
+    fn progress(self, done: u64, total: u64) {
         if self.0.is_null() {
             return;
         }
@@ -388,7 +412,7 @@ impl JobRef {
         let has = j.size as usize >= core::mem::offset_of!(Job, progress) + size_of::<usize>();
         if let Some(f) = j.progress.filter(|_| has) {
             // SAFETY: host callback with its own ctx.
-            unsafe { f(j.ctx, done, 0) };
+            unsafe { f(j.ctx, done, total) };
         }
     }
 
@@ -711,7 +735,28 @@ unsafe extern "C" fn rename<F: Fs>(fs: Handle, from: Str, to: Str, job: *const J
     let job = JobRef(job);
     guard::<F>(|| {
         // SAFETY: host contract.
-        unsafe { fs_of::<F>(fs)?.rename(path(from)?, path(to)?, &|| job.cancelled()) }
+        unsafe {
+            fs_of::<F>(fs)?.rename_progress(path(from)?, path(to)?, &|| job.cancelled(), &|d, t| {
+                job.progress(d, t)
+            })
+        }
+        .map_err(Into::into)
+    })
+}
+
+unsafe extern "C" fn remove_tree<F: Fs>(fs: Handle, p: Str, job: *const Job) -> Status {
+    let job = JobRef(job);
+    guard::<F>(|| {
+        job.check()?;
+        // SAFETY: host contract.
+        let p = unsafe { path(p) }?;
+        if p.is_empty() {
+            return Err(Error::new(abi::INVALID, "remove_tree on the mount root"));
+        }
+        // SAFETY: host contract.
+        unsafe { fs_of::<F>(fs)? }
+            .remove_tree(p, &|| job.cancelled(), &|d, t| job.progress(d, t))
+            .ok_or_else(|| Error::new(abi::UNSUPPORTED, "no remove_tree"))?
             .map_err(Into::into)
     })
 }
@@ -754,7 +799,7 @@ unsafe extern "C" fn dir_size<F: Fs>(
         job.check()?;
         // SAFETY: host contract.
         let (f, b) = unsafe {
-            fs_of::<F>(fs)?.dir_size(path(p)?, &|| job.cancelled(), &|b| job.progress(b))
+            fs_of::<F>(fs)?.dir_size(path(p)?, &|| job.cancelled(), &|b| job.progress(b, 0))
         }
         .ok_or_else(|| Error::new(abi::UNSUPPORTED, "no dir size"))?
         .map_err(Into::into)?;
@@ -838,12 +883,13 @@ pub const fn commands<F: Fs>() -> abi::Commands {
     }
 }
 
-/// [`vtable`] + the optional `dir_size` / `properties` (for an `F` that implements them).
-/// Separate so the other plugins' vtables (and behaviour) stay exactly as they were.
+/// [`vtable`] + the optional `dir_size` / `properties` / `remove_tree` (for an `F` that
+/// implements them). Separate so the other plugins' vtables (and behaviour) stay as they were.
 pub const fn vtable_ext<F: Fs>() -> abi::Vfs {
     abi::Vfs {
         dir_size: Some(dir_size::<F>),
         properties: Some(properties::<F>),
+        remove_tree: Some(remove_tree::<F>),
         ..vtable::<F>()
     }
 }
@@ -874,6 +920,7 @@ pub const fn vtable<F: Fs>() -> abi::Vfs {
         dir_size: None,
         properties: None,
         copy: Some(copy::<F>),
+        remove_tree: None,
     }
 }
 
@@ -1109,6 +1156,36 @@ mod tests {
             f.insert(to.into(), d);
             Ok(())
         }
+        fn rename_progress(
+            &self,
+            from: &str,
+            to: &str,
+            c: &dyn Fn() -> bool,
+            progress: &dyn Fn(u64, u64),
+        ) -> Result<()> {
+            progress(7, 9);
+            self.rename(from, to, c)
+        }
+        fn remove_tree(
+            &self,
+            p: &str,
+            c: &dyn Fn() -> bool,
+            progress: &dyn Fn(u64, u64),
+        ) -> Option<Result<()>> {
+            if c() {
+                return Some(Err(Error::new(abi::CANCELLED, "cancelled")));
+            }
+            let pre = format!("{p}/");
+            let mut f = self.files();
+            let n = f.len();
+            f.retain(|k, _| !k.starts_with(&pre));
+            let gone = (n - f.len()) as u64;
+            progress(gone, gone);
+            Some(match gone {
+                0 => Err(Error::new(abi::NOT_FOUND, "nf")),
+                _ => Ok(()),
+            })
+        }
         fn public_url(&self, p: &str) -> Option<String> {
             match p {
                 "pub" => Some("x://pub".into()),
@@ -1274,9 +1351,16 @@ mod tests {
     #[test]
     fn optional_dir_size_and_properties() {
         assert!(
-            V.dir_size.is_none() && V.properties.is_none(),
+            V.dir_size.is_none() && V.properties.is_none() && V.remove_tree.is_none(),
             "plain vtable: none"
         );
+        let none = core::ptr::null();
+        let cancelled = Job {
+            size: size_of::<Job>() as u32,
+            cancel: (&raw const YES).cast(),
+            ctx: core::ptr::null_mut(),
+            progress: None,
+        };
         // SAFETY: test drives the vtable exactly like the host.
         unsafe {
             let mut fs: Handle = core::ptr::null_mut();
@@ -1319,6 +1403,30 @@ mod tests {
             };
             assert_eq!(ds(fs, s(""), &job, &mut files, &mut bytes), abi::OK);
             assert_eq!(got.load(core::sync::atomic::Ordering::Relaxed), 42);
+            // rename reports (done, total) through the same callback
+            assert_eq!(VX.rename.unwrap()(fs, s("a"), s("r"), &job), abi::OK);
+            assert_eq!(got.load(core::sync::atomic::Ordering::Relaxed), 7 + 9);
+            assert_eq!(VX.rename.unwrap()(fs, s("r"), s("a"), none), abi::OK);
+            // remove_tree: only under `d/` (a sibling `dx` stays), never the root
+            for k in ["d/x", "d/y", "dx"] {
+                let mut wr: Handle = core::ptr::null_mut();
+                assert_eq!(w(fs, s(k), 0, 1, none, &mut wr), abi::OK);
+                assert_eq!(VX.write_finish.unwrap()(wr), abi::OK);
+            }
+            let rt = VX.remove_tree.unwrap();
+            assert_eq!(rt(fs, s("d"), &cancelled), abi::CANCELLED);
+            assert_eq!(rt(fs, s("d"), &job), abi::OK);
+            assert_eq!(got.load(core::sync::atomic::Ordering::Relaxed), 2 + 2);
+            assert_eq!(rt(fs, s("d"), none), abi::NOT_FOUND);
+            assert_eq!(rt(fs, s(""), none), abi::INVALID, "never the mount root");
+            assert_eq!(rt(fs, s("a/../dx"), none), abi::INVALID);
+            let st = VX.stat.unwrap();
+            let mut e = Entry::default();
+            assert_eq!(st(fs, s("dx"), none, &mut e, size_of::<Entry>()), abi::OK);
+            assert_eq!(
+                st(fs, s("d/x"), none, &mut e, size_of::<Entry>()),
+                abi::NOT_FOUND
+            );
             let pr = VX.properties.unwrap();
             let mut out = Str::EMPTY;
             assert_eq!(pr(fs, s("a"), core::ptr::null(), &mut out), abi::OK);

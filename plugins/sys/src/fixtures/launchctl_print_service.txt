@@ -1,0 +1,26 @@
+gui/501/com.apple.Finder = {
+	active count = 1
+	path = /System/Library/LaunchAgents/com.apple.Finder.plist
+	type = LaunchAgent
+	state = running
+
+	program = /System/Library/CoreServices/Finder.app/Contents/MacOS/Finder
+	arguments = {
+		/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder
+	}
+
+	inherited environment = {
+		path = /should/not/match
+	}
+
+	default environment = {
+		PATH => /usr/bin:/bin:/usr/sbin:/sbin
+	}
+
+	domain = gui/501 [100005]
+	pid = 611
+	immediate reason = speculative
+	forks = 0
+	execs = 1
+	last exit code = (never exited)
+}

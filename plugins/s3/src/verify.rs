@@ -95,23 +95,53 @@ fn table(poly: u32) -> [u32; 256] {
     })
 }
 
-fn crc(t: &[u32; 256], mut crc: u32, data: &[u8]) -> u32 {
-    crc = !crc;
-    for &b in data {
-        crc = t[((crc ^ u32::from(b)) & 0xFF) as usize] ^ (crc >> 8);
+/// Slicing-by-8 tables: `t[k][i]` = the CRC of byte `i` followed by `k` zero bytes.
+type Tables = [[u32; 256]; 8];
+
+fn tables(poly: u32) -> Box<Tables> {
+    let mut t = Box::new([table(poly); 8]);
+    for k in 1..8 {
+        for i in 0..256 {
+            let p = t[k - 1][i];
+            t[k][i] = (p >> 8) ^ t[0][(p & 0xFF) as usize];
+        }
     }
-    !crc
+    t
+}
+
+/// CRC continued over `data`, 8 bytes a step (several times the byte-at-a-time speed: the
+/// whole-object check runs on the host's copy thread, so this bounds big downloads).
+fn crc(t: &Tables, crc: u32, data: &[u8]) -> u32 {
+    let mut c = !crc;
+    let (words, rest) = data.as_chunks::<8>();
+    for w in words {
+        let lo = u32::from_le_bytes([w[0], w[1], w[2], w[3]]) ^ c;
+        let hi = u32::from_le_bytes([w[4], w[5], w[6], w[7]]);
+        let at = |k: usize, v: u32, s: u32| t[k][((v >> s) & 0xFF) as usize];
+        c = at(7, lo, 0)
+            ^ at(6, lo, 8)
+            ^ at(5, lo, 16)
+            ^ at(4, lo, 24)
+            ^ at(3, hi, 0)
+            ^ at(2, hi, 8)
+            ^ at(1, hi, 16)
+            ^ at(0, hi, 24);
+    }
+    for &b in rest {
+        c = t[0][((c ^ u32::from(b)) & 0xFF) as usize] ^ (c >> 8);
+    }
+    !c
 }
 
 /// CRC-32C (Castagnoli), as GCS stores it.
-fn crc32c(c: u32, data: &[u8]) -> u32 {
-    static T: std::sync::LazyLock<[u32; 256]> = std::sync::LazyLock::new(|| table(0x82F6_3B78));
+pub(crate) fn crc32c(c: u32, data: &[u8]) -> u32 {
+    static T: std::sync::LazyLock<Box<Tables>> = std::sync::LazyLock::new(|| tables(0x82F6_3B78));
     crc(&T, c, data)
 }
 
 /// CRC-32 (IEEE, zlib), S3's `x-amz-checksum-crc32`.
 pub fn crc32(data: &[u8]) -> u32 {
-    static T: std::sync::LazyLock<[u32; 256]> = std::sync::LazyLock::new(|| table(0xEDB8_8320));
+    static T: std::sync::LazyLock<Box<Tables>> = std::sync::LazyLock::new(|| tables(0xEDB8_8320));
     crc(&T, 0, data)
 }
 
@@ -200,6 +230,46 @@ mod tests {
             h.append(*k, HeaderValue::from_str(v).unwrap());
         }
         h
+    }
+
+    /// The byte-at-a-time CRC the 8-byte steps must equal.
+    fn slow(poly: u32, crc: u32, data: &[u8]) -> u32 {
+        let t = table(poly);
+        !data.iter().fold(!crc, |c, &b| {
+            t[((c ^ u32::from(b)) & 0xFF) as usize] ^ (c >> 8)
+        })
+    }
+
+    #[test]
+    fn eight_bytes_a_step_equals_byte_at_a_time() {
+        let data: Vec<u8> = (0..4099u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+            .collect();
+        for (a, z) in [(0, 0), (0, 7), (3, 11), (1, 4099), (5, 4000), (0, 4099)] {
+            let d = &data[a..z];
+            assert_eq!(crc32c(0, d), slow(0x82F6_3B78, 0, d), "{a}..{z}");
+            assert_eq!(crc32c(9, d), slow(0x82F6_3B78, 9, d), "{a}..{z} continued");
+            assert_eq!(crc32(d), slow(0xEDB8_8320, 0, d), "{a}..{z}");
+        }
+    }
+
+    /// Not a gate: `cargo test -p commander_s3 --release bench_crc -- --ignored --nocapture`
+    #[test]
+    #[ignore = "timing"]
+    fn bench_crc() {
+        let data = vec![0x5au8; 256 << 20];
+        let t = std::time::Instant::now();
+        let a = slow(0x82F6_3B78, 0, &data);
+        let one = t.elapsed();
+        let t = std::time::Instant::now();
+        assert_eq!(crc32c(0, &data), a);
+        let eight = t.elapsed();
+        let mbs = |d: std::time::Duration| 256.0 / d.as_secs_f64();
+        println!(
+            "crc32c 256 MiB: byte a step {:.0} MiB/s, 8 bytes a step {:.0} MiB/s",
+            mbs(one),
+            mbs(eight)
+        );
     }
 
     #[test]

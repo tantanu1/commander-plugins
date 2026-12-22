@@ -127,7 +127,10 @@ typedef struct cmdr_entry {
 } cmdr_entry;
 
 /* Long-call context (may be NULL). `cancel` points at a byte the host sets to nonzero when the
- * user cancels: poll it between network round trips and return CMDR_CANCELLED. */
+ * user cancels: poll it between network round trips and return CMDR_CANCELLED. `progress`
+ * (Commander >= 0.0.73 sets it for rename and remove_tree; NULL elsewhere / older hosts): what
+ * `done` / `total` count is said by each fn (total 0 = not known yet); thread-safe, may be
+ * called from any thread of the plugin while the call runs, never after it returned. */
 typedef struct cmdr_job {
     uint32_t size;
     const volatile uint8_t* cancel; /* may be NULL */
@@ -269,7 +272,9 @@ typedef struct cmdr_vfs {
      * host then never moves files out of the plugin and refuses F8 on a folder. */
     int32_t (*remove_file)(void* fs, cmdr_str path, const cmdr_job* job);
     int32_t (*remove_dir)(void* fs, cmdr_str path, const cmdr_job* job); /* empty dirs only */
-    /* Rename/move within this fs (file or dir). CMDR_EXISTS if `to` exists: never replaces. */
+    /* Rename/move within this fs (file or dir). CMDR_EXISTS if `to` exists: never replaces.
+     * job->progress(bytes moved, bytes listed so far) if you like (a folder on s3 = every key
+     * under it: the queue shows it moving). */
     int32_t (*rename)(void* fs, cmdr_str from, cmdr_str to, const cmdr_job* job);
     /* append-only below this line */
     /* Optional (Commander >= 0.0.10; older hosts never call it, older plugins leave it out of
@@ -296,6 +301,15 @@ typedef struct cmdr_vfs {
      * Copy file `from` to `to` inside this fs (F5 / F6 within one mount). Never replaces:
      * CMDR_EXISTS if `to` exists. Worker thread, serial lock as usual; poll job->cancel. */
     int32_t (*copy)(void* fs, cmdr_str from, cmdr_str to, const cmdr_job* job);
+    /* Optional (Commander >= 0.0.73; NULL / CMDR_UNSUPPORTED = the host walks the dir and
+     * removes each item). F8 on dir `path`: remove it and everything under it in one call (s3:
+     * a streamed listing + DeleteObjects 1000 keys a request). Never removes anything outside
+     * `path` (a sibling "a/bc" survives "a/b"). Never called on "" (the mount root), a link
+     * or a plugin with `remove_is_action`. Worker thread, serial lock as usual; poll
+     * job->cancel (what was removed stays removed); job->progress(objects removed, objects
+     * listed so far). An already absent `path` = CMDR_NOT_FOUND (the host takes it as done).
+     * Errors: last_error says how many went and names the items that could not be removed. */
+    int32_t (*remove_tree)(void* fs, cmdr_str path, const cmdr_job* job);
 } cmdr_vfs;
 
 /* Plugin actions (Commander 0.0.55+; older hosts never call them): the host's right-click menu on

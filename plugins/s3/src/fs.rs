@@ -7,6 +7,8 @@
 #[cfg(test)]
 mod bench;
 mod mv;
+pub mod resume;
+mod rm;
 
 use crate::client::{Client, Error, Req, Result};
 use crate::config::{Aws, Flavor};
@@ -16,8 +18,9 @@ use crate::{download, verify};
 use commander_plugin_abi::{self as abi, glue::Cancel};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 
 /// Listing / stat item. `name` empty for stat.
 #[derive(Debug, Clone, PartialEq)]
@@ -194,6 +197,8 @@ pub struct S3 {
     probe: fn(&Store, &str) -> Result<()>,
     /// [`Client::tuning`].
     tuning: Option<Tuning>,
+    /// Remembered multipart uploads ([`resume`]; `None`: none, as in tests).
+    uploads: Option<PathBuf>,
 }
 
 /// Runs the AWS CLI credential export ([`crate::config::aws_cli`]; a fake in tests).
@@ -217,6 +222,7 @@ impl S3 {
         }
         Ok(Self {
             tuning: None,
+            uploads: resume::file(),
             ..Self::with(rest, Aws::load(flavor), crate::config::aws_cli)
         })
     }
@@ -230,6 +236,7 @@ impl S3 {
             cli,
             probe: |st, b| st.page(b, "", false, None, Some(1)).map(drop),
             tuning: Some(Tuning::default()),
+            uploads: None,
         }
     }
 
@@ -257,10 +264,13 @@ impl S3 {
         if let Some(s) = lock(&self.stores).get(p) {
             return s.clone();
         }
-        let st = self
-            .aws
-            .config(p, &self.cli)
-            .map(|cfg| Arc::new(Store::new(Client::new(cfg, self.tuning))));
+        let st = self.aws.config(p, &self.cli).map(|cfg| {
+            let st = Store::new(Client::new(cfg, self.tuning));
+            if let Some(u) = &self.uploads {
+                let _ = st.uploads.set(u.clone());
+            }
+            Arc::new(st)
+        });
         lock(&self.stores).entry(p.to_owned()).or_insert(st).clone()
     }
 
@@ -496,8 +506,14 @@ impl S3 {
         self.checked(&fb, fs.copy_file((&fb, &fk), (&tb, &tk), cancelled))
     }
 
-    /// Within one profile only.
-    pub fn rename(&self, from: &str, to: &str, cancelled: &dyn Fn() -> bool) -> Result<()> {
+    /// Within one profile only. `progress(bytes moved, bytes listed so far)`.
+    pub fn rename(
+        &self,
+        from: &str,
+        to: &str,
+        cancelled: &dyn Fn() -> bool,
+        progress: &dyn Fn(u64, u64),
+    ) -> Result<()> {
         let (fs, fb, fk) = self.key(from)?;
         let (ts, tb, tk) = self.key(to)?;
         if !Arc::ptr_eq(&fs, &ts) {
@@ -509,7 +525,24 @@ impl S3 {
                 },
             ));
         }
-        self.checked(&fb, fs.rename(&fb, &fk, &tb, &tk, cancelled))
+        self.checked(&fb, fs.rename(&fb, &fk, &tb, &tk, (cancelled, progress)))
+    }
+
+    /// F8 on a folder (B89): every key under `<key>/` ([`Store::remove_tree`]). A bucket and
+    /// the lists: UNSUPPORTED (the host walks it, as before).
+    pub fn remove_tree(
+        &self,
+        path: &str,
+        cancelled: &dyn Fn() -> bool,
+        progress: &dyn Fn(u64, u64),
+    ) -> Result<()> {
+        match self.at(path)? {
+            At::Obj(st, b, k) if !k.is_empty() => {
+                let r = st.remove_tree(&b, &format!("{k}/"), cancelled, progress);
+                self.checked(&b, r)
+            }
+            _ => Err(unsupported(path)),
+        }
     }
 }
 
@@ -519,6 +552,8 @@ pub struct Store {
     /// (bucket, dir key) seen to exist: a copy into a folder checks it once, not per file.
     /// Stale only after a delete elsewhere, and then a write just recreates the prefix.
     dirs: Mutex<HashSet<(String, String)>>,
+    /// The [`resume`] state file (unset: big uploads are not remembered).
+    pub(crate) uploads: OnceLock<PathBuf>,
 }
 
 impl Store {
@@ -526,7 +561,15 @@ impl Store {
         Self {
             c,
             dirs: Mutex::default(),
+            uploads: OnceLock::new(),
         }
+    }
+
+    /// AbortMultipartUpload `id` of `b/k` (best effort: its parts may already be gone).
+    fn abort(&self, b: &str, k: &str, id: &str) {
+        let _ = self
+            .c
+            .send(&Req::new("DELETE", Some(b), k).q("uploadId", id));
     }
 
     /// The tuning for a transfer starting now (Options > Plugins edits apply to the next one).
@@ -595,6 +638,46 @@ impl Store {
                 .unwrap_or(0),
             mtime: hdr("last-modified").and_then(crate::sign::parse_http_date),
         }))
+    }
+
+    /// HEAD: (size, ETag) of `b/k`, `None` = no such object.
+    /// A Complete that answered NoSuchUpload (`lost`): `Ok` only if the object there has
+    /// `size` bytes and the multipart ETag of exactly `parts`, else `lost` saying why.
+    fn proven(
+        &self,
+        (b, k): (&str, &str),
+        size: u64,
+        parts: &[xml::Part],
+        lost: &Error,
+    ) -> Result<()> {
+        let want = multipart_etag(parts);
+        let got = self.head_etag(b, k)?;
+        match (&want, &got) {
+            (Some(w), Some((n, g))) if *n == size && g.trim_matches('"') == w => Ok(()),
+            _ => {
+                let msg = format!(
+                    "{}; the object there (ETag {got:?}) is not proven to be this upload \
+                     ({want:?}): the source is kept",
+                    lost.msg
+                );
+                Err(Error {
+                    msg,
+                    ..lost.clone()
+                })
+            }
+        }
+    }
+
+    fn head_etag(&self, b: &str, k: &str) -> Result<Option<(u64, String)>> {
+        let resp = match self.c.send(&Req::new("HEAD", Some(b), k)) {
+            Err(e) if e.status == abi::NOT_FOUND => return Ok(None),
+            r => r?,
+        };
+        let hdr = |n: &str| resp.headers().get(n).and_then(|v| v.to_str().ok());
+        let size = hdr("content-length")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        Ok(Some((size, hdr("etag").unwrap_or_default().to_owned())))
     }
 
     /// HEAD Object as properties rows (`None` = no such object). User metadata last.
@@ -796,7 +879,12 @@ impl Store {
         let tune = self.tuning();
         let part = part_size(hint, tune.up_part);
         let parallel = tune.upload_parallel(part);
-        Ok(Writer::new(Arc::clone(self), (b, k), part, parallel))
+        Ok(Writer::new(
+            Arc::clone(self),
+            (b, k),
+            (hint, part),
+            parallel,
+        ))
     }
 
     fn mkdir(&self, b: &str, k: &str) -> Result<()> {
@@ -879,7 +967,7 @@ impl Store {
         fk: &str,
         tb: &str,
         tk: &str,
-        cancelled: &dyn Fn() -> bool,
+        (cancelled, progress): (&dyn Fn() -> bool, &dyn Fn(u64, u64)),
     ) -> Result<()> {
         lock(&self.dirs).clear(); // a moved dir is gone from its old path
         if self.kind(tb, tk)?.is_some() {
@@ -901,13 +989,15 @@ impl Store {
             ));
         };
         if !src.dir {
-            return self.move_obj((fb, fk, src.size), (tb, tk), cancelled);
+            self.move_obj((fb, fk, src.size), (tb, tk), cancelled)?;
+            progress(src.size, src.size);
+            return Ok(());
         }
         let pre = format!("{fk}/");
         if fb == tb && tk.starts_with(&pre) {
             return Err(invalid("s3: cannot move a folder into itself".into()));
         }
-        self.move_dir((fb, &pre), (tb, tk), cancelled)
+        self.move_dir((fb, &pre), (tb, tk), (cancelled, progress))
     }
 }
 
@@ -1050,6 +1140,26 @@ fn upload_part(
     Ok(xml::Part { etag, crc32 })
 }
 
+/// S3's ETag of a multipart object made of `parts`: MD5 of their binary MD5s + `-N`. `None`
+/// when a part's ETag is not a plain MD5 (then it cannot be checked).
+fn multipart_etag(parts: &[xml::Part]) -> Option<String> {
+    use md5::Digest;
+    let mut all = Vec::with_capacity(16 * parts.len());
+    for p in parts {
+        let hex = p.etag.trim_matches('"');
+        if hex.len() != 32 {
+            return None;
+        }
+        for i in (0..32).step_by(2) {
+            all.push(u8::from_str_radix(hex.get(i..i + 2)?, 16).ok()?);
+        }
+    }
+    let h: String = (md5::Md5::digest(&all).iter())
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Some(format!("{h}-{}", parts.len()))
+}
+
 type PartJob = std::thread::JoinHandle<Result<xml::Part>>;
 
 fn join(h: PartJob) -> Result<xml::Part> {
@@ -1081,10 +1191,25 @@ pub struct Writer {
     /// Set on failure / drop: parts in flight give up instead of retrying.
     stop: Arc<AtomicBool>,
     failed: Option<Error>,
+    /// The host's size hint (`u64::MAX` = unknown: never resumed).
+    size: u64,
+    /// A resumed upload's parts on the server: number -> (size, ETag); each is used at most
+    /// once, and only for the same bytes ([`Self::have`]).
+    listed: HashMap<usize, (u64, String)>,
+    /// The state file remembering this upload + this writer's lock on its id (any process):
+    /// unfinished, it is kept for a resume.
+    remembered: Option<(PathBuf, resume::Held)>,
+    /// Parts the server already had (not sent again).
+    pub(crate) skipped: usize,
 }
 
 impl Writer {
-    fn new(s3: Arc<Store>, (b, k): (&str, &str), part: u64, parallel: usize) -> Self {
+    fn new(
+        s3: Arc<Store>,
+        (b, k): (&str, &str),
+        (size, part): (u64, u64),
+        parallel: usize,
+    ) -> Self {
         Self {
             s3,
             bucket: b.to_owned(),
@@ -1098,7 +1223,107 @@ impl Writer {
             inflight: VecDeque::new(),
             stop: Arc::default(),
             failed: None,
+            size,
+            listed: HashMap::new(),
+            remembered: None,
+            skipped: 0,
         }
+    }
+
+    /// The state file, when this upload may be remembered: a known size over one part, not
+    /// a directory bucket (its parts carry CRC32s, not MD5 ETags).
+    fn resumable(&self) -> Option<PathBuf> {
+        let p = self.s3.uploads.get()?;
+        let big = self.size != u64::MAX && self.size > self.part as u64;
+        (big && !crate::sign::express(&self.bucket)).then(|| p.clone())
+    }
+
+    /// A remembered upload of this object, size and part size whose parts the server lists
+    /// (else it is aborted and forgotten); stale records of this connection are aborted.
+    fn resume(&mut self) -> Option<String> {
+        let p = self.resumable()?;
+        let who = self.s3.c.identity();
+        let (mine, stale) = resume::take(&p, &who, &self.bucket, &self.key, resume::now());
+        for (r, held) in stale {
+            self.s3.abort(&r.bucket, &r.key, &r.id);
+            resume::forget(&p, &r.id, held);
+        }
+        let (r, held) = mine?;
+        if (r.size, r.part) == (self.size, self.part as u64) {
+            match self.list_parts(&r.id) {
+                Ok(parts) => {
+                    self.listed = parts;
+                    self.remembered = Some((p, held));
+                    return Some(r.id);
+                }
+                // a passing failure: keep the record for a later try, upload anew now
+                Err(e) if e.status != abi::NOT_FOUND => return None,
+                Err(_) => {} // NoSuchUpload: gone (expired / a lifecycle rule)
+            }
+        }
+        self.s3.abort(&r.bucket, &r.key, &r.id); // given up: other bytes, or gone
+        resume::forget(&p, &r.id, held);
+        None
+    }
+
+    /// ListParts of upload `id` (paginated): number -> (size, ETag).
+    fn list_parts(&self, id: &str) -> Result<HashMap<usize, (u64, String)>> {
+        let mut out = HashMap::new();
+        let mut marker: Option<String> = None;
+        loop {
+            let mut r = Req::new("GET", Some(&self.bucket), &self.key).q("uploadId", id);
+            if let Some(m) = &marker {
+                r = r.q("part-number-marker", m.as_str());
+            }
+            let text = self.s3.c.send_text(&r)?;
+            let (parts, next) = xml::list_parts(&text).map_err(|m| Error::new(abi::IO, m))?;
+            out.extend(parts.into_iter().map(|(n, etag, size)| (n, (size, etag))));
+            match next {
+                Some(m) if marker.as_ref() != Some(&m) && out.len() < MAX_PARTS => marker = Some(m),
+                _ => return Ok(out),
+            }
+        }
+    }
+
+    /// CreateMultipartUpload; remembered when [`Self::resumable`].
+    fn start(&mut self) -> Result<String> {
+        let (b, k) = (Some(self.bucket.as_str()), self.key.as_str());
+        let mut start = Req::new("POST", b, k).q("uploads", "").no_retry();
+        if crate::sign::express(&self.bucket) {
+            // the parts carry CRC32s (no Content-MD5 on directory buckets)
+            start = start.h("x-amz-checksum-algorithm", "CRC32");
+        }
+        let text = self.s3.c.send_text(&start)?;
+        let id = xml::upload_id(&text).map_err(|m| Error::new(abi::IO, m))?;
+        if let Some(p) = self.resumable() {
+            let r = resume::Record {
+                who: self.s3.c.identity(),
+                bucket: self.bucket.clone(),
+                key: self.key.clone(),
+                size: self.size,
+                part: self.part as u64,
+                id: id.clone(),
+                at: resume::now(),
+            };
+            self.remembered = resume::remember(&p, &r).map(|held| (p, held));
+        }
+        Ok(id)
+    }
+
+    /// The server's ETag of part `n` when it holds exactly the bytes buffered now (size, and
+    /// ETag = their MD5: the part went up with Content-MD5, so the server checked them).
+    fn have(&mut self, n: usize) -> Option<String> {
+        use md5::Digest;
+        let (size, etag) = self.listed.remove(&n)?;
+        if size != self.buf.len() as u64 {
+            return None;
+        }
+        let md5: String = (md5::Md5::digest(&self.buf).iter())
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        etag.trim_matches('"')
+            .eq_ignore_ascii_case(&md5)
+            .then_some(etag)
     }
 
     /// The sticky error, if any.
@@ -1144,15 +1369,11 @@ impl Writer {
     }
 
     fn flush_part(&mut self) -> Result<()> {
-        let (b, k) = (Some(self.bucket.as_str()), self.key.as_str());
         if self.upload.is_none() {
-            let mut start = Req::new("POST", b, k).q("uploads", "").no_retry();
-            if crate::sign::express(&self.bucket) {
-                // the parts carry CRC32s (no Content-MD5 on directory buckets)
-                start = start.h("x-amz-checksum-algorithm", "CRC32");
-            }
-            let text = self.s3.c.send_text(&start)?;
-            let id = xml::upload_id(&text).map_err(|m| Error::new(abi::IO, m))?;
+            let id = match self.resume() {
+                Some(id) => id,
+                None => self.start()?,
+            };
             self.upload = Some((id, Vec::new()));
             // One part in flight always; more while the shared budget lasts (the part being
             // filled is outside it: `parallel_files` x part at most).
@@ -1160,10 +1381,23 @@ impl Writer {
             self.parallel = 1 + lease.n;
             self.lease = Some(lease);
         }
+        let done = self.upload.as_ref().map_or(0, |(_, etags)| etags.len());
+        let n = done + self.inflight.len() + 1;
+        if let Some(etag) = self.have(n) {
+            // in order: the parts in flight before it first
+            while !self.inflight.is_empty() {
+                self.join_oldest()?;
+            }
+            if let Some((_, etags)) = self.upload.as_mut() {
+                etags.push(xml::Part { etag, crc32: None });
+            }
+            self.buf.clear();
+            self.skipped += 1;
+            return Ok(());
+        }
         let Some((id, etags)) = self.upload.as_mut() else {
             return Err(Error::new(abi::INTERNAL, "no upload"));
         };
-        let n = etags.len() + self.inflight.len() + 1;
         if n > MAX_PARTS {
             return Err(Error::new(
                 abi::IO,
@@ -1218,11 +1452,20 @@ impl Writer {
                     .body(body.as_bytes()),
             );
             // A retried Complete whose first response was lost: the upload is already gone
-            // (NoSuchUpload); the HEAD below decides.
+            // (NoSuchUpload). Ours only if the object's ETag is the multipart ETag of exactly
+            // our parts (another writer may have completed this id): never from the size alone.
+            // IO, not NOT_FOUND: if it cannot be proven it is a failed upload, not a missing file.
             let lost = match r {
-                Err(e) if e.status == abi::NOT_FOUND => Some(e),
+                Err(e) if e.status == abi::NOT_FOUND => Some(Error {
+                    status: abi::IO,
+                    ..e
+                }),
                 r => r.map(|_| None)?,
             };
+            if let Some(e) = &lost {
+                let at = (self.bucket.as_str(), self.key.as_str());
+                self.s3.proven(at, self.total, etags, e)?;
+            }
             // Confirmed only when the object is there with every byte written: a host move
             // deletes its source after this.
             let size = self.s3.head(&self.bucket, &self.key)?.map(|o| o.size);
@@ -1236,7 +1479,10 @@ impl Writer {
                 }));
             }
         }
-        self.upload = None; // completed: nothing to abort
+        // completed: nothing to abort or resume
+        if let (Some((id, _)), Some((p, held))) = (self.upload.take(), self.remembered.take()) {
+            resume::forget(&p, &id, held);
+        }
         Ok(())
     }
 }
@@ -1249,9 +1495,10 @@ impl Drop for Writer {
         for h in self.inflight.drain(..) {
             let _ = h.join();
         }
-        if let Some((id, _)) = self.upload.take() {
-            let r = Req::new("DELETE", Some(&self.bucket), &self.key).q("uploadId", id);
-            let _ = self.s3.c.send(&r);
+        // remembered: its parts stay for the next upload of these bytes ([`resume`]); the
+        // lock on its id goes with `remembered`
+        if let (Some((id, _)), None) = (self.upload.take(), &self.remembered) {
+            self.s3.abort(&self.bucket, &self.key, &id);
         }
     }
 }
@@ -1617,8 +1864,16 @@ pub(super) mod tests {
             .map(|b| format!("{b:02x}"))
             .collect();
         let bad = "AAAAAAAAAAAAAAAAAAAAAA==";
+        // composite objects carry only crc32c: checked across the parallel ranges in order
+        let crc = crate::verify::crc32c(0, data.as_bytes()).to_be_bytes();
+        let crc = crate::sign::base64(&crc);
         let etag = |e: &str| format!("ETag: \"{e}\"\r\n");
         let cases = [
+            (
+                Flavor::Gcs,
+                format!("{}x-goog-hash: crc32c={crc}\r\n", etag("v")),
+                true,
+            ),
             (
                 Flavor::Gcs,
                 format!("{}x-goog-hash: md5={md5}\r\n", etag("v")),
@@ -1743,6 +1998,367 @@ pub(super) mod tests {
             "abort after the parts in flight: {lines:?}"
         );
         assert!(lock(&up.complete).is_empty());
+    }
+
+    /// Fake multipart server for upload resume: uploads by id, part ETags = MD5, ListParts
+    /// two parts a page, Complete assembles the listed parts, Abort drops the upload.
+    #[derive(Default)]
+    struct Mp {
+        /// Upload ids start with it (unique per test: the in-use set is per process).
+        tag: &'static str,
+        made: std::sync::atomic::AtomicUsize,
+        uploads: Mutex<HashMap<String, std::collections::BTreeMap<usize, Vec<u8>>>>,
+        obj: Mutex<Option<Vec<u8>>>,
+        /// Part numbers PUT (answered or not), in order.
+        puts: Mutex<Vec<usize>>,
+        aborted: Mutex<Vec<String>>,
+        /// This part number answers 500.
+        fail: Mutex<Option<usize>>,
+        /// Time a part PUT takes (bench).
+        delay: std::time::Duration,
+        /// Complete completes, then answers NoSuchUpload (its first response lost).
+        lose_complete: bool,
+        /// The object's ETag on HEAD (set by Complete; a test may replace it).
+        etag: Mutex<String>,
+    }
+
+    fn md5_hex(b: &[u8]) -> String {
+        use md5::Digest;
+        md5::Md5::digest(b)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    impl Mp {
+        fn answer(&self, m: &str, p: &str, body: Vec<u8>) -> (u16, String, String) {
+            let q = |k: &str| {
+                p.split(['?', '&'])
+                    .find_map(|kv| kv.strip_prefix(k)?.strip_prefix('='))
+                    .map(str::to_owned)
+            };
+            let gone = || {
+                let x = "<Error><Code>NoSuchUpload</Code><Message>m</Message></Error>";
+                (404, String::new(), x.to_owned())
+            };
+            let ok = |x: String| (200, String::new(), x);
+            let mut ups = lock(&self.uploads);
+            match (m, q("uploadId"), q("partNumber")) {
+                ("POST", None, _) => {
+                    let n = self.made.fetch_add(1, Relaxed);
+                    let id = format!("{}{n}", self.tag);
+                    ups.insert(id.clone(), Default::default());
+                    ok(format!("<R><UploadId>{id}</UploadId></R>"))
+                }
+                ("PUT", Some(id), Some(n)) => {
+                    let n: usize = n.parse().unwrap();
+                    lock(&self.puts).push(n);
+                    drop(ups);
+                    std::thread::sleep(self.delay);
+                    let mut ups = lock(&self.uploads);
+                    if *lock(&self.fail) == Some(n) {
+                        return (500, String::new(), String::new());
+                    }
+                    let Some(u) = ups.get_mut(&id) else {
+                        return gone();
+                    };
+                    let etag = md5_hex(&body);
+                    u.insert(n, body);
+                    (200, format!("ETag: \"{etag}\"\r\n"), String::new())
+                }
+                ("GET", Some(id), _) => {
+                    let Some(u) = ups.get(&id) else {
+                        return gone();
+                    };
+                    let after: usize = q("part-number-marker").map_or(0, |m| m.parse().unwrap());
+                    let page: Vec<_> = u.range(after + 1..).take(2).collect();
+                    let mut x = String::from("<ListPartsResult>");
+                    for (n, b) in &page {
+                        let (e, len) = (md5_hex(b), b.len());
+                        x += &format!(
+                            "<Part><PartNumber>{n}</PartNumber><ETag>&quot;{e}&quot;</ETag>\
+                             <Size>{len}</Size></Part>"
+                        );
+                    }
+                    if let Some((last, _)) =
+                        page.last().filter(|_| u.range(after + 1..).count() > 2)
+                    {
+                        x += &format!(
+                            "<IsTruncated>true</IsTruncated><NextPartNumberMarker>{last}</NextPartNumberMarker>"
+                        );
+                    }
+                    ok(x + "</ListPartsResult>")
+                }
+                ("POST", Some(id), _) => {
+                    let Some(u) = ups.remove(&id) else {
+                        return gone();
+                    };
+                    let text = String::from_utf8(body).unwrap();
+                    let doc = roxmltree::Document::parse(&text).unwrap();
+                    let mut obj = Vec::new();
+                    for part in doc.descendants().filter(|n| n.has_tag_name("Part")) {
+                        let num = |t: &str| {
+                            let c = part.children().find(|c| c.has_tag_name(t)).unwrap();
+                            c.text().unwrap().to_owned()
+                        };
+                        let n: usize = num("PartNumber").parse().unwrap();
+                        let b = &u[&n];
+                        assert_eq!(num("ETag").trim_matches('"'), md5_hex(b), "part {n}");
+                        obj.extend_from_slice(b);
+                    }
+                    *lock(&self.obj) = Some(obj);
+                    let md5s: Vec<_> = u.values().map(|b| md5_hex(b)).collect();
+                    let parts: Vec<_> = (md5s.iter())
+                        .map(|e| xml::Part {
+                            etag: format!("\"{e}\""),
+                            crc32: None,
+                        })
+                        .collect();
+                    let mut etag = lock(&self.etag);
+                    if !etag.ends_with("-other") {
+                        *etag = super::multipart_etag(&parts).unwrap();
+                    }
+                    if self.lose_complete {
+                        return gone();
+                    }
+                    ok("<CompleteMultipartUploadResult/>".into())
+                }
+                ("DELETE", Some(id), _) => {
+                    ups.remove(&id);
+                    lock(&self.aborted).push(id);
+                    (204, String::new(), String::new())
+                }
+                ("HEAD", ..) => match &*lock(&self.obj) {
+                    Some(o) => (
+                        200,
+                        format!(
+                            "Content-Length: {}\r\nETag: \"{}\"\r\n",
+                            o.len(),
+                            lock(&self.etag).trim_end_matches("-other")
+                        ),
+                        String::new(),
+                    ),
+                    None => (404, String::new(), String::new()),
+                },
+                ("GET", ..) => ok("<ListBucketResult/>".into()),
+                _ => (400, String::new(), String::new()),
+            }
+        }
+
+        fn puts(&self) -> Vec<usize> {
+            std::mem::take(&mut *lock(&self.puts))
+        }
+    }
+
+    /// A store on `mp` remembering uploads in `<temp>/<name>.tsv` (removed first); 1 MiB
+    /// parts, `parallel` at once.
+    fn mp_store(mp: &Arc<Mp>, name: &str, parallel: usize) -> (Arc<Store>, PathBuf) {
+        let file = std::env::temp_dir().join(format!("cmdr-s3-{name}-{}.tsv", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let mp = Arc::clone(mp);
+        let t = Tuning {
+            up_part: MIB,
+            up_parallel: parallel,
+            retries: 0,
+            ..Tuning::default()
+        };
+        let st = serve(move |m, p, body| mp.answer(m, p, body), t);
+        st.uploads.set(file.clone()).unwrap();
+        (st, file)
+    }
+
+    fn records(file: &std::path::Path) -> usize {
+        std::fs::read_to_string(file).map_or(0, |t| t.lines().count())
+    }
+
+    /// Task: a failed (or cancelled) multipart upload resumes - the parts the server has with
+    /// the same bytes are not sent again; the object is byte-identical.
+    #[test]
+    fn a_failed_upload_resumes_from_the_parts_on_the_server() {
+        let data = up_data(5 * MIB as usize + 123); // 6 parts
+        for parallel in [1, 3] {
+            let mp = Arc::new(Mp {
+                tag: if parallel == 1 { "ra" } else { "rb" },
+                ..Mp::default()
+            });
+            let (st, file) = mp_store(&mp, &format!("resume{parallel}"), parallel);
+            *lock(&mp.fail) = Some(4);
+            assert!(upload(&st, &data).is_err());
+            assert!(lock(&mp.aborted).is_empty(), "kept for a resume");
+            assert_eq!(records(&file), 1);
+            let sent = mp.puts();
+            *lock(&mp.fail) = None;
+            upload(&st, &data).unwrap();
+            assert_eq!(lock(&mp.obj).as_deref(), Some(&data[..]));
+            let again = mp.puts();
+            assert!(
+                again.contains(&4) && !again.contains(&1),
+                "{sent:?} then {again:?}"
+            );
+            assert_eq!(
+                again.len() + sent.iter().filter(|&&n| n != 4).count(),
+                6,
+                "{again:?}"
+            );
+            assert_eq!(records(&file), 0, "completed: forgotten");
+            assert!(lock(&mp.aborted).is_empty());
+            let _ = std::fs::remove_file(&file);
+        }
+    }
+
+    /// Another writer (any process) holds a remembered upload: it is never shared or aborted;
+    /// this upload starts its own.
+    #[test]
+    fn a_held_upload_id_is_never_shared() {
+        let data = up_data(2 * MIB as usize + 5);
+        let mp = Arc::new(Mp {
+            tag: "rh",
+            ..Mp::default()
+        });
+        let (st, file) = mp_store(&mp, "resume-held", 1);
+        *lock(&mp.fail) = Some(2);
+        assert!(upload(&st, &data).is_err());
+        *lock(&mp.fail) = None;
+        mp.puts();
+        // the lock of another process (another handle: the OS does not tell them apart)
+        let other = resume::hold(&file, "rh0").unwrap();
+        upload(&st, &data).unwrap();
+        assert_eq!(mp.puts(), [1, 2, 3], "all sent, under a new id");
+        assert!(lock(&mp.uploads).contains_key("rh0"), "not completed by us");
+        assert!(lock(&mp.aborted).is_empty(), "not aborted under its writer");
+        assert_eq!(records(&file), 1, "its record stays");
+        drop(other);
+        let _ = std::fs::remove_file(&file);
+    }
+
+    /// Complete answered NoSuchUpload (its first response lost, or another writer completed
+    /// the id): success only if the object's ETag is exactly our parts' multipart ETag.
+    #[test]
+    fn a_lost_complete_is_checked_by_the_multipart_etag() {
+        let data = up_data(2 * MIB as usize + 5);
+        let mp = Arc::new(Mp {
+            tag: "rl",
+            lose_complete: true,
+            ..Mp::default()
+        });
+        let (st, file) = mp_store(&mp, "resume-lost", 1);
+        upload(&st, &data).unwrap();
+        assert_eq!(lock(&mp.obj).as_deref(), Some(&data[..]));
+        assert_eq!(records(&file), 0);
+        // same size, another writer's parts there: an error, the source is kept
+        *lock(&mp.etag) = "0123456789abcdef0123456789abcdef-3-other".into();
+        let e = upload(&st, &data).unwrap_err();
+        assert!(e.msg.contains("not proven"), "{}", e.msg);
+        assert_eq!(e.status, abi::IO, "a failure, not a missing file");
+        let _ = std::fs::remove_file(&file);
+    }
+
+    /// Changed bytes are sent again; another size gives the old upload up (aborted); an upload
+    /// the server forgot starts over; a cancel (drop) keeps it.
+    #[test]
+    fn resume_sends_changed_parts_and_gives_up_on_other_bytes() {
+        let mp = Arc::new(Mp {
+            tag: "rc",
+            ..Mp::default()
+        });
+        let (st, file) = mp_store(&mp, "resume-changed", 1);
+        let a = up_data(5 * MIB as usize + 7);
+        *lock(&mp.fail) = Some(3);
+        assert!(upload(&st, &a).is_err());
+        *lock(&mp.fail) = None;
+        let mut b = a.clone();
+        b[MIB as usize + 5] ^= 0xff; // part 2
+        mp.puts();
+        upload(&st, &b).unwrap();
+        assert_eq!(mp.puts(), [2, 3, 4, 5, 6], "part 1 kept, part 2 changed");
+        assert_eq!(lock(&mp.obj).as_deref(), Some(&b[..]));
+
+        // another size: the remembered upload is aborted, a new one sends every part
+        *lock(&mp.obj) = None;
+        *lock(&mp.fail) = Some(3);
+        assert!(upload(&st, &a).is_err());
+        let old = format!("rc{}", mp.made.load(Relaxed) - 1);
+        *lock(&mp.fail) = None;
+        mp.puts();
+        let c = up_data(4 * MIB as usize + 1);
+        upload(&st, &c).unwrap();
+        assert_eq!(*lock(&mp.aborted), [old]);
+        assert_eq!(mp.puts(), [1, 2, 3, 4, 5]);
+        assert_eq!(lock(&mp.obj).as_deref(), Some(&c[..]));
+
+        // cancelled (dropped unfinished): kept; the server lost it meanwhile: starts over
+        *lock(&mp.obj) = None;
+        let mut w = st.writer("b", "k", true, a.len() as u64).unwrap();
+        w.write(&a[..3 * MIB as usize]).unwrap();
+        drop(w);
+        assert_eq!(records(&file), 1);
+        lock(&mp.uploads).clear(); // e.g. a lifecycle rule aborted it
+        mp.puts();
+        upload(&st, &a).unwrap();
+        assert_eq!(mp.puts(), [1, 2, 3, 4, 5, 6]);
+        assert_eq!(lock(&mp.obj).as_deref(), Some(&a[..]));
+        assert_eq!(records(&file), 0);
+        let _ = std::fs::remove_file(&file);
+    }
+
+    /// Remembered uploads older than a week are aborted at the next upload on the connection;
+    /// small or unknown-size uploads are never remembered.
+    #[test]
+    fn stale_uploads_are_aborted_and_small_ones_never_remembered() {
+        let mp = Arc::new(Mp {
+            tag: "rd",
+            ..Mp::default()
+        });
+        let (st, file) = mp_store(&mp, "resume-stale", 1);
+        let old = resume::Record {
+            who: st.c.identity(),
+            bucket: "b".into(),
+            key: "old".into(),
+            size: 9,
+            part: MIB,
+            id: "rd-old".into(),
+            at: resume::now() - resume::TTL - 60,
+        };
+        drop(resume::remember(&file, &old).unwrap()); // its writer is gone
+        upload(&st, &up_data(2 * MIB as usize + 1)).unwrap();
+        assert_eq!(*lock(&mp.aborted), ["rd-old"]);
+        assert_eq!(records(&file), 0);
+        // unknown size / one part: never remembered (a failure aborts, as before)
+        let w = |hint| st.writer("b", "k", true, hint).unwrap().resumable();
+        assert_eq!(w(u64::MAX), None);
+        assert_eq!(w(MIB), None);
+        assert_eq!(w(MIB + 1), Some(file.clone()));
+        let _ = std::fs::remove_file(&file);
+    }
+
+    /// Bench (not a gate): a 64-part upload that failed at part 60, resumed, 20 ms a part.
+    /// `cargo test -p commander_s3 --release bench_resume -- --ignored --nocapture`
+    #[test]
+    #[ignore = "timing"]
+    fn bench_resume() {
+        let mp = Arc::new(Mp {
+            tag: "bench",
+            delay: std::time::Duration::from_millis(20),
+            ..Mp::default()
+        });
+        let (st, file) = mp_store(&mp, "resume-bench", 1);
+        let data = up_data(64 * MIB as usize);
+        *lock(&mp.fail) = Some(60);
+        let t = std::time::Instant::now();
+        assert!(upload(&st, &data).is_err());
+        let failed = t.elapsed();
+        mp.puts();
+        *lock(&mp.fail) = None;
+        let t = std::time::Instant::now();
+        upload(&st, &data).unwrap();
+        let resumed = t.elapsed();
+        assert_eq!(lock(&mp.obj).as_deref(), Some(&data[..]));
+        println!(
+            "64 MiB in 1 MiB parts, 20 ms a part: failed at part 60 after {failed:?}; resumed in \
+             {resumed:?} ({} parts sent, 59 kept after an MD5 check)",
+            mp.puts().len()
+        );
+        let _ = std::fs::remove_file(&file);
     }
 
     #[test]
@@ -1966,7 +2582,7 @@ pub(super) mod tests {
         drop(w);
         assert_eq!(fs.stat(&p("d/aborted")).unwrap_err().status, abi::NOT_FOUND);
         // Rename dir, non-empty refusal, deletes.
-        fs.rename(&p("d"), &p("e"), &never).unwrap();
+        fs.rename(&p("d"), &p("e"), &never, &|_, _| {}).unwrap();
         assert_eq!(fs.stat(&p("d")).unwrap_err().status, abi::NOT_FOUND);
         let mut s = String::new();
         fs.reader(&p("e/sub/a+b c.txt"), 0, None)
@@ -2109,7 +2725,9 @@ pub(super) mod tests {
         ));
         assert_eq!(fs.stat("none").unwrap_err().status, abi::AUTH);
         let never = || false;
-        let e = fs.rename("default/b/x", "dev/b/y", &never).unwrap_err();
+        let e = fs
+            .rename("default/b/x", "dev/b/y", &never, &|_, _| {})
+            .unwrap_err();
         assert!(
             e.status == abi::UNSUPPORTED && e.msg.contains("profiles"),
             "{}",
@@ -2126,7 +2744,10 @@ pub(super) mod tests {
             assert!(new(fs.writer(p, true, 0).err().unwrap()), "{p}");
             assert!(new(fs.dir_size(p, &never, &|_| ()).unwrap_err()), "{p}");
             assert!(new(fs.properties(p, &never).unwrap_err()), "{p}");
-            assert!(new(fs.rename(p, "dev/b/k", &never).unwrap_err()), "{p}");
+            assert!(
+                new(fs.rename(p, "dev/b/k", &never, &|_, _| {}).unwrap_err()),
+                "{p}"
+            );
             assert_eq!(fs.public_url(p), None);
         }
         assert!(new(s3(NEW_CONNECTION, CREDS, CONF).at("").err().unwrap()));
@@ -2214,7 +2835,9 @@ pub(super) mod tests {
         });
         let conf = format!("[profile dev]\nendpoint_url = {url}\n");
         let fs = s3("", CREDS, &conf);
-        let e = fs.rename("dev/b/x", "dev/b/y", &|| false).unwrap_err();
+        let e = fs
+            .rename("dev/b/x", "dev/b/y", &|| false, &|_, _| {})
+            .unwrap_err();
         assert_eq!(e.status, abi::NOT_FOUND, "{}", e.msg);
         assert!(e.msg.contains("b/x: not found"), "{}", e.msg);
         let fs = Arc::new(fs);
@@ -2225,6 +2848,18 @@ pub(super) mod tests {
             "a bucket is stat'ed by a list, not HEAD"
         );
         assert!(fs.list("dev").is_ok(), "ListBuckets (no <Buckets>: empty)");
+        // F8 on a folder reaches the bucket (empty listing: gone already); a bucket and the
+        // lists stay the host's walk
+        let never = || false;
+        let e = fs.remove_tree("dev/b/x", &never, &|_, _| {}).unwrap_err();
+        assert_eq!(e.status, abi::NOT_FOUND, "{}", e.msg);
+        for p in ["dev/b", "dev", ""] {
+            let e = fs.remove_tree(p, &never, &|_, _| {}).unwrap_err();
+            assert_eq!(e.status, abi::UNSUPPORTED, "{p}");
+        }
+        let e =
+            <S3 as commander_plugin_abi::glue::Fs>::remove_tree(&fs, "dev/b", &never, &|_, _| {});
+        assert_eq!(e.map(|r| r.unwrap_err().status), Some(abi::UNSUPPORTED));
     }
 
     /// The owner's Mac: a Google account, `gcloud config get-value project` = "(unset)". No
@@ -2433,10 +3068,12 @@ pub(super) mod tests {
             abi::NOT_FOUND
         );
         assert_eq!(
-            fs.rename("dev/b/f", "dev/b/f", &never).unwrap_err().status,
+            fs.rename("dev/b/f", "dev/b/f", &never, &|_, _| {})
+                .unwrap_err()
+                .status,
             abi::EXISTS
         );
-        fs.rename("dev/b/f", "dev/b/g", &never).unwrap();
+        fs.rename("dev/b/f", "dev/b/g", &never, &|_, _| {}).unwrap();
     }
 
     /// Bucket `b` of a fake ListObjectsV2 (no delimiter support needed: sizing never sends

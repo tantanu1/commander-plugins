@@ -1,4 +1,4 @@
-//! Unix: no TPM in v1 (Linux TPM2 / macOS Secure Enclave are v2).
+//! Unix other than macOS: no device binding (Linux TPM2 is v2).
 use super::unsupported;
 use std::io;
 use zeroize::Zeroizing;

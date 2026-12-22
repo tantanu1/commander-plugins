@@ -139,10 +139,10 @@ fn bind_device(bind: bool) -> Result<Option<(Device, DeviceSecret)>, Error> {
     Ok(Some((Device { key_name, wrapped }, secret)))
 }
 
-/// The pass slot's device secret; any TPM failure is the generic [`Error::WrongKey`].
+/// The pass slot's device secret; any TPM / Keychain failure is [`Error::DeviceKey`].
 fn unseal(device: Option<&Device>) -> Result<Option<DeviceSecret>, Error> {
     device
-        .map(|d| platform::tpm_unseal(&d.key_name, &d.wrapped).map_err(|_| Error::WrongKey))
+        .map(|d| platform::tpm_unseal(&d.key_name, &d.wrapped).map_err(Error::DeviceKey))
         .transpose()
 }
 
@@ -618,8 +618,8 @@ impl UnlockedVault {
         })
     }
 
-    /// Unlock folder `dir` with the passphrase (and this PC's TPM if device-bound).
-    /// Wrong passphrase or TPM: [`Error::WrongKey`] (no hint which).
+    /// Unlock folder `dir` with the passphrase (and the TPM / Keychain key if bound).
+    /// Wrong passphrase: [`Error::WrongKey`]; unreadable device key: [`Error::DeviceKey`].
     pub fn unlock(dir: &Path, pass: &str) -> Result<Self, Error> {
         let lock = take_lock_existing(dir)?;
         let bytes = fs::read(dir.join(HDR))?;
@@ -764,7 +764,7 @@ impl UnlockedVault {
         &self.dir
     }
 
-    /// Bound to this PC's TPM.
+    /// Bound to this device (TPM / Keychain).
     pub fn device_bound(&self) -> bool {
         self.header.device.is_some()
     }

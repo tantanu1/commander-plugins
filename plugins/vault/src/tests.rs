@@ -197,11 +197,14 @@ fn wrong_passphrase_is_one_generic_error() {
     drop(v);
     let e = UnlockedVault::unlock(&dir, "nope").unwrap_err();
     assert!(matches!(e, Error::WrongKey));
-    assert_eq!(e.to_string(), "wrong passphrase or not this PC");
+    assert_eq!(
+        e.to_string(),
+        format!("wrong passphrase or not {}", platform::DEVICE)
+    );
 }
 
 #[test]
-fn a_failing_tpm_is_the_same_generic_error() {
+fn an_unreadable_device_key_says_use_the_recovery_key() {
     let tmp = tempfile::tempdir().unwrap();
     let (dir, v, _) = new_vault(tmp.path());
     let bytes = fs::read(dir.join(HDR)).unwrap();
@@ -213,12 +216,15 @@ fn a_failing_tpm_is_the_same_generic_error() {
     fs::write(dir.join(HDR), h.to_bytes(v.mk())).unwrap();
     assert!(!format!("{h:?}").contains("Commander-Vault-test"));
     drop(v);
-    if !platform::tpm_available() {
-        assert!(matches!(
-            UnlockedVault::unlock(&dir, PASS),
-            Err(Error::WrongKey)
-        ));
-    }
+    // Fails before the passphrase is tried (no TPM / no such key / not the Keychain marker).
+    let e = UnlockedVault::unlock(&dir, "any passphrase").unwrap_err();
+    assert!(matches!(e, Error::DeviceKey(_)), "{e:?}");
+    assert!(e.to_string().contains("Unlock with recovery key"));
+    assert_eq!(
+        glue::Error::from(e).status,
+        abi::DENIED,
+        "never a re-prompt"
+    );
 }
 
 #[test]

@@ -295,6 +295,13 @@ pub struct Client {
 }
 
 impl Client {
+    /// Which server and account this is (no secrets): `scheme profile endpoint`, the owner
+    /// of a remembered upload ([`crate::fs`] resume).
+    pub fn identity(&self) -> String {
+        let at = self.cfg.endpoint.as_deref().unwrap_or("aws");
+        format!("{} {} {at}", self.cfg.flavor.scheme(), self.cfg.profile)
+    }
+
     pub fn new(cfg: Config, tuning: Option<Tuning>) -> Self {
         // timeouts: per request (`run`), from the settings of that moment
         let agent = ureq::Agent::config_builder()

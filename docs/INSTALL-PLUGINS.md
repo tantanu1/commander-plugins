@@ -335,7 +335,10 @@ works like a folder; details in each plugin's `README.md`.
 
 ## Video preview (libVLC)
 
-Windows only (x64, arm64), Commander 0.0.49+. F3 (Lister) or Ctrl+Q (quick view) on a video or
+macOS (Commander 0.0.73+): F3 / Ctrl+Q play MP4, MOV, M4V, 3GP, MP3, M4A, WAV and FLAC with the
+system player and its controls; nothing to install. Other formats show in Commander's own viewer.
+
+Windows (x64, arm64), Commander 0.0.49+: F3 (Lister) or Ctrl+Q (quick view) on a video or
 audio file plays it in place: play/pause (Space), seek (Left / Right, 5 s), volume (Up / Down),
 mute (M). The zip holds libVLC 3.0.24 from VideoLAN in `videopreview/libvlc/` (LGPL-2.1+, separate DLLs;
 NOTICE.txt lists the libraries; their source is attached to the same release as

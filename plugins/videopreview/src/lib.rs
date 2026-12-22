@@ -2,8 +2,11 @@
 //! audio files in Commander's Lister (F3) and quick view (Ctrl+Q) through libVLC 3.x, loaded
 //! at run time: the copy bundled in `<plugin dir>\libvlc`, else the `vlc_dir` setting, else
 //! an installed VLC media player. No libVLC = `ListLoad` returns NULL (the host shows its own
-//! viewer). Windows only (an empty library elsewhere).
+//! viewer). macOS: the system player instead ([`mac`], no libVLC). Linux: an empty library.
 pub mod logic;
+
+#[cfg(target_os = "macos")]
+mod mac;
 
 #[cfg(windows)]
 mod libvlc;
@@ -11,11 +14,15 @@ mod libvlc;
 mod ui;
 
 /// `videopreview.toml` now (missing / unreadable = defaults).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn settings() -> logic::Settings {
-    logic::settings_file(|k| std::env::var(k).ok())
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .map_or_else(logic::Settings::default, |t| logic::Settings::parse(&t))
+    logic::settings_file(
+        std::env::consts::OS,
+        |k| std::env::var(k).ok(),
+        |p| p.is_dir(),
+    )
+    .and_then(|p| std::fs::read_to_string(p).ok())
+    .map_or_else(logic::Settings::default, |t| logic::Settings::parse(&t))
 }
 
 // Every export's contract is listplug.h: valid NUL-terminated strings, the host's UI thread.
@@ -103,16 +110,8 @@ mod exports {
 
     #[unsafe(no_mangle)]
     pub unsafe extern "system" fn ListGetDetectString(s: *mut u8, max: i32) {
-        if s.is_null() || max <= 0 {
-            return;
-        }
-        let d = logic::detect_string();
-        let n = d.len().min((max - 1) as usize);
-        // SAFETY: host buffer of `max` bytes: `n` bytes + NUL.
-        unsafe {
-            std::ptr::copy_nonoverlapping(d.as_ptr(), s, n);
-            *s.add(n) = 0;
-        }
+        // SAFETY: the host's buffer of `max` bytes.
+        unsafe { logic::write_detect(&logic::detect_string("windows"), s, max) };
     }
 
     #[repr(C)]

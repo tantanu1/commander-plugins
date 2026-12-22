@@ -111,7 +111,26 @@ impl glue::Fs for S3 {
     }
 
     fn rename(&self, from: &str, to: &str, cancelled: &dyn Fn() -> bool) -> Result<()> {
-        S3::rename(self, from, to, cancelled)
+        S3::rename(self, from, to, cancelled, &|_, _| {})
+    }
+
+    fn rename_progress(
+        &self,
+        from: &str,
+        to: &str,
+        cancelled: &dyn Fn() -> bool,
+        progress: &dyn Fn(u64, u64),
+    ) -> Result<()> {
+        S3::rename(self, from, to, cancelled, progress)
+    }
+
+    fn remove_tree(
+        &self,
+        path: &str,
+        cancelled: &dyn Fn() -> bool,
+        progress: &dyn Fn(u64, u64),
+    ) -> Option<Result<()>> {
+        Some(S3::remove_tree(self, path, cancelled, progress))
     }
 
     fn copy(&self, from: &str, to: &str, cancelled: &dyn Fn() -> bool) -> Option<Result<()>> {

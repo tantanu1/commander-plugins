@@ -380,6 +380,8 @@ pub type PropertiesFn =
     unsafe extern "C" fn(fs: Handle, path: Str, job: *const Job, out: *mut Str) -> Status;
 /// Optional, appended (secure UI hosts): same-mount file copy, never replaces (`EXISTS`).
 pub type CopyFn = RenameFn;
+/// Optional, appended (Commander >= 0.0.73): F8 on a dir in one call (see the header).
+pub type RemoveTreeFn = PathFn;
 
 /// VFS vtable. `None` = unsupported. Append-only.
 #[repr(C)]
@@ -408,6 +410,7 @@ pub struct Vfs {
     pub dir_size: Option<DirSizeFn>,
     pub properties: Option<PropertiesFn>,
     pub copy: Option<CopyFn>,
+    pub remove_tree: Option<RemoveTreeFn>,
 }
 
 /// `cmdr_commands.list`: action lines for `path` (see the header).
@@ -550,7 +553,8 @@ const _: () = {
     assert!(offset_of!(Vfs, dir_size) == 20 * P);
     assert!(offset_of!(Vfs, properties) == 21 * P);
     assert!(offset_of!(Vfs, copy) == 22 * P);
-    assert!(size_of::<Vfs>() == 23 * P);
+    assert!(offset_of!(Vfs, remove_tree) == 23 * P);
+    assert!(size_of::<Vfs>() == 24 * P);
     assert!(offset_of!(Events, on_event) == P);
     assert!(size_of::<Events>() == 2 * P);
     assert!(offset_of!(Viewer, render) == 5 * P);

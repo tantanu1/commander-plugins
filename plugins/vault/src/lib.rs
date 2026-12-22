@@ -100,11 +100,19 @@ pub(crate) fn log(level: i32, msg: &str) {
     }
 }
 
-/// What went wrong. Wrong passphrase and wrong PC are one variant on purpose (no oracle).
+/// What went wrong. Wrong passphrase and a missing device key are one variant on purpose
+/// (no oracle); a device factor that can't be read at all is [`Error::DeviceKey`] (it fails
+/// before the passphrase is tried, so it says nothing about the passphrase).
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("wrong passphrase or not this PC")]
+    #[error("wrong passphrase or not {}", platform::DEVICE)]
     WrongKey,
+    /// The device factor (TPM key / Keychain item) can't be read: retyping won't help.
+    #[error(
+        "can't read the binding to {dev} ({0}); use \"Unlock with recovery key\"",
+        dev = platform::DEVICE
+    )]
+    DeviceKey(io::Error),
     #[error("vault data is damaged or was tampered with")]
     Corrupt,
     #[error("not a vault")]
@@ -149,7 +157,7 @@ impl From<Error> for io::Error {
         use io::ErrorKind as K;
         let kind = match &e {
             Error::Io(io) => return io::Error::new(io.kind(), e),
-            Error::WrongKey | Error::Locked(_) => K::PermissionDenied,
+            Error::WrongKey | Error::Locked(_) | Error::DeviceKey(_) => K::PermissionDenied,
             Error::Corrupt | Error::NotAVault | Error::Version => K::InvalidData,
             Error::NotFound => K::NotFound,
             Error::Exists => K::AlreadyExists,
@@ -187,7 +195,8 @@ impl From<Error> for glue::Error {
         let st = match &e {
             Error::Locked(name) => return need_passphrase(name, false),
             Error::WrongKey => abi::AUTH,
-            Error::InUse => abi::DENIED,
+            // Not AUTH: the host must show it, not ask for the passphrase again.
+            Error::InUse | Error::DeviceKey(_) => abi::DENIED,
             Error::TooLarge { .. } | Error::BadName | Error::NotADir | Error::IsADir => {
                 abi::INVALID
             }

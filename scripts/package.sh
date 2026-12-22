@@ -63,7 +63,7 @@ stage() {
     */*) echo "$m: unsupported library path $lib" >&2; return 1 ;;
     *) cp "$libs/$lib" "$2/$id/" ;;
   esac
-  if [ "$id" = videopreview ]; then
+  if [ "$id" = videopreview ] && [ "$os" = windows ]; then
     # Bundled libVLC (LGPL-2.1+, separate replaceable DLLs) from scripts/fetch-libvlc.sh,
     # with its license text, notice (source offer) and per-module license table.
     [ -f "${LIBVLC_DIR:-}/libvlc/libvlc.dll" ] || { echo "videopreview: set LIBVLC_DIR (scripts/fetch-libvlc.sh)" >&2; return 1; }

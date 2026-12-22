@@ -438,7 +438,8 @@ fn bench_big_file() {
     assert_eq!(sim.objs.lock().unwrap().get("up"), Some(&size));
     sim.reqs.store(0, Relaxed);
     let t = Instant::now();
-    st.rename("b", "big", "b", "big2", &|| false).unwrap();
+    st.rename("b", "big", "b", "big2", (&|| false, &|_, _| {}))
+        .unwrap();
     report(
         &format!("move (server-side copy) {} GiB", size >> 30),
         &sim,
@@ -461,7 +462,10 @@ fn bench_move_many_keys() {
     let st = start(&sim, Flavor::S3, Tuning::default());
     let t = Instant::now();
     *sim.t0.lock().unwrap() = Some(t);
-    let ((), peak) = peak_of(|| st.rename("b", "m", "b", "n", &|| false).unwrap());
+    let ((), peak) = peak_of(|| {
+        st.rename("b", "m", "b", "n", (&|| false, &|_, _| {}))
+            .unwrap()
+    });
     report(&format!("move {n} keys"), &sim, t, n);
     println!(
         "  first copy after {:?}, peak heap {:.1} MiB, DeleteObjects {}",

@@ -63,6 +63,8 @@ pub struct Google {
     /// A project found once (a miss is looked for again next time).
     found_project: Mutex<Option<String>>,
     gcloud: Box<Gcloud>,
+    /// Where gcloud is, for the sign-in the host runs.
+    locate: fn() -> Option<PathBuf>,
     /// The ADC file (`None`: no home / config dir).
     adc: Option<PathBuf>,
     token_url: String,
@@ -109,6 +111,7 @@ impl Google {
             project,
             found_project: Mutex::default(),
             gcloud: Box::new(run_gcloud),
+            locate: || locate_gcloud().map(|(p, _)| p),
             adc: adc_file(&|k| std::env::var_os(k).filter(|v| !v.is_empty())),
             token_url: TOKEN_URL.to_owned(),
             cache: Mutex::default(),
@@ -124,6 +127,7 @@ impl Google {
     ) -> Self {
         Self {
             gcloud: Box::new(gcloud),
+            locate: || Some("/sdk/gcloud".into()),
             adc,
             token_url: token_url.to_owned(),
             ..Self::new("g", None, None).unwrap()
@@ -144,12 +148,19 @@ impl Google {
     }
 
     /// An access token valid for 5 more minutes (cached; one fetch at a time). A failure is
-    /// returned again for [`FAILED_FOR`] without running gcloud.
+    /// returned again for [`FAILED_FOR`] without running gcloud. One that offers a sign-in only
+    /// goes to requests already waiting for it: a later one may be the retry after signing in.
     pub fn token(&self) -> Result<Zeroizing<String>, Error> {
+        let asked = Instant::now();
         let mut c = lock(&self.cache);
         match &*c {
             Slot::Ok(t) if Instant::now() + MARGIN < t.until => return Ok(t.value.clone()),
-            Slot::Failed(at, e) if at.elapsed() < FAILED_FOR => return Err(e.clone()),
+            Slot::Failed(at, e)
+                if at.elapsed() < FAILED_FOR
+                    && (*at >= asked || Expired::parse(&e.msg).login.is_empty()) =>
+            {
+                return Err(e.clone());
+            }
             _ => {}
         }
         *c = Slot::Empty;
@@ -221,10 +232,10 @@ impl Google {
                         value: Zeroizing::new(t.to_owned()),
                         until: Instant::now() + GCLOUD_LIFE,
                     }),
-                    None => Err(self.expired("gcloud printed no access token")),
+                    None => Err(self.sign_in_error("gcloud printed no access token", false)),
                 }
             }
-            Err(Run::Failed(why)) => Err(self.expired(&why)),
+            Err(Run::Failed(why)) => Err(self.sign_in_error(&why, needs_login(&why))),
             Err(Run::NotFound) => match self.adc() {
                 Some(j) => self.refresh_adc(&j),
                 None => Err(self.missing_sdk()),
@@ -322,9 +333,28 @@ impl Google {
         Error::new(abi::AUTH_EXPIRED, x.detail())
     }
 
-    /// AUTH_EXPIRED: sign in with gcloud, then Retry. `why`: gcloud's first stderr line or what
-    /// failed (never a token).
+    /// The server (or Google) refused the login: AUTH_EXPIRED with a sign-in to offer.
     pub fn expired(&self, why: &str) -> Error {
+        self.sign_in_error(why, true)
+    }
+
+    /// The `gcloud auth login` the host may run (empty: no gcloud). `--force`: the browser
+    /// flow even when gcloud still holds credentials for the account.
+    fn login_argv(&self) -> Vec<String> {
+        let Some(gcloud) = (self.locate)().and_then(|p| p.into_os_string().into_string().ok())
+        else {
+            return Vec::new();
+        };
+        let mut argv = vec![gcloud, "auth".into(), "login".into(), "--brief".into()];
+        if let Some(a) = &self.account {
+            argv.extend(["--force".into(), a.clone()]);
+        }
+        argv
+    }
+
+    /// AUTH_EXPIRED: sign in with gcloud, then Retry. `why`: gcloud's first stderr line or what
+    /// failed (never a token). `offer`: signing in again can fix it.
+    fn sign_in_error(&self, why: &str, offer: bool) -> Error {
         let first = why
             .lines()
             .map(str::trim)
@@ -350,12 +380,32 @@ impl Google {
                  terminal, then Retry.{why}",
                 self.connection
             ),
-            login: Vec::new(),
+            login: match offer {
+                true => self.login_argv(),
+                false => Vec::new(),
+            },
             install: Some(INSTALL.to_owned()),
             edit: None,
         };
         Error::new(abi::AUTH_EXPIRED, x.detail())
     }
+}
+
+/// gcloud's stderr says the login / session ran out (not a network or config failure).
+fn needs_login(stderr: &str) -> bool {
+    let s = stderr.to_ascii_lowercase();
+    [
+        "reauthentication required",
+        "reauthentication failed",
+        "reauth related error",
+        "problem refreshing your current auth tokens",
+        "invalid_grant",
+        "session expired",
+        // "Please run: $ gcloud auth login" (no active account, no valid credentials...).
+        "gcloud auth login",
+    ]
+    .iter()
+    .any(|m| s.contains(m))
 }
 
 /// Looks like an OAuth access token: `ya29.` or a long word of printable ASCII (no spaces).
@@ -455,13 +505,18 @@ fn is_file(p: &Path) -> bool {
     p.metadata().is_ok_and(|m| m.is_file())
 }
 
+/// gcloud (and the login shell's `CLOUDSDK_PYTHON`): the search dirs, else the login shell.
+fn locate_gcloud() -> Option<(PathBuf, Option<PathBuf>)> {
+    let dirs = search_dirs(&|k| std::env::var_os(k).filter(|v| !v.is_empty()));
+    match find_gcloud(&dirs) {
+        Some(p) => Some((p, None)),
+        None => login_shell_gcloud(),
+    }
+}
+
 /// The real gcloud: no shell, no console window, no prompts, killed after 30 s.
 fn run_gcloud(args: &[&str]) -> Result<String, Run> {
-    let dirs = search_dirs(&|k| std::env::var_os(k).filter(|v| !v.is_empty()));
-    let (prog, python) = match find_gcloud(&dirs) {
-        Some(p) => (p, None),
-        None => login_shell_gcloud().ok_or(Run::NotFound)?,
-    };
+    let (prog, python) = locate_gcloud().ok_or(Run::NotFound)?;
     let mut cmd = std::process::Command::new(&prog);
     cmd.args(args).env("CLOUDSDK_CORE_DISABLE_PROMPTS", "1");
     if let Some(py) = python {
@@ -636,6 +691,36 @@ mod tests {
         assert_eq!(n.load(SeqCst), 2, "tried again later");
     }
 
+    /// Expired login: the requests waiting on the fetch share its error, but the next one (the
+    /// retry after signing in) runs gcloud again at once.
+    #[test]
+    fn a_sign_in_offer_is_not_served_to_later_requests() {
+        let n = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::clone(&n);
+        let g = Arc::new(Google::fake(
+            move |_: &[&str]| match calls.fetch_add(1, SeqCst) {
+                0 => {
+                    std::thread::sleep(Duration::from_millis(300));
+                    Err(Run::Failed("Reauthentication required".into()))
+                }
+                _ => Ok("ya29.new\n".into()),
+            },
+            None,
+            TOKEN_URL,
+        ));
+        let waiting: Vec<_> = (0..8)
+            .map(|_| {
+                let g = Arc::clone(&g);
+                std::thread::spawn(move || g.token().unwrap_err())
+            })
+            .collect();
+        for h in waiting {
+            h.join().unwrap();
+        }
+        assert_eq!(n.load(SeqCst), 1);
+        assert_eq!(g.token().unwrap().as_str(), "ya29.new");
+    }
+
     #[test]
     fn account_goes_to_gcloud() {
         let mut g = Google::fake(
@@ -682,7 +767,8 @@ mod tests {
             "{}",
             x.msg
         );
-        assert!(x.login.is_empty() && x.install.is_some());
+        assert_eq!(x.login, ["/sdk/gcloud", "auth", "login", "--brief"]);
+        assert!(x.install.is_some());
         // Missing gcloud and no ADC file.
         let g = Google::fake(|_: &[&str]| Err(Run::NotFound), None, TOKEN_URL);
         let x = Expired::parse(&g.token().unwrap_err().msg);
@@ -690,6 +776,48 @@ mod tests {
         // Empty output.
         let g = Google::fake(|_: &[&str]| Ok("\n".into()), None, TOKEN_URL);
         assert_eq!(g.token().unwrap_err().status, abi::AUTH_EXPIRED);
+    }
+
+    /// Only an expired / missing login offers the sign-in; other failures don't.
+    #[test]
+    fn only_an_expired_login_offers_sign_in() {
+        for expired in [
+            "ERROR: Reauthentication required.",
+            "There was a problem refreshing your current auth tokens: x",
+            "('invalid_grant: Bad Request', ...)",
+            "You do not currently have an active account selected.\nPlease run:\n\n  $ gcloud auth login",
+        ] {
+            assert!(needs_login(expired), "{expired}");
+        }
+        for other in [
+            "gcloud timed out",
+            "cannot run gcloud: access denied",
+            "ERROR: python3: command not found",
+            "Please run: gcloud components update",
+        ] {
+            assert!(!needs_login(other), "{other}");
+        }
+        let fail = |why: &'static str| {
+            let mut g = Google::fake(
+                move |_: &[&str]| Err(Run::Failed(why.into())),
+                None,
+                TOKEN_URL,
+            );
+            g.account = Some("user@example.com".into());
+            Expired::parse(&g.token().unwrap_err().msg).login
+        };
+        assert_eq!(
+            fail("Reauthentication required"),
+            [
+                "/sdk/gcloud",
+                "auth",
+                "login",
+                "--brief",
+                "--force",
+                "user@example.com"
+            ]
+        );
+        assert!(fail("gcloud timed out").is_empty());
     }
 
     #[test]

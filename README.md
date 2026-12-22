@@ -82,7 +82,7 @@ Each plugin's user doc (setup, usage, config keys, limitations) is linked in the
 | PDF viewer | PDF pages in the Lister (F3) and quick view (Ctrl+Q): page up/down, fit width / fit page, zoom; pure Rust (hayro) | [plugins/pdfview](plugins/pdfview) | [doc](docs/plugins/pdfview.md) |
 | Office viewer | Excel (.xlsx/.xlsm), Word (.docx) and PowerPoint (.pptx) files as pages in the Lister (F3) and quick view (Ctrl+Q); pure Rust, viewing only | [plugins/office](plugins/office) | [doc](docs/plugins/office.md) |
 | PdfCraft editor | F4 on a PDF opens it in [PdfCraft](https://github.com/storytold/pdfcraft) (bundled on Windows / Linux: the official build; macOS: installed separately); no code, just a `plugin.toml` | [plugins/pdfcraft](plugins/pdfcraft) | [doc](docs/plugins/pdfcraft.md) |
-| Video preview (libVLC) | Videos and audio in the Lister (F3) and quick view (Ctrl+Q); bundles libVLC (LGPL-2.1+) from VideoLAN (Windows only) | [plugins/videopreview](plugins/videopreview) | [doc](docs/plugins/videopreview.md) |
+| Video preview | Videos and audio in the Lister (F3) and quick view (Ctrl+Q); Windows: bundles libVLC (LGPL-2.1+) from VideoLAN; macOS: the system player | [plugins/videopreview](plugins/videopreview) | [doc](docs/plugins/videopreview.md) |
 
 ## Write your own plugin
 
@@ -132,7 +132,7 @@ repo, for `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`, `x86_64-unknown-l
 `aarch64-apple-darwin` and `x86_64-apple-darwin`:
 
 - `<id>-<plugin version>-<target>.zip`: one plugin (`ftps` also holds `ftp`, whose library it uses;
-  `wsl`, `registry` and `videopreview` are built for Windows only; the `videopreview` zip holds libVLC's DLLs, the Windows / Linux `pdfcraft` zips the official PdfCraft build; no zip over 128 MiB).
+  `wsl` and `registry` are built for Windows only, `videopreview` for Windows and macOS; its Windows zip holds libVLC's DLLs, the Windows / Linux `pdfcraft` zips the official PdfCraft build; no zip over 128 MiB).
 - `commander-plugins-<version>-<target>.zip`: all plugins.
 
 A tag `vX.Y.Z` is the Commander version this repo was exported from (= `version` in

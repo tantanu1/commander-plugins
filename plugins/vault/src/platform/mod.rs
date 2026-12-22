@@ -1,4 +1,5 @@
-//! OS hooks of the vault plugin (docs/VAULT-DESIGN.md 2): the TPM device secret and locked
+//! OS hooks of the vault plugin (docs/VAULT-DESIGN.md 2): the device secret (Windows TPM, macOS
+//! Keychain) and locked
 //! key memory (`commander_plugin_abi::secmem`). Process hardening and the sleep / screen-lock
 //! signals are host services now (`host::secure_session`, `cmdr_events`). The OS code lives
 //! behind `#[cfg]` in the submodules.
@@ -11,9 +12,17 @@ mod windows;
 #[cfg(windows)]
 use windows as sys;
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+use macos as sys;
+
+#[cfg(any(target_os = "macos", test))]
+mod keychain;
+
+#[cfg(all(unix, not(target_os = "macos")))]
 mod unix;
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 use unix as sys;
 
 #[cfg(not(any(unix, windows)))]
@@ -21,7 +30,15 @@ mod other;
 #[cfg(not(any(unix, windows)))]
 use other as sys;
 
-/// A TPM can seal a device secret here (Windows: Platform Crypto Provider). False elsewhere.
+/// What device binding is called in the UI.
+pub const DEVICE: &str = if cfg!(target_os = "macos") {
+    "this Mac (Keychain)"
+} else {
+    "this PC (TPM)"
+};
+
+/// A device secret can be sealed here (Windows: TPM via the Platform Crypto Provider;
+/// macOS: the Keychain). False elsewhere.
 pub fn tpm_available() -> bool {
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
     *AVAILABLE.get_or_init(sys::tpm_available)
@@ -60,7 +77,7 @@ fn check_key_name(key_name: &str) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn unsupported() -> io::Error {
     io::Error::new(io::ErrorKind::Unsupported, "not available on this system")
 }
@@ -81,20 +98,32 @@ mod tests {
         assert!(tpm_delete("").is_err_and(invalid));
     }
 
+    /// macOS: these reach the real Keychain (a CI keychain may be locked), so only on
+    /// request (COMMANDER_TEST_KEYCHAIN=1).
+    fn mac_skip() -> bool {
+        cfg!(target_os = "macos") && std::env::var_os("COMMANDER_TEST_KEYCHAIN").is_none()
+    }
+
     #[test]
     fn tpm_unseal_garbage_errors() {
+        if mac_skip() {
+            return;
+        }
         assert!(tpm_unseal("commander-vault-test-missing-key", b"garbage").is_err());
     }
 
     #[test]
     fn tpm_delete_missing_ok() {
+        if mac_skip() {
+            return;
+        }
         tpm_delete("commander-vault-test-missing-key").unwrap();
     }
 
     #[test]
     fn tpm_round_trip() {
-        if !tpm_available() {
-            return; // no TPM here (CI, Linux, macOS)
+        if !tpm_available() || mac_skip() {
+            return; // no TPM here (CI, Linux)
         }
         let t = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

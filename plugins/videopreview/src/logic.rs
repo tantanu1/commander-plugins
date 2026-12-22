@@ -7,13 +7,40 @@ pub const EXTS: [&str; 20] = [
     "ogv", "mp3", "flac", "wav", "ogg", "m4a", "opus",
 ];
 
+/// macOS: what AVFoundation plays (anything else falls to Commander's own view).
+pub const MAC_EXTS: [&str; 8] = ["mp4", "mov", "m4v", "3gp", "mp3", "m4a", "wav", "flac"];
+
 /// `ListGetDetectString`: `EXT="MP4" | EXT="MKV" | ...` (TC compares extensions upper case).
-pub fn detect_string() -> String {
-    let parts: Vec<String> = EXTS
+pub fn detect_string(os: &str) -> String {
+    let exts: &[&str] = match os {
+        "macos" => &MAC_EXTS,
+        _ => &EXTS,
+    };
+    let parts: Vec<String> = exts
         .iter()
         .map(|e| format!("EXT=\"{}\"", e.to_ascii_uppercase()))
         .collect();
     parts.join(" | ")
+}
+
+/// Host marker of a quick view parent (`commander_core::wlx::QUICK_VIEW_PROP`): a window
+/// property on Windows, the view's identifier on macOS.
+pub const QUICK_VIEW_PROP: &str = "CommanderQuickView";
+
+/// `ListGetDetectString`'s buffer: `d` cut to fit, NUL-terminated.
+///
+/// # Safety
+/// `s` is null or points to `max` writable bytes.
+pub unsafe fn write_detect(d: &str, s: *mut u8, max: i32) {
+    if s.is_null() || max <= 0 {
+        return;
+    }
+    let n = d.len().min((max - 1) as usize);
+    // SAFETY: host buffer of `max` bytes: `n` bytes + NUL.
+    unsafe {
+        std::ptr::copy_nonoverlapping(d.as_ptr(), s, n);
+        *s.add(n) = 0;
+    }
 }
 
 /// `videopreview.toml` (Options > Plugins > Settings writes it; read at every ListLoad).
@@ -69,11 +96,46 @@ impl Settings {
 }
 
 /// `$COMMANDER_VIDEOPREVIEW_CONFIG`, else `videopreview.toml` next to Commander's config.toml
-/// (`%APPDATA%\commander`, like the host's `config::config_path`).
-pub fn settings_file(env: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+/// (see [`config_base`]).
+pub fn settings_file(
+    os: &str,
+    env: impl Fn(&str) -> Option<String>,
+    exists: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
     let var = |k: &str| env(k).filter(|v| !v.is_empty()).map(PathBuf::from);
-    var("COMMANDER_VIDEOPREVIEW_CONFIG")
-        .or_else(|| var("APPDATA").map(|a| a.join("commander").join("videopreview.toml")))
+    var("COMMANDER_VIDEOPREVIEW_CONFIG").or_else(|| {
+        config_base(
+            os,
+            var("APPDATA"),
+            var("XDG_CONFIG_HOME"),
+            var("HOME"),
+            exists,
+        )
+        .map(|b| b.join("commander").join("videopreview.toml"))
+    })
+}
+
+/// Config folder base (the parent of `commander/`) per OS. Copy of
+/// `commander_plugin_abi::url::config_base` (this crate doesn't link abi; keep in sync):
+/// `%APPDATA%` on Windows; `$XDG_CONFIG_HOME` or `~/.config` on Linux; macOS
+/// `~/Library/Application Support` unless an old `commander` folder exists under
+/// `$XDG_CONFIG_HOME` / `~/.config`.
+fn config_base(
+    os: &str,
+    appdata: Option<PathBuf>,
+    xdg: Option<PathBuf>,
+    home: Option<PathBuf>,
+    exists: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    if os == "windows" {
+        return appdata;
+    }
+    let dot_config = xdg.or_else(|| home.as_ref().map(|h| h.join(".config")));
+    if os == "macos" {
+        let old = dot_config.filter(|b| exists(&b.join("commander")));
+        return old.or_else(|| home.map(|h| h.join("Library").join("Application Support")));
+    }
+    dot_config
 }
 
 /// Folders tried for libvlc.dll, in order, each once: the plugin's own `libvlc` folder (the
@@ -298,10 +360,25 @@ mod tests {
 
     #[test]
     fn detect_lists_every_extension_upper_case() {
-        let d = detect_string();
+        let d = detect_string("windows");
         assert!(d.starts_with("EXT=\"MP4\" | EXT=\"MKV\""), "{d}");
         assert!(d.ends_with("EXT=\"OPUS\""));
         assert_eq!(d.matches(" | ").count(), EXTS.len() - 1);
+        let mac = detect_string("macos");
+        assert_eq!(mac.matches(" | ").count(), MAC_EXTS.len() - 1);
+        assert!(mac.contains("EXT=\"MP4\"") && !mac.contains("MKV"), "{mac}");
+        assert!(MAC_EXTS.iter().all(|e| EXTS.contains(e)));
+    }
+
+    #[test]
+    fn detect_is_cut_to_the_host_buffer() {
+        let mut b = [7u8; 6];
+        unsafe {
+            write_detect("abcdefgh", b.as_mut_ptr(), 5);
+            write_detect("abc", std::ptr::null_mut(), 5);
+            write_detect("abc", b.as_mut_ptr(), 0);
+        }
+        assert_eq!(&b, b"abcd\0\x07");
     }
 
     #[test]
@@ -322,25 +399,42 @@ mod tests {
     }
 
     #[test]
-    fn settings_file_env_then_appdata() {
+    fn settings_file_env_then_config_base() {
         let env = |pairs: &'static [(&'static str, &'static str)]| {
             move |k: &str| pairs.iter().find(|p| p.0 == k).map(|p| p.1.to_owned())
         };
+        let no = |_: &Path| false;
+        let f = |base: &str| Path::new(base).join("commander").join("videopreview.toml");
+        const OVER: &[(&str, &str)] = &[
+            ("COMMANDER_VIDEOPREVIEW_CONFIG", "x.toml"),
+            ("APPDATA", "A"),
+        ];
         assert_eq!(
-            settings_file(env(&[
-                ("COMMANDER_VIDEOPREVIEW_CONFIG", "x.toml"),
-                ("APPDATA", "A")
-            ])),
+            settings_file("windows", env(OVER), no),
             Some(PathBuf::from("x.toml"))
         );
+        const EMPTY: &[(&str, &str)] = &[("COMMANDER_VIDEOPREVIEW_CONFIG", ""), ("APPDATA", "A")];
+        assert_eq!(settings_file("windows", env(EMPTY), no), Some(f("A")));
+        assert_eq!(settings_file("windows", env(&[]), no), None);
+        const XDG: &[(&str, &str)] = &[("XDG_CONFIG_HOME", "X"), ("HOME", "H")];
+        assert_eq!(settings_file("linux", env(XDG), no), Some(f("X")));
+        const HOME: &[(&str, &str)] = &[("HOME", "H")];
+        let dot = Path::new("H").join(".config");
         assert_eq!(
-            settings_file(env(&[
-                ("COMMANDER_VIDEOPREVIEW_CONFIG", ""),
-                ("APPDATA", "A")
-            ])),
-            Some(Path::new("A").join("commander").join("videopreview.toml"))
+            settings_file("linux", env(HOME), no),
+            Some(dot.join("commander").join("videopreview.toml"))
         );
-        assert_eq!(settings_file(env(&[])), None);
+        let mac = Path::new("H").join("Library").join("Application Support");
+        assert_eq!(
+            settings_file("macos", env(HOME), no),
+            Some(mac.join("commander").join("videopreview.toml"))
+        );
+        let old = |d: &Path| d == dot.join("commander");
+        assert_eq!(
+            settings_file("macos", env(HOME), old),
+            Some(dot.join("commander").join("videopreview.toml"))
+        );
+        assert_eq!(settings_file("linux", env(&[]), no), None);
     }
 
     #[test]

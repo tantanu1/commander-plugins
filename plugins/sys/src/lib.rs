@@ -1,11 +1,14 @@
 //! "system" vfs plugin (TC's process / service / uninstaller panels; id `system`, scheme
-//! `sys`, manifest `remove_is_action`). `sys://` lists `processes` (all OSes), `services` and `programs` (Windows). Files are text reports; F8 on a
-//! process terminates it, on a program runs its uninstaller, on a service stops it (Running) or
-//! starts it (Stopped). Everything else is `Unsupported`.
+//! `sys`, manifest `remove_is_action`). `sys://` lists `processes` (all OSes), `services` and
+//! `programs` (Windows; macOS: launchd jobs and app bundles). Files are text reports; F8 on a
+//! process terminates it, on a program runs its uninstaller (macOS: moves the app to the Trash),
+//! on a service stops it (Running) or starts it (Stopped). Everything else is `Unsupported`.
 use commander_plugin_abi::glue::valid_name;
 use commander_plugin_abi::iofs::{Entry, Flag, Mount, PluginFs, PluginWrite, SharedFlag};
 use std::fmt::Write as _;
 use std::io;
+
+mod mac;
 
 pub const ID: &str = "system";
 pub const SCHEME: &str = "sys";
@@ -26,15 +29,15 @@ commander_plugin_abi::export_iofs!(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Folder {
     Processes,
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
     Services,
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
     Programs,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 const FOLDERS: &[Folder] = &[Folder::Processes, Folder::Services, Folder::Programs];
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 const FOLDERS: &[Folder] = &[Folder::Processes];
 
 impl Folder {
@@ -145,15 +148,31 @@ struct Service {
     /// Raw dwCurrentState (1 stopped, 4 running, ...); 0 = unknown.
     state: u32,
     start_type: String,
+    /// Windows: image path; macOS: launchd `program`.
     binary: String,
     description: String,
+    /// macOS launchd domain (`gui/501`, `system`); empty on Windows (`name` is then the
+    /// service name, on macOS the full target `<domain>/<label>`).
+    domain: String,
+    plist: String,
+    last_exit: String,
 }
 
 impl Service {
     fn file_name(&self) -> String {
-        format!("{} [{}]", clean(&self.display), clean(&self.name))
+        let tag = match self.domain.split('/').next() {
+            Some(d) if !d.is_empty() => d,
+            _ => &self.name,
+        };
+        format!("{} [{}]", clean(&self.display), clean(tag))
     }
     fn report(&self) -> String {
+        if !self.domain.is_empty() {
+            return format!(
+                "Service:      {}\nDomain:       {}\nStatus:       {}\nLast exit:    {}\nPlist:        {}\nProgram:      {}\n",
+                self.display, self.domain, self.status, self.last_exit, self.plist, self.binary
+            );
+        }
         format!(
             "Service:      {}\nName:         {}\nStatus:       {}\nStart type:   {}\nBinary:       {}\nDescription:  {}\n",
             self.display, self.name, self.status, self.start_type, self.binary, self.description
@@ -171,6 +190,8 @@ struct Program {
     location: String,
     uninstall: String,
     size_kb: u32,
+    /// macOS CFBundleIdentifier.
+    bundle_id: String,
 }
 
 impl Program {
@@ -181,10 +202,22 @@ impl Program {
         }
     }
     fn report(&self) -> String {
-        format!(
-            "Program:      {}\nVersion:      {}\nPublisher:    {}\nLocation:     {}\nUninstall:    {}\nSize:         {} KB\n",
-            self.display, self.version, self.publisher, self.location, self.uninstall, self.size_kb
-        )
+        let mut s = format!(
+            "Program:      {}\nVersion:      {}\nPublisher:    {}\n",
+            self.display, self.version, self.publisher
+        );
+        if !self.bundle_id.is_empty() {
+            let _ = writeln!(s, "Bundle ID:    {}", self.bundle_id);
+        }
+        let _ = write!(
+            s,
+            "Location:     {}\nUninstall:    {}\n",
+            self.location, self.uninstall
+        );
+        if self.size_kb > 0 {
+            let _ = writeln!(s, "Size:         {} KB", self.size_kb);
+        }
+        s
     }
 }
 
@@ -957,6 +990,7 @@ mod os {
                     location: reg_str(&k, sub, "InstallLocation"),
                     uninstall,
                     size_kb: reg_dword(&k, sub, "EstimatedSize"),
+                    bundle_id: String::new(),
                 };
                 // HKCU is not redirected: both views return the same keys.
                 if !out.contains(&p) {
@@ -985,7 +1019,11 @@ mod os {
 
 #[cfg(unix)]
 mod os {
-    use super::{Proc, Program, Service};
+    use super::Proc;
+    #[cfg(target_os = "macos")]
+    pub use super::mac::os::{programs, service_control, service_detail, services, uninstall};
+    #[cfg(not(target_os = "macos"))]
+    use super::{Program, Service};
     use std::io;
     use std::process::{Command, Stdio};
 
@@ -1031,6 +1069,14 @@ mod os {
         p.exe = std::fs::read_link(format!("/proc/{pid}/exe"))
             .ok()
             .map(|e| e.to_string_lossy().into_owned());
+        // No /proc on macOS: its `comm` is the full executable path.
+        #[cfg(target_os = "macos")]
+        {
+            p.exe = ps(&["-p", &pid, "-o", "comm="])
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| s.starts_with('/'));
+        }
         p
     }
 
@@ -1047,18 +1093,23 @@ mod os {
         }
     }
 
+    #[cfg(not(target_os = "macos"))]
     pub fn services() -> io::Result<Vec<Service>> {
         Err(super::unsupported("no services folder on this OS"))
     }
+    #[cfg(not(target_os = "macos"))]
     pub fn service_detail(s: Service) -> Service {
         s
     }
+    #[cfg(not(target_os = "macos"))]
     pub fn service_control(_: &str, _: super::SvcAction) -> io::Result<()> {
         Err(super::unsupported("no services folder on this OS"))
     }
+    #[cfg(not(target_os = "macos"))]
     pub fn programs() -> io::Result<Vec<Program>> {
         Err(super::unsupported("no programs folder on this OS"))
     }
+    #[cfg(not(target_os = "macos"))]
     pub fn uninstall(_: &Program) -> io::Result<()> {
         Err(super::unsupported("no programs folder on this OS"))
     }
@@ -1149,7 +1200,7 @@ mod tests {
             ..Program::default()
         }
         .report();
-        assert!(g.contains("10 KB") && g.contains("u.exe"));
+        assert!(g.contains("10 KB") && g.contains("u.exe") && !g.contains("Bundle ID"));
     }
 
     #[test]
@@ -1311,6 +1362,46 @@ mod tests {
         assert!(s.contains("Start type:"));
         // F8 on a service really stops / starts it: never exercised live.
         assert!(!list("programs").is_empty());
+    }
+
+    /// The system domain is readable without root; /System/Applications always has apps.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn live_launchd_and_apps() {
+        assert!(!list("services").is_empty());
+        let report = |name: &str| {
+            let mut s = String::new();
+            SysFs(None)
+                .reader(
+                    &format!("programs/{name}"),
+                    0,
+                    &(Arc::new(AtomicBool::new(false)) as SharedFlag),
+                )
+                .unwrap()
+                .read_to_string(&mut s)
+                .unwrap();
+            s
+        };
+        // Only the system Mail.app (never a user app like Mailspring): F8 must be refused there.
+        let (mail, s) = list("programs")
+            .into_iter()
+            .map(|e| e.name_str().into_owned())
+            // Cheap prefilter (each report relists every app); the Location check decides.
+            .filter(|n| n.starts_with("Mail"))
+            .map(|n| {
+                let r = report(&n);
+                (n, r)
+            })
+            .find(|(_, r)| r.contains("Location:     /System/Applications/Mail.app\n"))
+            .expect("/System/Applications/Mail.app listed");
+        assert!(s.contains("Bundle ID:    com.apple.mail"), "{s}");
+        assert_eq!(
+            SysFs(None)
+                .remove_file(&format!("programs/{mail}"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
     }
 
     #[test]

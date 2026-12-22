@@ -127,7 +127,7 @@ fn check_pass<'a>(pass: &'a [u8], again: &[u8]) -> Result<&'a str, String> {
 /// A vault error for the user (in a form): never an oracle between passphrase and PC.
 fn say(e: Error) -> String {
     match e {
-        Error::WrongKey => "wrong passphrase (or not this PC)".into(),
+        Error::WrongKey => format!("wrong passphrase (or not {})", platform::DEVICE),
         Error::InUse => "the vault is open in another Commander window".into(),
         Error::LegacyConfig(_) => {
             "config.toml has an error: your vaults from it will be imported once it is fixed".into()
@@ -146,10 +146,17 @@ fn cancelled(job: &Job) -> impl Fn() -> bool + '_ {
 }
 
 fn tpm_field(f: Form) -> Form {
-    match platform::tpm_available() {
-        true => f
-            .check("tpm", "Also bind to this PC (TPM): it opens only here")
-            .default_value("1"),
+    if !platform::tpm_available() {
+        return f;
+    }
+    let f = f
+        .check(
+            "tpm",
+            &format!("Also bind to {}: it opens only here", platform::DEVICE),
+        )
+        .default_value("1");
+    match cfg!(target_os = "macos") {
+        true => f.note("A Keychain reset or a new Mac will need the recovery key."),
         false => f,
     }
 }
@@ -178,7 +185,7 @@ fn show_recovery(name: &str, rk: &RecoveryKey, job: &Job) -> bool {
     let secrets = host::join_secrets(&[all.as_bytes(), last.as_bytes()]);
     let f = Form::new()
         .title(&format!("Recovery key of vault {name}"))
-        .note("Write it down and keep it apart from this PC. It opens the vault if the passphrase (or this PC) is lost.")
+        .note(&format!("Write it down and keep it apart from this computer. It opens the vault if the passphrase (or {}) is lost.", platform::DEVICE))
         .note("It is shown only now.")
         .show("key", "Recovery key", 0)
         .matches("confirm", "Type its last group to confirm", 1);

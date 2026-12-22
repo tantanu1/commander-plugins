@@ -82,6 +82,28 @@ pub fn upload_id(xml: &str) -> Result<String, String> {
         .ok_or_else(|| "S3: no UploadId in response".to_owned())
 }
 
+/// One ListParts page: (part number, ETag, size) per part + the next part-number marker
+/// when truncated. A part without a number / ETag / size is left out (uploaded again).
+pub type Parts = (Vec<(usize, String, u64)>, Option<String>);
+
+pub fn list_parts(xml: &str) -> Result<Parts, String> {
+    let d = doc(xml)?;
+    let r = d.root_element();
+    let parts = all(r, "Part")
+        .filter_map(|p| {
+            Some((
+                text(p, "PartNumber")?.parse().ok()?,
+                text(p, "ETag")?.to_owned(),
+                text(p, "Size")?.parse().ok()?,
+            ))
+        })
+        .collect();
+    let next = (text(r, "IsTruncated") == Some("true"))
+        .then(|| text(r, "NextPartNumberMarker").map(str::to_owned))
+        .flatten();
+    Ok((parts, next))
+}
+
 /// `<Error>` body -> (Code, Message). Also catches 200-with-error (CopyObject, Complete).
 pub fn error(xml: &str) -> Option<(String, String)> {
     let d = doc(xml).ok()?;

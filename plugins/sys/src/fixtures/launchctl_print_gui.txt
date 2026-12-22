@@ -1,0 +1,29 @@
+gui/501 = {
+	type = gui
+	handle = 501
+	active count = 412
+	service count = 437
+	active service count = 182
+	maximum allowed shutdown time = 65 s
+
+	services = {
+		       0      -     com.apple.SafariHistoryServiceAgent
+		     611      -     com.apple.Finder
+		       0     78     com.apple.mdworker.shared.0B000000-0000-0000-0000-000000000000
+		     -      -9     com.example.odd
+	}
+
+	unmanaged processes = {
+		com.apple.xpc.launchd.unmanaged.loginwindow.123 = {
+			active count = 1
+		}
+	}
+
+	endpoints = {
+		     0x0     M   A   com.apple.Finder.xpc
+	}
+
+	disabled services = {
+		"com.apple.ScreenReaderUIServer" => disabled
+	}
+}

@@ -1,7 +1,7 @@
 # System (processes, services, programs)
 
 Total Commander-style process, service and uninstaller panels: `sys://` shows them as folders,
-each item a text report. Windows, Linux and macOS (services and programs: Windows only).
+each item a text report. Windows, Linux and macOS (services and programs: Windows and macOS).
 
 ## How to use
 
@@ -11,7 +11,14 @@ each item a text report. Windows, Linux and macOS (services and programs: Window
   terminates** the process (after the normal delete confirmation). Pid 0/4, Commander itself and
   critical system processes (csrss, lsass, ..., pid 1 on Linux/macOS) are refused.
 - `services` (Windows): `<display name> [<name>]`; the report shows status, start type, program
-  and description. Read-only (no start / stop yet).
+  and description. F8 stops a running service or starts a stopped one (needs administrator).
+- `services` (macOS): launchd jobs, `<label> [gui]` (your agents) or `<label> [system]`
+  (daemons); the report shows status, pid / last exit, plist and program. **F8 starts a stopped
+  job (`launchctl kickstart`) or stops a running one (SIGTERM; jobs marked KeepAlive restart).**
+  System daemons need administrator: Commander shows the `sudo launchctl ...` command instead.
+- `programs` (macOS): apps in /Applications, ~/Applications and
+  /System/Applications with version and bundle id. **F8 moves the app to the Trash** (never
+  deletes it; apps of macOS itself are refused).
 - `programs` (Windows): installed programs, `<name> <version>`; the report shows publisher,
   version, location, uninstall command and size. **F8 runs the program's uninstaller** (after the
   normal confirmation).

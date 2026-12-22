@@ -6,7 +6,7 @@
 //! Read / write streams: plaintext only in the host's (locked) buffers and one zeroized
 //! 64 KiB chunk here ([`store::BlobReader`], [`store::BlobWriter`]).
 use crate::store::{self, BlobReader, BlobWriter, NewBlob};
-use crate::{Error, actions, need_passphrase, registry};
+use crate::{Error, actions, need_passphrase, platform, registry};
 use commander_plugin_abi::glue::{self, Action, Cancel, Item, Props};
 use commander_plugin_abi::{self as abi, Job};
 use std::io::Read;
@@ -134,7 +134,10 @@ impl VaultFs {
                 "State".into(),
                 if unlocked { "unlocked" } else { "locked" }.into(),
             ),
-            ("Bound to this PC (TPM)".into(), yes(info.device_bound)),
+            (
+                format!("Bound to {}", platform::DEVICE),
+                yes(info.device_bound),
+            ),
         ];
         if unlocked && let Ok((files, bytes)) = registry::with(name, |v| Ok(v.stats())) {
             rows.push(("Files".into(), files.to_string()));
