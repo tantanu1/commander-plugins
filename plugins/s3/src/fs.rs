@@ -202,7 +202,8 @@ type Cli = fn(&str) -> std::result::Result<String, String>;
 /// Where a path resolved to.
 enum At {
     Profiles,
-    Buckets(Arc<Store>),
+    /// A profile's bucket list: (profile, its client).
+    Buckets(String, Arc<Store>),
     Obj(Arc<Store>, String, String),
 }
 
@@ -319,7 +320,7 @@ impl S3 {
                     self.scheme()
                 )));
             }
-            Target::Buckets(p) => At::Buckets(self.store(p)?),
+            Target::Buckets(p) => At::Buckets(p.to_owned(), self.store(p)?),
             Target::Obj {
                 profile,
                 bucket,
@@ -344,7 +345,7 @@ impl S3 {
 
     pub fn stat(&self, path: &str) -> Result<Item> {
         match self.at(path)? {
-            At::Profiles | At::Buckets(_) => Ok(Item::dir("", None)),
+            At::Profiles | At::Buckets(..) => Ok(Item::dir("", None)),
             At::Obj(st, b, k) => self.checked(&b, st.stat(&b, &k)),
         }
     }
@@ -358,9 +359,45 @@ impl S3 {
                     .collect(),
                 abi::ICON_ACCOUNT,
             )),
-            At::Buckets(st) => st.buckets(),
+            At::Buckets(p, st) => self.buckets(&p, &st),
             At::Obj(st, b, k) => self.checked(&b, st.list(&b, &k)),
         }
+    }
+
+    /// Profile `p`'s root: ListBuckets + the profile's own `bucket = ...` ones. An account
+    /// that may not list the buckets (403, or no project for a Google account) gets just its
+    /// own; without any, the error says how to reach a bucket.
+    fn buckets(&self, p: &str, st: &Store) -> Result<Lister> {
+        let mine = self.aws.buckets(p);
+        let mut items = match st.buckets() {
+            Ok(v) => v,
+            Err(e) if !mine.is_empty() && matches!(e.status, abi::DENIED | abi::INVALID) => {
+                Vec::new()
+            }
+            Err(e) if e.status == abi::DENIED => {
+                let of =
+                    st.c.project()
+                        .map_or(String::new(), |x| format!(" of project {x}"));
+                let what = match self.aws.flavor {
+                    Flavor::S3 => "add `bucket = <name>` to the profile",
+                    Flavor::Gcs => "set Bucket in the connection",
+                };
+                let msg = format!(
+                    "{} - this account cannot list the buckets{of}: open {}://{p}/<bucket>, or \
+                     {what}.",
+                    e.msg,
+                    self.scheme()
+                );
+                return Err(Error { msg, ..e });
+            }
+            Err(e) => return Err(e),
+        };
+        for b in mine {
+            if !items.iter().any(|i| i.name == b) {
+                items.push(Item::dir(b, None));
+            }
+        }
+        Ok(Lister::items(items, abi::ICON_BUCKET))
     }
 
     /// `c` = the host's cancel flag (enables parallel chunks), None = one plain GET.
@@ -405,7 +442,7 @@ impl S3 {
         progress: &dyn Fn(u64),
     ) -> Result<(u64, u64)> {
         match self.at(path)? {
-            At::Profiles | At::Buckets(_) => Err(invalid(WHOLE_ACCOUNT.into())),
+            At::Profiles | At::Buckets(..) => Err(invalid(WHOLE_ACCOUNT.into())),
             At::Obj(st, b, k) => {
                 let prefix = match k.is_empty() {
                     true => String::new(),
@@ -646,23 +683,25 @@ impl Store {
 
     fn stat(&self, b: &str, k: &str) -> Result<Item> {
         if k.is_empty() {
-            let r = self.c.send(&Req::new("HEAD", Some(b), ""));
-            return r.map(|_| Item::dir("", None));
+            // A one-key list, not HEAD bucket: an account allowed to list a bucket's objects
+            // may still lack its metadata (GCS storage.buckets.get, roles/storage.objectViewer).
+            return self
+                .page(b, "", false, None, Some(1))
+                .map(|_| Item::dir("", None));
         }
         self.kind(b, k)?
             .ok_or_else(|| Error::new(abi::NOT_FOUND, format!("s3: {b}/{k}: not found")))
     }
 
     /// ListBuckets.
-    fn buckets(&self) -> Result<Lister> {
+    fn buckets(&self) -> Result<Vec<Item>> {
         let text = self.c.send_text(&Req::new("GET", None, ""))?;
-        let items = xml::buckets(&text)
+        Ok(xml::buckets(&text)
             .map_err(|m| Error::new(abi::IO, m))?
             .into_iter()
             .filter(|o| valid_name(&o.key))
             .map(|o| Item::dir(o.key, o.mtime))
-            .collect();
-        Ok(Lister::items(items, abi::ICON_BUCKET))
+            .collect())
     }
 
     /// First page fetched now (so a missing dir fails here), the rest lazily.
@@ -2181,8 +2220,111 @@ pub(super) mod tests {
         let fs = Arc::new(fs);
         let mut l = fs.list("dev/b").unwrap();
         assert!(l.next_batch(10, &|| false).unwrap().is_empty());
-        assert_eq!(fs.stat("dev/b").unwrap_err().status, abi::NOT_FOUND);
+        assert!(
+            fs.stat("dev/b").unwrap().dir,
+            "a bucket is stat'ed by a list, not HEAD"
+        );
         assert!(fs.list("dev").is_ok(), "ListBuckets (no <Buckets>: empty)");
+    }
+
+    /// The owner's Mac: a Google account, `gcloud config get-value project` = "(unset)". No
+    /// bucket list is ever asked (it would need a project): the root lists the connection's
+    /// Bucket, or says to fill it in.
+    #[test]
+    fn google_account_without_a_project() {
+        use crate::config::{Auth, Config};
+        let url = crate::client::mock(|m, p| match (m, p) {
+            ("GET", "/") => (500, "ListBuckets must not be sent".into()),
+            _ => (200, "<ListBucketResult></ListBucketResult>".into()),
+        });
+        let conf = "[profile w]\nauth = gcloud\nbucket = mine\n[profile bare]\nauth = gcloud\n";
+        let fs = Arc::new(S3::with("", Aws::fixture_gcs("", conf), no_cli));
+        for p in ["w", "bare"] {
+            let g = crate::google::Google::fake(
+                |a: &[&str]| match a[0] {
+                    "auth" => Ok("ya29.t\n".into()),
+                    _ => Ok("(unset)\n".into()),
+                },
+                None,
+                "http://unused",
+            )
+            .named(p);
+            let cfg = Config {
+                flavor: Flavor::Gcs,
+                auth: Auth::Google(g),
+                region: "auto".into(),
+                endpoint: Some(url.clone()),
+                path_style: true,
+                profile: p.into(),
+                login: Vec::new(),
+            };
+            let st = Arc::new(Store::new(Client::new(cfg, None)));
+            lock(&fs.stores).insert(p.into(), Ok(st));
+        }
+        assert_eq!(names(&fs, "w").unwrap(), ["mine"]);
+        assert!(names(&fs, "w/mine").unwrap().is_empty());
+        let e = names(&fs, "bare").unwrap_err();
+        assert_eq!(e.status, abi::INVALID);
+        assert!(
+            e.msg
+                .contains("set Bucket (or Project ID) in the connection")
+                && e.msg.contains("open gs://bare/<bucket>"),
+            "{}",
+            e.msg
+        );
+    }
+
+    fn names(fs: &Arc<S3>, path: &str) -> Result<Vec<String>> {
+        let mut l = fs.list(path)?;
+        Ok(l.next_batch(10, &|| false)?
+            .into_iter()
+            .map(|i| i.name)
+            .collect())
+    }
+
+    /// An account with access to some buckets only: ListBuckets 403 -> the profile's own
+    /// `bucket = ...`; without them the error says how to get in. Bucket stat = a list (an
+    /// objectViewer may not HEAD the bucket).
+    #[test]
+    fn bucket_level_access() {
+        let url = crate::client::mock(|m, p| match (m, p) {
+            ("GET", "/") => (
+                403,
+                "<Error><Code>AccessDenied</Code><Message>u@example.com does not have \
+                 storage.buckets.list access</Message></Error>"
+                    .into(),
+            ),
+            ("HEAD", _) => (403, String::new()),
+            _ => (200, "<ListBucketResult></ListBucketResult>".into()),
+        });
+        let conf = format!(
+            "[profile dev]\nendpoint_url = {url}\nbucket = mine, my.data_1 Bad/x\n\
+             [profile bare]\nendpoint_url = {url}\n"
+        );
+        let creds = "[dev]\naws_access_key_id = A\naws_secret_access_key = S\n\
+                     [bare]\naws_access_key_id = A\naws_secret_access_key = S\n";
+        let fs = Arc::new(s3("", creds, &conf));
+        assert_eq!(names(&fs, "dev").unwrap(), ["mine", "my.data_1"]);
+        let e = names(&fs, "bare").unwrap_err();
+        assert_eq!(e.status, abi::DENIED);
+        for part in [
+            "AccessDenied: u@example.com does not have storage.buckets.list access (HTTP 403)",
+            "open s3://bare/<bucket>, or add `bucket = <name>` to the profile",
+        ] {
+            assert!(e.msg.contains(part), "{}", e.msg);
+        }
+        assert!(fs.stat("bare/my.data_1").unwrap().dir);
+        assert!(names(&fs, "bare/my.data_1").unwrap().is_empty());
+
+        // A listable account: its own buckets are added to the list (another project's).
+        let url = crate::client::mock(|_, _| {
+            let b = "<ListAllMyBucketsResult><Buckets><Bucket><Name>a</Name></Bucket>\
+                     <Bucket><Name>mine</Name></Bucket></Buckets></ListAllMyBucketsResult>";
+            (200, b.into())
+        });
+        let conf = format!("[profile dev]\nendpoint_url = {url}\nbucket = mine,z\n");
+        let fs = Arc::new(s3("", creds, &conf));
+        assert_eq!(names(&fs, "dev").unwrap(), ["a", "mine", "z"]);
     }
 
     /// An upload refuses a folder's name: seen in its one LIST, or past a cut-short page.

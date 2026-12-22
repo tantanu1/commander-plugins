@@ -88,6 +88,13 @@ impl Google {
         account: Option<String>,
         project: Option<String>,
     ) -> Result<Self, Error> {
+        // gcloud's account names are lower case; a pasted one may not be.
+        let account = account
+            .map(|a| a.trim().to_ascii_lowercase())
+            .filter(|a| !a.is_empty());
+        let project = project
+            .map(|p| p.trim().to_owned())
+            .filter(|p| !p.is_empty());
         for (what, v) in [("account", &account), ("project", &project)] {
             if let Some(v) = v.as_deref().filter(|v| !plain(v)) {
                 return Err(Error::new(
@@ -120,6 +127,14 @@ impl Google {
             adc,
             token_url: token_url.to_owned(),
             ..Self::new("g", None, None).unwrap()
+        }
+    }
+
+    #[cfg(test)]
+    pub fn named(self, connection: &str) -> Self {
+        Self {
+            connection: connection.to_owned(),
+            ..self
         }
     }
 
@@ -168,18 +183,22 @@ impl Google {
         let mut found = lock(&self.found_project);
         if found.is_none() {
             let gc = (self.gcloud)(&["config", "get-value", "project"]).ok();
-            let gc = gc.and_then(|o| Some(o.lines().next()?.trim().to_owned()));
+            // Its last plain line: "(unset)" or warnings ("Your active configuration is...",
+            // "Updates are available ...") are not project ids.
+            let gc = gc.and_then(|o| {
+                let id = o.lines().rev().map(str::trim).find(|l| project_id(l))?;
+                Some(id.to_owned())
+            });
             *found = gc
-                .filter(|p| plain(p) && p != "(unset)")
                 .or_else(|| self.adc().and_then(|j| json_str(&j, "quota_project_id")))
-                .filter(|p| plain(p));
+                .filter(|p| project_id(p));
         }
         found.clone().ok_or_else(|| {
             Error::new(
                 abi::INVALID,
                 format!(
-                    "gs: connection {c}: set a project id in the connection (needed to list \
-                     buckets) or open gs://{c}/<bucket> directly",
+                    "gs: connection {c}: no project to list the buckets of: set Bucket (or \
+                     Project ID) in the connection, or open gs://{c}/<bucket> directly",
                     c = self.connection
                 ),
             )
@@ -193,8 +212,9 @@ impl Google {
         match (self.gcloud)(&args) {
             Ok(out) => {
                 let out = Zeroizing::new(out);
-                let tok = out.lines().map(str::trim).find(|l| !l.is_empty());
-                match tok.filter(|t| t.chars().all(|c| c.is_ascii_graphic())) {
+                // The last token-like line: upgrade notices / warnings may come before it.
+                let tok = (out.lines().rev().map(str::trim)).find(|t| access_token(t));
+                match tok {
                     // gcloud may hand back its cached token with only a few minutes left:
                     // the server's 401 then renews it (Client::send).
                     Some(t) => Ok(Token {
@@ -338,6 +358,16 @@ impl Google {
     }
 }
 
+/// Looks like an OAuth access token: `ya29.` or a long word of printable ASCII (no spaces).
+fn access_token(t: &str) -> bool {
+    (t.starts_with("ya29.") || t.len() >= 20) && t.chars().all(|c| c.is_ascii_graphic())
+}
+
+/// A project id (`my-proj`, `example.com:proj`), not a word of a gcloud message.
+fn project_id(s: &str) -> bool {
+    plain(s) && !s.ends_with(':') && !s.contains('@')
+}
+
 /// Unsigned number value of `"key": 123` in a flat JSON object.
 fn json_num(text: &str, key: &str) -> Option<u64> {
     let at = text.find(&format!("\"{key}\""))? + key.len() + 2;
@@ -370,6 +400,10 @@ fn search_dirs(env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Vec<PathBuf>
         .map(|p| std::env::split_paths(&p).collect())
         .unwrap_or_default();
     let sdk = |base: PathBuf| base.join("google-cloud-sdk").join("bin");
+    // The SDK's own root (its install scripts set it).
+    if let Some(r) = env("CLOUDSDK_ROOT_DIR") {
+        v.push(PathBuf::from(r).join("bin"));
+    }
     if cfg!(windows) {
         for var in ["LOCALAPPDATA", "ProgramFiles(x86)", "ProgramFiles"] {
             if let Some(b) = env(var) {
@@ -382,6 +416,13 @@ fn search_dirs(env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Vec<PathBuf>
             "/usr/local/bin",
             "/opt/homebrew/share/google-cloud-sdk/bin",
             "/usr/local/share/google-cloud-sdk/bin",
+            // Homebrew casks (google-cloud-sdk, renamed gcloud-cli)
+            "/opt/homebrew/Caskroom/gcloud-cli/latest/google-cloud-sdk/bin",
+            "/opt/homebrew/Caskroom/google-cloud-sdk/latest/google-cloud-sdk/bin",
+            "/usr/local/Caskroom/gcloud-cli/latest/google-cloud-sdk/bin",
+            "/usr/local/Caskroom/google-cloud-sdk/latest/google-cloud-sdk/bin",
+            "/usr/local/google-cloud-sdk/bin",
+            "/opt/google-cloud-sdk/bin",
             "/snap/bin",
             "/usr/lib/google-cloud-sdk/bin",
             "/usr/bin",
@@ -389,7 +430,10 @@ fn search_dirs(env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Vec<PathBuf>
             v.push(d.into());
         }
         if let Some(h) = env("HOME") {
-            v.push(sdk(h.into()));
+            let h = PathBuf::from(h);
+            v.push(sdk(h.clone()));
+            v.push(sdk(h.join("Downloads")));
+            v.push(sdk(h.join("Applications")));
         }
     }
     v.retain(|d| d.is_absolute());
@@ -414,9 +458,15 @@ fn is_file(p: &Path) -> bool {
 /// The real gcloud: no shell, no console window, no prompts, killed after 30 s.
 fn run_gcloud(args: &[&str]) -> Result<String, Run> {
     let dirs = search_dirs(&|k| std::env::var_os(k).filter(|v| !v.is_empty()));
-    let prog = find_gcloud(&dirs).ok_or(Run::NotFound)?;
+    let (prog, python) = match find_gcloud(&dirs) {
+        Some(p) => (p, None),
+        None => login_shell_gcloud().ok_or(Run::NotFound)?,
+    };
     let mut cmd = std::process::Command::new(&prog);
     cmd.args(args).env("CLOUDSDK_CORE_DISABLE_PROMPTS", "1");
+    if let Some(py) = python {
+        cmd.env("CLOUDSDK_PYTHON", py);
+    }
     // Started from Finder / a desktop menu, PATH lacks Homebrew: the gcloud script needs its
     // own folder and a python on PATH.
     #[cfg(unix)]
@@ -431,6 +481,79 @@ fn run_gcloud(args: &[&str]) -> Result<String, Run> {
         }
     }
     crate::config::run(cmd, TIMEOUT).map_err(Run::Failed)
+}
+
+/// Last resort (unix): the user's login shell knows gcloud (an SDK unpacked anywhere, PATH set
+/// in ~/.zshrc) - Commander started from Finder / the Dock does not. Asked once per run:
+/// (gcloud, the shell's `CLOUDSDK_PYTHON`).
+fn login_shell_gcloud() -> Option<(PathBuf, Option<PathBuf>)> {
+    #[cfg(unix)]
+    {
+        static FOUND: std::sync::OnceLock<Option<(PathBuf, Option<PathBuf>)>> =
+            std::sync::OnceLock::new();
+        FOUND
+            .get_or_init(|| {
+                let shell = std::env::var_os("SHELL").filter(|s| !s.is_empty());
+                let shell = shell.unwrap_or_else(|| match cfg!(target_os = "macos") {
+                    true => "/bin/zsh".into(),
+                    false => "/bin/sh".into(),
+                });
+                ask_shell(Path::new(&shell), Duration::from_secs(5))
+            })
+            .clone()
+    }
+    #[cfg(not(unix))]
+    None
+}
+
+/// `shell -l -i -c` prints where gcloud is: (it, `CLOUDSDK_PYTHON`), absolute paths only.
+/// The shell runs in its own process group, killed with all an rc file started once the
+/// answer is in or `timeout` passed; at most 1 MiB is read.
+#[cfg(unix)]
+fn ask_shell(shell: &Path, timeout: Duration) -> Option<(PathBuf, Option<PathBuf>)> {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    let mut child = std::process::Command::new(shell)
+        .args(["-l", "-i", "-c"])
+        .arg("printf '\\n@gcloud=%s\\n@python=%s\\n@end\\n' \"$(command -v gcloud)\" \"$CLOUDSDK_PYTHON\"")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .ok()?;
+    let mut out = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (mut buf, mut chunk) = (Vec::new(), [0u8; 4096]);
+        // Up to the end mark: a daemon an rc file starts may keep the pipe open.
+        while let Ok(n @ 1..) = out.read(&mut chunk) {
+            buf.extend_from_slice(&chunk[..n]);
+            if buf.len() > 1 << 20 || String::from_utf8_lossy(&buf).contains("\n@end\n") {
+                break;
+            }
+        }
+        let _ = tx.send(buf);
+    });
+    let got = rx.recv_timeout(timeout);
+    if let Ok(pid) = i32::try_from(child.id()) {
+        // SAFETY: plain syscall on the group this child leads (not reaped yet).
+        unsafe { libc::kill(-pid, libc::SIGKILL) };
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    shell_answer(&String::from_utf8_lossy(&got.ok()?))
+}
+
+/// The `@gcloud=` / `@python=` lines of `ask_shell` (rc files may print more).
+#[cfg_attr(not(unix), allow(dead_code))]
+fn shell_answer(out: &str) -> Option<(PathBuf, Option<PathBuf>)> {
+    let at = |tag: &str| {
+        let v = out.lines().rev().find_map(|l| l.trim().strip_prefix(tag))?;
+        Some(PathBuf::from(v.trim())).filter(|p| p.is_absolute() && is_file(p))
+    };
+    Some((at("@gcloud=")?, at("@python=")))
 }
 
 #[cfg(test)]
@@ -521,13 +644,13 @@ mod tests {
                     a,
                     ["auth", "print-access-token", "--account=user@example.com"]
                 );
-                Ok("t\n".into())
+                Ok("ya29.t\n".into())
             },
             None,
             TOKEN_URL,
         );
         g.account = Some("user@example.com".into());
-        assert_eq!(g.token().unwrap().as_str(), "t");
+        assert_eq!(g.token().unwrap().as_str(), "ya29.t");
         assert!(Google::new("c", Some("a b".into()), None).is_err());
         let e = Google::new("c", Some("-x".into()), None).err().unwrap();
         assert_eq!(e.msg, "gs: connection c: bad account \"-x\"");
@@ -586,7 +709,7 @@ mod tests {
             TOKEN_URL,
         );
         let e = g.project().unwrap_err();
-        assert!(e.msg.contains("set a project id"), "{}", e.msg);
+        assert!(e.msg.contains("no project to list"), "{}", e.msg);
         assert_eq!(
             g.project().unwrap(),
             "set-later",
@@ -603,6 +726,81 @@ mod tests {
         let g = Google::fake(|_: &[&str]| Err(Run::NotFound), Some(t.clone()), TOKEN_URL);
         assert_eq!(g.project().unwrap(), "q-1");
         let _ = std::fs::remove_file(t);
+    }
+
+    /// gcloud chatter around its answer: upgrade notices, warnings, "(unset)".
+    #[test]
+    fn gcloud_output_with_warnings() {
+        let g = Google::fake(
+            |a: &[&str]| match a[0] {
+                "auth" => Ok("WARNING: Could not open the configuration file\n\
+                     Updates are available for some Google Cloud CLI components.\n\
+                     ya29.a0AfB_x-y.z\n\ndone.\n"
+                    .into()),
+                _ => Ok("Your active configuration is: [default]\nWARNING:\nmy-proj\n".into()),
+            },
+            None,
+            TOKEN_URL,
+        );
+        assert_eq!(g.token().unwrap().as_str(), "ya29.a0AfB_x-y.z");
+        assert!(access_token(&"A1-_.".repeat(4)) && access_token("ya29.x"));
+        for no in ["done.", "WARNING: x", "", "ya29 x", "(unset)"] {
+            assert!(!access_token(no), "{no}");
+        }
+        assert_eq!(g.project().unwrap(), "my-proj");
+        let g = Google::fake(
+            |_: &[&str]| Ok("Your active configuration is: [default]\n(unset)\n".into()),
+            None,
+            TOKEN_URL,
+        );
+        assert!(g.project().unwrap_err().msg.contains("set Bucket"));
+        // Pasted with spaces / capitals: gcloud's lower-case name.
+        let g = Google::new("c", Some(" Me@Example.com ".into()), Some(" p-1 ".into())).unwrap();
+        assert_eq!(g.account.as_deref(), Some("me@example.com"));
+        assert_eq!(g.project().unwrap(), "p-1");
+        let g = Google::new("c", Some("  ".into()), None).unwrap();
+        assert_eq!(g.account, None, "blank = the active account");
+    }
+
+    /// A login shell's answer: the tagged lines only, absolute existing paths only.
+    #[test]
+    fn login_shell_answer() {
+        let f = tempfile();
+        std::fs::write(&f, "").unwrap();
+        let fp = f.display();
+        let out = format!("Welcome!\n/not/this\n@gcloud={fp}\n@python=\n");
+        assert_eq!(shell_answer(&out), Some((f.clone(), None)));
+        let out = format!("\n@gcloud={fp}\n@python={fp}\n");
+        assert_eq!(shell_answer(&out), Some((f.clone(), Some(f.clone()))));
+        assert_eq!(shell_answer("@gcloud=gcloud\n@python=\n"), None, "relative");
+        assert_eq!(shell_answer("@gcloud=\n@python=\n"), None, "not found");
+        let _ = std::fs::remove_file(f);
+    }
+
+    /// A fake gcloud reachable only through the login shell (unix).
+    #[cfg(unix)]
+    #[test]
+    fn login_shell_finds_gcloud() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("commander-gshell-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let gcloud = dir.join("gcloud");
+        std::fs::write(&gcloud, "#!/bin/sh\necho ya29.t\n").unwrap();
+        let shell = dir.join("fakesh");
+        let script = format!(
+            "#!/bin/sh\n[ \"$1 $2 $3\" = \"-l -i -c\" ] || exit 1\necho rc noise\n\
+             printf '\\n@gcloud=%s\\n@python=%s\\n' {} ''\n",
+            gcloud.display()
+        );
+        std::fs::write(&shell, script).unwrap();
+        for f in [&gcloud, &shell] {
+            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert_eq!(
+            ask_shell(&shell, Duration::from_secs(5)),
+            Some((gcloud.clone(), None))
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn tempfile() -> PathBuf {
@@ -743,7 +941,22 @@ mod tests {
         let only = search_dirs(&|k| (k == "PATH").then(|| OsString::from(path)));
         assert!(only.iter().all(|d| d.is_absolute()), "{only:?}");
         assert_eq!(only.first(), Some(&abs));
-        let dirs = search_dirs(&env(&[("HOME", "/h"), ("LOCALAPPDATA", "C:\\l")]));
+        let dirs = search_dirs(&env(&[
+            ("HOME", "/h"),
+            ("LOCALAPPDATA", "C:\\l"),
+            ("CLOUDSDK_ROOT_DIR", "/sdk"),
+        ]));
+        assert!(dirs.contains(&Path::new("/sdk").join("bin")) || cfg!(windows));
+        if cfg!(unix) {
+            for d in [
+                "/opt/homebrew/bin",
+                "/opt/homebrew/Caskroom/gcloud-cli/latest/google-cloud-sdk/bin",
+                "/h/Downloads/google-cloud-sdk/bin",
+                "/snap/bin",
+            ] {
+                assert!(dirs.contains(&PathBuf::from(d)), "{d}");
+            }
+        }
         let sdk = match cfg!(windows) {
             true => Path::new("C:\\l").join("Google").join("Cloud SDK"),
             false => PathBuf::from("/h"),

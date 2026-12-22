@@ -11,12 +11,30 @@ XML API (`https://storage.googleapis.com`) with your Google account (the one of
   connections; a connection lists its buckets. Or type `gs://<connection>/<bucket>/folder` (or
   `gs://<bucket>/folder`: the connections are tried until one can list the bucket).
 - `<New connection>`: enter a name and pick the sign-in: **Google account (gcloud auth login)**
-  (the default; optional account and project id) or **HMAC key** (access key + secret). Save
-  opens it.
+  (the default; optional account, project id and bucket) or **HMAC key** (access key + secret,
+  optional bucket). Save opens it (its bucket, when set).
+- F8 / Del on a connection in the list deletes that saved connection (after a confirm): only
+  its lines in Commander's `gcs` files go, never a bucket or a file.
 - F3 view, F5 copy, F6 move / rename, F7 new folder, F8 delete work as on disk. Deletes are
   permanent (no recycle bin). F4 edits a file: every save in the editor is uploaded.
 - Big objects download in parallel ranged chunks, big files upload as parallel multipart parts,
   many files copy at once (Options > Plugins > gcs > Settings).
+
+## What to fill (Google account)
+
+If `gcloud auth login` and `gcloud storage ls gs://<bucket>` work in your terminal:
+
+| Field | Fill in |
+|---|---|
+| Name | anything, e.g. `work` |
+| Authentication | **Google account (gcloud auth login)** |
+| Account | blank (gcloud's active account), or one email of `gcloud auth list` |
+| Project ID | blank, unless you want the list of all buckets of a project (needs `storage.buckets.list` there) |
+| Bucket | your bucket, e.g. `my-bucket` (no `gs://`); several: `a, b` |
+
+Save opens `gs://work/my-bucket`. With access to some buckets only (no project, or
+`gcloud config get-value project` says `(unset)`), the connection lists just its Bucket(s);
+without a Bucket it says to fill one in. Any bucket can also be typed: `gs://work/<bucket>`.
 
 ## Setup: Google account (no keys)
 
@@ -28,11 +46,17 @@ gcloud auth login
 gcloud config set project <project-id>   # optional: the project whose buckets gs://<connection> lists
 ```
 
+gcloud is found on PATH, in the SDK's usual places (Homebrew `/opt/homebrew/bin`, its
+Caskroom, `~/google-cloud-sdk`, `CLOUDSDK_ROOT_DIR`, snap, `%LOCALAPPDATA%\Google\Cloud SDK`,
+Program Files), else (macOS / Linux) by asking your login shell once (`command -v gcloud`, with
+its `CLOUDSDK_PYTHON`), so Commander started from Finder / the Dock finds it too.
+
 Commander runs `gcloud auth print-access-token` (no window, no shell) when it needs a token and
 keeps it in memory only (never on disk), renewing it before it expires. Fields of the
 connection: **Account** (optional: `gcloud --account`, for several logged-in accounts) and
-**Project ID** (optional: needed to list buckets; empty = gcloud's project). Without a project
-you can still open `gs://<connection>/<bucket>` directly. When gcloud is not installed,
+**Project ID** (optional: to list all buckets; empty = gcloud's project) and **Bucket**
+(optional: your bucket(s), listed when the account may not list buckets). Without either you
+can still open `gs://<connection>/<bucket>` directly. When gcloud is not installed,
 application default credentials of a user login (`gcloud auth application-default login`,
 `application_default_credentials.json`) are used. When the sign-in expires, the panel says so:
 run `gcloud auth login` again and press Retry.
@@ -47,6 +71,7 @@ s3 =
 auth = gcloud
 account = me@example.com
 project = my-project
+bucket = my-bucket
 ```
 
 ## Setup: an HMAC key

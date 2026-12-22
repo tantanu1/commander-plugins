@@ -339,6 +339,14 @@ impl Client {
             .unwrap_or_else(|| self.cfg.region.clone())
     }
 
+    /// A Google account's project (error text); `None` otherwise or when it has none.
+    pub fn project(&self) -> Option<String> {
+        match &self.cfg.auth {
+            Auth::Google(g) => g.project().ok(),
+            Auth::Keys(_) => None,
+        }
+    }
+
     pub fn flavor(&self) -> Flavor {
         self.cfg.flavor
     }

@@ -150,6 +150,17 @@ fn usable_name(p: &str) -> bool {
     crate::fs::valid_name(p) && !p.starts_with('-') && p != crate::fs::NEW_CONNECTION
 }
 
+/// A bucket name (S3 / GCS, legacy upper case too): letters, digits, `.` `_` `-`, starting
+/// and ending with a letter or digit, at most 222 (GCS with dots).
+pub fn bucket_name(b: &str) -> bool {
+    let edge = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric());
+    b.len() <= 222
+        && edge(b.chars().next())
+        && edge(b.chars().last())
+        && b.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+}
+
 /// How a profile gets its credentials.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
@@ -324,6 +335,17 @@ impl Aws {
     fn get(&self, p: &str, k: &str) -> Option<String> {
         let c = self.creds.get(p).and_then(|s| s.get(k));
         c.or_else(|| self.conf_sec(p)?.get(k)).cloned()
+    }
+
+    /// The profile's own buckets (`bucket = a, b`): listed at its root when ListBuckets is
+    /// refused (an account with access to some buckets only). Bad names are dropped.
+    pub fn buckets(&self, p: &str) -> Vec<String> {
+        let v = self.get(p, "bucket").unwrap_or_default();
+        let names = v.split(|c: char| c == ',' || c.is_whitespace());
+        names
+            .filter(|b| bucket_name(b))
+            .map(str::to_owned)
+            .collect()
     }
 
     pub fn source(&self, p: &str) -> Source {
