@@ -4,6 +4,17 @@ User-facing changes per release. The release workflows copy the `## vX.Y.Z` sect
 GitHub release notes (app: the whole section; plugins: its `### Plugins` part) and refuse to
 publish a tag that has no section here. Add the section in the version-bump commit.
 
+## v0.0.75
+
+### App
+- Google Cloud Storage: right-click a saved connection in the gs:// list > "Edit connection..." opens the connection form filled in with its settings (rename included). The saved secret is never shown; leave the field empty to keep it.
+- A drive or volume root now shows its path instead of an empty name in the Finder Tags title, the Remove quarantine prompt and drag-and-drop messages.
+- Internal cleanup: dialogs, background workers, macOS file attributes and the administrator copy share one implementation each (no other behaviour change).
+
+### Plugins
+- gdrive 0.1.5 / onedrive 0.1.7: file dates with a time zone offset are read correctly.
+- s3 0.4.13, gcs 0.1.6, sevenzip 0.1.8, vault 0.1.5, vcenter 0.1.7, videopreview 0.1.4: shared helper code (no behaviour change).
+
 ## v0.0.74
 
 ### App
