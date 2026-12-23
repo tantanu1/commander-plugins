@@ -33,12 +33,13 @@ use crate::config::{self, Bookmarks, Target};
 use crate::soap::{Client, Mo, Obj, X, el};
 use commander_plugin_abi::auth::Expired;
 use commander_plugin_abi::glue::{Cancel, Error, Item, Result, part_name, valid_name};
+use commander_plugin_abi::lock;
 use commander_plugin_abi::url::pct_encode;
 use commander_plugin_abi::{self as abi, archive_url};
 use std::collections::HashMap;
 use std::io::{Read, Seek, Write};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
@@ -463,7 +464,7 @@ impl Vc {
 
     fn dcs(&self, fresh: bool) -> Result<Arc<Dcs>> {
         let c = self.conn()?;
-        let mut g = c.dcs.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut g = lock(&c.dcs);
         if let Some((at, v)) = g.as_ref()
             && !fresh
             && at.elapsed() < INV_TTL
@@ -492,12 +493,7 @@ impl Vc {
 
     fn datastores(&self, dc: &str, fresh: bool) -> Result<Arc<Vec<Ds>>> {
         let c = self.conn()?;
-        if let Some((at, v)) = c
-            .inv
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(dc)
-            .and_then(|i| i.ds.as_ref())
+        if let Some((at, v)) = lock(&c.inv).get(dc).and_then(|i| i.ds.as_ref())
             && !fresh
             && at.elapsed() < INV_TTL
         {
@@ -516,19 +512,14 @@ impl Vc {
                 })
                 .collect();
         let v = Arc::new(v);
-        let mut g = c.inv.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut g = lock(&c.inv);
         g.entry(dc.to_owned()).or_default().ds = Some((Instant::now(), Arc::clone(&v)));
         Ok(v)
     }
 
     fn vms(&self, dc: &str, fresh: bool) -> Result<Arc<Vec<Vm>>> {
         let c = self.conn()?;
-        if let Some((at, v)) = c
-            .inv
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(dc)
-            .and_then(|i| i.vms.as_ref())
+        if let Some((at, v)) = lock(&c.inv).get(dc).and_then(|i| i.vms.as_ref())
             && !fresh
             && at.elapsed() < INV_TTL
         {
@@ -554,7 +545,7 @@ impl Vc {
             }
         }
         let v = Arc::new(v);
-        let mut g = c.inv.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut g = lock(&c.inv);
         g.entry(dc.to_owned()).or_default().vms = Some((Instant::now(), Arc::clone(&v)));
         Ok(v)
     }
@@ -650,7 +641,7 @@ impl Vc {
                     false => file(
                         name,
                         f.str("fileSize").parse().unwrap_or(0),
-                        crate::soap::parse_time(f.str("modification")),
+                        commander_plugin_abi::time::parse_rfc3339(f.str("modification")),
                     ),
                 }
             })
@@ -818,9 +809,9 @@ impl Vc {
                 if !valid_name(name) {
                     continue;
                 }
-                let mtime = f
-                    .get("attributes")
-                    .and_then(|a| crate::soap::parse_time(a.str("modificationTime")));
+                let mtime = f.get("attributes").and_then(|a| {
+                    commander_plugin_abi::time::parse_rfc3339(a.str("modificationTime"))
+                });
                 out.push(match f.str("type") {
                     "directory" => Item::dir(name),
                     t => Item {

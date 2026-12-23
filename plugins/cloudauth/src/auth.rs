@@ -40,9 +40,7 @@ pub fn update_accounts<T>(
     p: &Path,
     f: impl FnOnce(&mut Accounts) -> T,
 ) -> Result<T> {
-    let _g = FILE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _g = crate::lock(&FILE);
     let mut a = load_accounts(p)?;
     let out = f(&mut a);
     save_accounts(prov, p, &a)?;

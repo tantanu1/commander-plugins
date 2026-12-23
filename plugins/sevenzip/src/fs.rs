@@ -5,13 +5,14 @@ use crate::exe::{self, Done, Engine, Op};
 use crate::slt::{self, Ent, Tree};
 use commander_plugin_abi::archive_url;
 use commander_plugin_abi::glue::{self, Error, Item, Result};
+use commander_plugin_abi::lock;
 use commander_plugin_abi::names::is_device_name;
 use commander_plugin_abi::stage::Stage;
 use commander_plugin_abi::{AUTH, DENIED, EXISTS, INVALID, IO, NOT_EMPTY, NOT_FOUND, UNSUPPORTED};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 pub const SCHEME: &str = "sevenzip://";
@@ -58,10 +59,6 @@ pub struct SevenZip {
     cache: Mutex<Option<(Stamp, Arc<Tree>)>>,
     /// 7z rewrites the whole archive: one write at a time.
     writing: Mutex<()>,
-}
-
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn io_err(what: &str) -> impl FnOnce(io::Error) -> Error + '_ {

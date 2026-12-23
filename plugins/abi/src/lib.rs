@@ -23,6 +23,14 @@ pub mod stage;
 pub mod time;
 #[cfg(feature = "glue")]
 pub mod url;
+#[cfg(all(windows, feature = "stage"))]
+pub mod wide;
+
+/// The lock, even if a thread panicked holding it (its data is still the last value written).
+#[cfg(feature = "stage")]
+pub fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 use core::ffi::c_void;
 use core::mem::{offset_of, size_of};

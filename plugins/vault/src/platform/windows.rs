@@ -1,6 +1,7 @@
 //! Windows: TPM via CNG (Platform Crypto Provider). Process hardening and the session-lock /
 //! suspend events are the host's (docs/VAULT-PLUGIN-DESIGN.md 2).
 use commander_plugin_abi as abi;
+use commander_plugin_abi::wide::to_wide;
 use std::ffi::c_void;
 use std::io;
 use std::ptr::null_mut;
@@ -40,10 +41,6 @@ fn check(status: HRESULT) -> io::Result<()> {
 
 fn is_missing_key(e: &io::Error) -> bool {
     matches!(e.raw_os_error(), Some(c) if c == NTE_BAD_KEYSET || c == NTE_NOT_FOUND)
-}
-
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 fn provider() -> io::Result<Handle> {
@@ -98,7 +95,7 @@ pub(super) fn tpm_available() -> bool {
 
 pub(super) fn tpm_seal(key_name: &str, secret: &[u8; 32]) -> io::Result<Vec<u8>> {
     let prov = provider()?;
-    let name = wide(key_name);
+    let name = to_wide(key_name);
     let (key, created) = match open_key(&prov, &name) {
         Err(e) if is_missing_key(&e) => (create_key(&prov, &name)?, true),
         other => (other?, false),
@@ -155,7 +152,7 @@ pub(super) fn tpm_unseal(key_name: &str, wrapped: &[u8]) -> io::Result<Zeroizing
     let len = u32::try_from(wrapped.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "wrapped secret too large"))?;
     let prov = provider()?;
-    let key = open_key(&prov, &wide(key_name))?;
+    let key = open_key(&prov, &to_wide(key_name))?;
     let pad = oaep();
     let pad_ptr: *const c_void = (&raw const pad).cast();
     let flags = NCRYPT_PAD_OAEP_FLAG | NCRYPT_SILENT_FLAG;
@@ -189,7 +186,7 @@ pub(super) fn tpm_unseal(key_name: &str, wrapped: &[u8]) -> io::Result<Zeroizing
 
 pub(super) fn tpm_delete(key_name: &str) -> io::Result<()> {
     let prov = provider()?;
-    let key = match open_key(&prov, &wide(key_name)) {
+    let key = match open_key(&prov, &to_wide(key_name)) {
         Err(e) if is_missing_key(&e) => return Ok(()),
         other => other?,
     };
@@ -217,6 +214,6 @@ mod tests {
         assert!(is_missing_key(&io::Error::from_raw_os_error(NTE_NOT_FOUND)));
         assert!(!is_missing_key(&io::Error::from_raw_os_error(5)));
         assert!(check(0).is_ok());
-        assert_eq!(wide("ab"), [97, 98, 0]);
+        assert_eq!(to_wide("ab"), [97, 98, 0]);
     }
 }

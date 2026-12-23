@@ -4,9 +4,10 @@
 //! here.
 use crate::config::Target;
 use commander_plugin_abi::glue::{self, Error, Result};
+use commander_plugin_abi::lock;
 use commander_plugin_abi::{self as abi, Status};
 use std::io::Read;
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use zeroize::Zeroizing;
 
@@ -202,31 +203,6 @@ pub fn parse_reply(text: &str) -> std::result::Result<X, std::result::Result<Fau
     Err(Ok(Fault::of(first.str("faultstring"), detail)))
 }
 
-/// `2026-12-04T14:18:32.123Z` / `...+02:00` -> unix ns.
-pub fn parse_time(s: &str) -> Option<i64> {
-    let (date, time) = s.trim().split_once('T')?;
-    let mut d = date.splitn(3, '-').map(|x| x.parse::<i64>().ok());
-    let (y, mo, da) = (d.next()??, d.next()??, d.next()??);
-    let (clock, off) = match time.find(['Z', '+', '-']) {
-        Some(i) => time.split_at(i),
-        None => (time, ""),
-    };
-    let off_s = match off.as_bytes().first() {
-        Some(b'+' | b'-') => {
-            let (h, m) = off[1..].split_once(':').unwrap_or((&off[1..], "0"));
-            let s = h.parse::<i64>().ok()? * 3600 + m.parse::<i64>().ok()? * 60;
-            if off.starts_with('-') { -s } else { s }
-        }
-        _ => 0,
-    };
-    let (hms, frac) = clock.split_once('.').unwrap_or((clock, ""));
-    let mut t = hms.splitn(3, ':').map(|x| x.parse::<i64>().ok());
-    let (h, mi, sec) = (t.next()??, t.next()??, t.next()??);
-    let ns: i64 = format!("{:0<9}", &frac[..frac.len().min(9)]).parse().ok()?;
-    let days = commander_plugin_abi::glue::days_from_civil(y, mo, da);
-    Some((days * 86_400 + h * 3600 + mi * 60 + sec - off_s) * 1_000_000_000 + ns)
-}
-
 /// The service's well-known managers (from `RetrieveServiceContent`).
 #[derive(Debug, Clone, Default)]
 pub struct Sc {
@@ -320,10 +296,7 @@ impl Client {
     }
 
     fn cookie(&self) -> Option<Zeroizing<String>> {
-        self.cookie
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        lock(&self.cookie).clone()
     }
 
     /// One SOAP POST with the current session cookie; `Ok(Err(fault))` = a SOAP fault.
@@ -412,19 +385,19 @@ impl Client {
     }
 
     fn set_cookie(&self, c: Zeroizing<String>) {
-        *self.cookie.lock().unwrap_or_else(PoisonError::into_inner) = Some(c);
+        *lock(&self.cookie) = Some(c);
     }
 
     /// Log in (a fresh session cookie); a refused password asks again.
     pub fn login(&self) -> Result<()> {
-        let _one = self.relogin.lock().unwrap_or_else(PoisonError::into_inner);
+        let _one = lock(&self.relogin);
         self.login_locked()
     }
 
     /// Log in again after a request sent with `failed` lost its session, unless another
     /// thread already did meanwhile (the cookie changed): one Login for parallel calls.
     fn renew(&self, failed: Option<&Zeroizing<String>>) -> Result<()> {
-        let _one = self.relogin.lock().unwrap_or_else(PoisonError::into_inner);
+        let _one = lock(&self.relogin);
         match self.cookie() {
             Some(now) if Some(&now) != failed => Ok(()),
             _ => self.login_locked(),
@@ -726,19 +699,7 @@ mod tests {
     }
 
     #[test]
-    fn times_and_escapes() {
-        assert_eq!(parse_time("1970-01-01T00:00:01Z"), Some(1_000_000_000));
-        assert_eq!(parse_time("1970-01-01T00:00:01.5Z"), Some(1_500_000_000));
-        assert_eq!(parse_time("1970-01-01T02:00:00+02:00"), Some(0));
-        assert_eq!(
-            parse_time("1970-01-01T00:00:00-01:30"),
-            Some(5400 * 1_000_000_000)
-        );
-        assert_eq!(
-            parse_time("2026-12-04T14:18:32"),
-            Some(1_796_393_912 * 1_000_000_000)
-        );
-        assert_eq!(parse_time("nope"), None);
+    fn escapes() {
         assert_eq!(esc("a<b>&\"'"), "a&lt;b&gt;&amp;&quot;&apos;");
         assert_eq!(Mo::new("T", "v&").xml("o"), "<o type=\"T\">v&amp;</o>");
     }

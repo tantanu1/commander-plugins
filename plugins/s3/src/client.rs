@@ -8,7 +8,7 @@ use commander_plugin_abi::{self as abi, Status};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{Condvar, Mutex, PoisonError};
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ureq::http::Request;
 
@@ -34,6 +34,11 @@ impl Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// The credentials were refused or have expired.
+pub(crate) fn is_auth(status: Status) -> bool {
+    matches!(status, abi::AUTH | abi::AUTH_EXPIRED)
+}
 
 /// One request. Headers: lowercase; `x-amz-*` are signed, the rest (range) sent as is.
 pub struct Req<'a> {
@@ -210,6 +215,8 @@ const OPEN: f64 = 256.0;
 pub(crate) struct Gate {
     st: Mutex<GateState>,
     cv: Condvar,
+    /// How often a waiter looks at its stop flag (`None`: 50 ms).
+    poll: Option<Duration>,
 }
 
 #[derive(Default)]
@@ -231,12 +238,26 @@ impl Drop for Permit<'_> {
 }
 
 impl Gate {
+    /// `n` (at least 1) at once; the limit stays (no [`Gate::slow_down`] / [`Gate::ok`]).
+    pub(crate) fn fixed(n: usize, poll: Duration) -> Self {
+        let st = GateState {
+            limit: Some(n.max(1) as f64),
+            ..GateState::default()
+        };
+        Self {
+            st: Mutex::new(st),
+            poll: Some(poll),
+            ..Self::default()
+        }
+    }
+
     fn state(&self) -> std::sync::MutexGuard<'_, GateState> {
         crate::lock(&self.st)
     }
 
     /// Waits for room; `None` once `stop` is set.
     pub(crate) fn enter(&self, stop: Option<&AtomicBool>) -> Option<Permit<'_>> {
+        let poll = self.poll.unwrap_or(Duration::from_millis(50));
         let mut s = self.state();
         while s
             .limit
@@ -245,9 +266,7 @@ impl Gate {
             if stop.is_some_and(|f| f.load(Relaxed)) {
                 return None;
             }
-            s = (self.cv.wait_timeout(s, Duration::from_millis(50)))
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
+            s = crate::wait_timeout(&self.cv, s, poll);
         }
         s.active += 1;
         Some(Permit(self))
@@ -645,9 +664,7 @@ impl Client {
         let status = status_of(http, code, temp);
         let msg = match (status, &self.cfg.auth) {
             // A Google account the server refuses (401, after one renewal): sign in again.
-            (_, Auth::Google(g))
-                if http == 401 || matches!(status, abi::AUTH | abi::AUTH_EXPIRED) =>
-            {
+            (_, Auth::Google(g)) if http == 401 || is_auth(status) => {
                 let e = g.expired(&msg);
                 return Error { http, ..e };
             }

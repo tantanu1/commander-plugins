@@ -811,12 +811,12 @@ fn wait_for_peak(most: &AtomicUsize, n: usize) {
 
 #[test]
 fn slots_cap_part_copies_across_objects() {
-    let slots = Slots::new(3);
+    let slots = Gate::fixed(3, POLL);
     let (now, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let items: Vec<usize> = (0..30).collect();
     let stop = AtomicBool::new(false);
     par_each(&items, 10, &stop, &|| false, |_, s| {
-        let _slot = slots.take(s).unwrap();
+        let _slot = slots.enter(Some(s)).unwrap();
         let n = now.fetch_add(1, Relaxed) + 1;
         most.fetch_max(n, Relaxed);
         wait_for_peak(&most, 3);
@@ -826,9 +826,9 @@ fn slots_cap_part_copies_across_objects() {
     });
     assert_eq!(most.load(Relaxed), 3);
     let stop = AtomicBool::new(true);
-    let empty = Slots::new(1);
-    let _held = empty.take(&AtomicBool::new(false)).unwrap();
-    assert!(empty.take(&stop).is_none(), "a stop ends the wait");
+    let empty = Gate::fixed(1, POLL);
+    let _held = empty.enter(Some(&AtomicBool::new(false))).unwrap();
+    assert!(empty.enter(Some(&stop)).is_none(), "a stop ends the wait");
 }
 
 /// F5 inside a mount: a server-side CopyObject, the source stays; an existing target or a

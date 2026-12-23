@@ -6,8 +6,8 @@
 //! never set: it is process-wide (Commander and every other plugin would see it) and VLC 3's
 //! libvlc_new has no plugin-path option.
 use crate::logic::{self, HOST_MACHINE};
+use commander_plugin_abi::wide::to_wide;
 use std::ffi::{c_char, c_int, c_void};
-use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use windows_sys::Win32::Foundation::HMODULE;
@@ -93,10 +93,6 @@ fn load_first(dirs: &[PathBuf]) -> Result<Vlc, String> {
     Err(format!("libVLC not found ({})", why.join("; ")))
 }
 
-fn wide(p: &Path) -> Vec<u16> {
-    p.as_os_str().encode_wide().chain([0]).collect()
-}
-
 /// Both DLLs exist and are built for this CPU (a 32-bit VLC never loads in 64-bit Commander).
 fn check(dir: &Path) -> Result<(), String> {
     for name in ["libvlc.dll", "libvlccore.dll"] {
@@ -119,7 +115,7 @@ fn check(dir: &Path) -> Result<(), String> {
 
 fn load(dir: &Path) -> Result<Vlc, String> {
     check(dir)?;
-    let path = wide(&dir.join("libvlc.dll"));
+    let path = to_wide(dir.join("libvlc.dll"));
     // libvlccore.dll is found next to libvlc.dll (DLL_LOAD_DIR). Never freed: libVLC threads
     // may outlive any window.
     // SAFETY: NUL-terminated path; runs libVLC's initializers (trusted, checked CPU).

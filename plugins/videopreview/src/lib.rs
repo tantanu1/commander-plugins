@@ -30,22 +30,11 @@ fn settings() -> logic::Settings {
 #[allow(clippy::missing_safety_doc)]
 mod exports {
     use crate::{logic, ui};
+    use commander_plugin_abi::wide::from_wide;
     use std::ffi::CStr;
     use std::panic::catch_unwind;
     use std::path::PathBuf;
     use windows_sys::Win32::Foundation::HWND;
-
-    /// `None`: the host passed no string.
-    fn from_wide(p: *const u16) -> Option<PathBuf> {
-        if p.is_null() {
-            return None;
-        }
-        // SAFETY: host passes a NUL-terminated UTF-16 string.
-        let len = (0..).take_while(|&i| unsafe { *p.add(i) } != 0).count();
-        // SAFETY: `len` units are readable.
-        let s = unsafe { std::slice::from_raw_parts(p, len) };
-        Some(PathBuf::from(String::from_utf16_lossy(s)))
-    }
 
     fn from_ansi(p: *const u8) -> Option<PathBuf> {
         if p.is_null() {
@@ -75,7 +64,8 @@ mod exports {
 
     #[unsafe(no_mangle)]
     pub unsafe extern "system" fn ListLoadW(parent: HWND, file: *const u16, _flags: i32) -> HWND {
-        load(parent, from_wide(file))
+        // SAFETY: the host passes null or a NUL-terminated UTF-16 string.
+        load(parent, unsafe { from_wide(file) })
     }
 
     #[unsafe(no_mangle)]
@@ -90,7 +80,8 @@ mod exports {
         file: *const u16,
         _flags: i32,
     ) -> i32 {
-        next(win, from_wide(file))
+        // SAFETY: as in `ListLoadW`.
+        next(win, unsafe { from_wide(file) })
     }
 
     #[unsafe(no_mangle)]

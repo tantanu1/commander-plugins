@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 /// A vault the user created or opened: only its name and folder are ever persisted.
@@ -59,11 +59,11 @@ fn begin_unlock() -> u64 {
 }
 
 fn reg() -> MutexGuard<'static, Reg> {
-    REG.lock().unwrap_or_else(PoisonError::into_inner)
+    commander_plugin_abi::lock(&REG)
 }
 
 fn guard(s: &Slot) -> MutexGuard<'_, Option<UnlockedVault>> {
-    s.vault.lock().unwrap_or_else(PoisonError::into_inner)
+    commander_plugin_abi::lock(&s.vault)
 }
 
 /// Abort `s`'s streams, then wait for its running op and wipe it.

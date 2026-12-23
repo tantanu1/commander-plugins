@@ -13,14 +13,22 @@ mod verify;
 mod xml;
 
 use client::{Error, Result};
+pub(crate) use commander_plugin_abi::lock;
 use commander_plugin_abi::{self as abi, glue};
 use fs::{Item, Lister, S3, Writer};
 use std::io::Read;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, MutexGuard, PoisonError};
+use std::time::Duration;
 
-/// The lock, even if a thread panicked holding it (its data is still the last value written).
-pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
+/// `cv.wait_timeout`, going on if a thread panicked holding the lock.
+pub(crate) fn wait_timeout<'a, T>(
+    cv: &Condvar,
+    g: MutexGuard<'a, T>,
+    t: Duration,
+) -> MutexGuard<'a, T> {
+    cv.wait_timeout(g, t)
+        .unwrap_or_else(PoisonError::into_inner)
+        .0
 }
 
 impl From<Error> for glue::Error {

@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 /// Serializes this process's list writes (first-run import, [`update`]): two threads never
 /// re-read + write over each other. Other processes: the atomic rename (last one wins, each
@@ -22,7 +22,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 static WRITE: Mutex<()> = Mutex::new(());
 
 fn write_lock() -> MutexGuard<'static, ()> {
-    WRITE.lock().unwrap_or_else(PoisonError::into_inner)
+    commander_plugin_abi::lock(&WRITE)
 }
 
 /// Auto-lock default and bounds (plugin.toml `[settings]` `lock_minutes`).

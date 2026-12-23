@@ -351,11 +351,7 @@ impl Parallel {
             if let Some(r) = st.done.remove(&i) {
                 return r.map_err(io_err);
             }
-            st = self
-                .sh
-                .cv
-                .wait_timeout(st, POLL)
-                .map_or_else(|e| e.into_inner().0, |(st, _)| st);
+            st = crate::wait_timeout(&self.sh.cv, st, POLL);
         }
     }
 }

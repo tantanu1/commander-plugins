@@ -17,11 +17,13 @@
 //! changes happen while no player is borrowed.
 use crate::libvlc::{self, Vlc};
 use crate::logic::{self, Part, Retire};
+use commander_plugin_abi::lock;
+use commander_plugin_abi::wide::to_wide;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -105,10 +107,6 @@ const ICON: u32 = 0xFFF2_F2F2;
 
 const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     r as u32 | (g as u32) << 8 | (b as u32) << 16
-}
-
-fn w(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain([0]).collect()
 }
 
 fn ms(at: Instant) -> u64 {
@@ -242,7 +240,7 @@ fn classes() -> bool {
         let inst = module().0 as _;
         type Proc = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
         let reg = |name: &str, proc_: Proc, style: u32| {
-            let name = w(name);
+            let name = to_wide(name);
             let wc = WNDCLASSW {
                 style,
                 lpfnWndProc: Some(proc_),
@@ -269,7 +267,7 @@ fn classes() -> bool {
 fn park() -> HWND {
     static PARK: OnceLock<isize> = OnceLock::new();
     *PARK.get_or_init(|| {
-        let class = w(VIDEO_CLASS);
+        let class = to_wide(VIDEO_CLASS);
         // SAFETY: our class; never shown, kept for the process.
         unsafe {
             CreateWindowExW(
@@ -329,7 +327,7 @@ fn retire(s: Session) {
                 ShowWindow(s.video, SW_HIDE);
                 SetParent(s.video, park());
             }
-            let tx = reaper().lock().unwrap_or_else(PoisonError::into_inner);
+            let tx = lock(reaper());
             // No reaper thread (cannot happen): leak player and window, never free a window
             // a live player still draws into.
             let _ = tx.send((mp, s.video as isize));
@@ -348,7 +346,7 @@ fn player<'a>(h: HWND) -> Option<&'a mut Player> {
 
 /// A child window (`style` says whether it starts visible).
 fn child(parent: HWND, class: &str, text: &str, style: u32) -> HWND {
-    let (c, t) = (w(class), w(text));
+    let (c, t) = (to_wide(class), to_wide(text));
     // SAFETY: a child of our window.
     unsafe {
         CreateWindowExW(
@@ -419,10 +417,10 @@ pub fn load(parent: HWND, file: &Path) -> HWND {
     if !classes() {
         return std::ptr::null_mut();
     }
-    let prop = w(QUICK_VIEW_PROP);
+    let prop = to_wide(QUICK_VIEW_PROP);
     // SAFETY: a property read on the host's window.
     let quick = !unsafe { GetPropW(parent, prop.as_ptr()) }.is_null();
-    let class = w(VIEW_CLASS);
+    let class = to_wide(VIEW_CLASS);
     let mut r = RECT::default();
     // SAFETY: the host's window, our class.
     let main = unsafe {
@@ -451,7 +449,7 @@ pub fn load(parent: HWND, file: &Path) -> HWND {
         d => d as i32,
     };
     let face = |pt: i32, weight: i32| {
-        let n = w("Segoe UI");
+        let n = to_wide("Segoe UI");
         // SAFETY: a plain font; deleted at WM_NCDESTROY.
         unsafe {
             CreateFontW(
@@ -599,7 +597,7 @@ fn toggle_full(main: HWND) {
             // SAFETY: a valid struct.
             unsafe { GetMonitorInfoW(mon, &mut mi) };
             let m = mi.rcMonitor;
-            let class = w(FULL_CLASS);
+            let class = to_wide(FULL_CLASS);
             // SAFETY: our class, owned by the host's top-level window.
             let popup = unsafe {
                 CreateWindowExW(
@@ -713,7 +711,7 @@ impl Player {
                 }
             }
             None => {
-                let t = w(&format!("{title}\n(libVLC cannot open this file)"));
+                let t = to_wide(format!("{title}\n(libVLC cannot open this file)"));
                 // SAFETY: our window, NUL-terminated text.
                 unsafe { SetWindowTextW(video, t.as_ptr()) };
             }
@@ -1127,7 +1125,7 @@ impl Player {
         let rail_x = b.rail_l + (f * (b.rail_r - b.rail_l) as f32) as i32;
         let x = (rail_x - tw / 2).clamp(0, (width - tw).max(0));
         let y = bar_top - th - px(4);
-        let wt = w(&text);
+        let wt = to_wide(&text);
         // SAFETY: our child; the region is owned by the window after SetWindowRgn.
         unsafe {
             SetWindowTextW(self.tip, wt.as_ptr());
@@ -1160,7 +1158,7 @@ impl Player {
         if let Some(g) = Gfx::new(mem) {
             self.draw_shapes(&g, &b);
         }
-        let text = w(&self.time_text());
+        let text = to_wide(self.time_text());
         let mut tr = RECT {
             left: b.time.l,
             top: b.time.t,

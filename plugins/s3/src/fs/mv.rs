@@ -7,13 +7,13 @@
 //! rejected credentials or an outage ([`BROKEN`] failures in a row) stop it. The error says what did not move. Objects over 5 GiB (CopyObject's limit) copy in parts on S3
 //! (UploadPartCopy); GCS copies any size in one request.
 use super::{Flavor, Obj, Store, lock, part_size};
-use crate::client::{Error, Req, Result};
+use crate::client::{Error, Gate, Req, Result, is_auth};
 use crate::settings::MIB;
 use crate::xml;
 use commander_plugin_abi as abi;
 use commander_plugin_abi::url::pct_encode;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Condvar, Mutex, PoisonError, mpsc};
+use std::sync::{Mutex, PoisonError, mpsc};
 use std::thread::ScopedJoinHandle;
 use std::time::Duration;
 
@@ -58,47 +58,6 @@ pub(super) fn par_each<T: Sync, R: Send>(
     });
     let done = |m: Mutex<_>| m.into_inner().unwrap_or_else(PoisonError::into_inner);
     out.into_iter().map(done).collect()
-}
-
-/// Part copies in flight across every object of one move: big objects copied at once
-/// share `max(parallel_files, upload_parallel)` UploadPartCopy requests, never their product.
-pub(super) struct Slots {
-    free: Mutex<usize>,
-    cv: Condvar,
-}
-
-/// One taken slot, given back on drop.
-struct Slot<'a>(&'a Slots);
-
-impl Drop for Slot<'_> {
-    fn drop(&mut self) {
-        *lock(&self.0.free) += 1;
-        self.0.cv.notify_one();
-    }
-}
-
-impl Slots {
-    pub(super) fn new(n: usize) -> Self {
-        Self {
-            free: Mutex::new(n.max(1)),
-            cv: Condvar::new(),
-        }
-    }
-
-    /// Waits for a slot; `None` once `stop` is set.
-    fn take(&self, stop: &AtomicBool) -> Option<Slot<'_>> {
-        let mut free = lock(&self.free);
-        while *free == 0 {
-            if stop.load(Relaxed) {
-                return None;
-            }
-            free = (self.cv.wait_timeout(free, POLL))
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
-        }
-        *free -= 1;
-        Some(Slot(self))
-    }
 }
 
 /// Headers of a HEAD answer a multipart copy sets on the new object (CopyObject keeps them
@@ -148,11 +107,6 @@ impl Failed {
             self.first.push((key, e));
         }
     }
-}
-
-/// Every further object would fail the same way: the move stops and asks for a login.
-fn is_auth(e: &Error) -> bool {
-    matches!(e.status, abi::AUTH | abi::AUTH_EXPIRED)
 }
 
 /// The connection or the server failed, not this object (a refused request is not one).
@@ -242,7 +196,7 @@ impl Store {
         fb: &str,
         o: &Obj,
         (tb, tk): (&str, &str),
-        (stop, slots): (&AtomicBool, &Slots),
+        (stop, slots): (&AtomicBool, &Gate),
     ) -> Result<()> {
         if o.key.ends_with('/') && o.size == 0 {
             let r = Req::new("PUT", Some(tb), tk).stop(stop);
@@ -263,7 +217,7 @@ impl Store {
         (fb, fk): (&str, &str),
         size: u64,
         (tb, tk): (&str, &str),
-        (stop, slots): (&AtomicBool, &Slots),
+        (stop, slots): (&AtomicBool, &Gate),
     ) -> Result<()> {
         let t = self.tuning();
         let part = part_size(size, t.up_part.max(64 * MIB));
@@ -292,7 +246,7 @@ impl Store {
             &inner,
             &|| stop.load(Relaxed),
             |&(a, z), s| {
-                let Some(_slot) = slots.take(s) else {
+                let Some(_slot) = slots.enter(Some(s)) else {
                     return Err(cancel_error());
                 };
                 let n = a / part + 1;
@@ -411,7 +365,7 @@ impl Store {
             size,
             mtime: None,
         };
-        let slots = Slots::new(self.tuning().up_parallel);
+        let slots = Gate::fixed(self.tuning().up_parallel, POLL);
         let stop = AtomicBool::new(false);
         let mut r = par_each(&[o], 1, &stop, cancelled, |o, s| {
             self.copy_obj(fb, o, (tb, tk), (s, &slots))
@@ -478,7 +432,9 @@ impl Store {
     ) -> Result<()> {
         let t = self.tuning();
         let files = t.files;
-        let slots = &Slots::new(files.max(t.up_parallel));
+        // part copies in flight across every object of the move: big objects copied at once
+        // share `max(parallel_files, upload_parallel)` UploadPartCopy requests, never their product
+        let slots = &Gate::fixed(files.max(t.up_parallel), POLL);
         let stop = &AtomicBool::new(false);
         let (listed, moved) = (&AtomicUsize::new(0), &AtomicUsize::new(0));
         let (bytes_listed, bytes_copied) = (&AtomicU64::new(0), &AtomicU64::new(0));
@@ -491,7 +447,7 @@ impl Store {
         let broken: &Mutex<Option<Error>> = &Mutex::new(None);
         // an auth failure ends the move; its own text (with the login command) is reported
         let check_auth = &|e: &Error| {
-            if is_auth(e) {
+            if is_auth(e.status) {
                 lock(auth).get_or_insert_with(|| e.clone());
                 stop.store(true, Relaxed);
             }

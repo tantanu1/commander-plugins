@@ -1,5 +1,5 @@
 //! AWS SigV4 (header auth) + the URI encoding and date helpers it needs. No secrets in errors.
-use commander_plugin_abi::time::{civil_from_days, days_from_civil};
+use commander_plugin_abi::time::{civil_from_days, days_from_civil, parse_rfc3339};
 use commander_plugin_abi::url::pct_encode;
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
@@ -156,14 +156,9 @@ fn hms(t: &str) -> Option<(i64, i64, i64)> {
     Some((it.next()??, it.next()??, it.next()??))
 }
 
-/// ISO-8601 `2009-10-12T17:50:30.000Z` -> unix ns.
+/// ISO-8601 `2009-10-12T17:50:30.000Z` -> unix ns, whole seconds (like the HTTP date headers).
 pub fn parse_iso(s: &str) -> Option<i64> {
-    let (date, time) = s.split_once('T')?;
-    let mut d = date.splitn(3, '-').map(|x| x.parse::<i64>().ok());
-    let (y, mo, da) = (d.next()??, d.next()??, d.next()??);
-    let time = time.trim_end_matches('Z');
-    let (h, mi, sec) = hms(time.split('.').next()?)?;
-    Some(to_ns(y, mo, da, h, mi, sec))
+    parse_rfc3339(s).map(|ns| ns - ns.rem_euclid(1_000_000_000))
 }
 
 /// HTTP date `Wed, 21 Oct 2015 07:28:00 GMT` -> unix ns.
@@ -297,6 +292,7 @@ mod tests {
         let ns = 1_255_369_830 * 1_000_000_000;
         assert_eq!(parse_iso("2009-10-12T17:50:30.000Z"), Some(ns));
         assert_eq!(parse_iso("2009-10-12T17:50:30Z"), Some(ns));
+        assert_eq!(parse_iso("2009-10-12T17:50:30.999Z"), Some(ns), "seconds");
         assert_eq!(parse_http_date("Mon, 12 Oct 2009 17:50:30 GMT"), Some(ns));
         assert_eq!(parse_iso("garbage"), None);
         assert_eq!(parse_http_date("Mon, 12 Foo 2009 17:50:30 GMT"), None);

@@ -12,9 +12,10 @@
 //!   `lock_minutes` (settings) without a vault operation, then `revoke` + `notify`.
 use crate::{list, registry};
 use commander_plugin_abi::host::{self, Event, Events};
+use commander_plugin_abi::lock;
 use commander_plugin_abi::{self as abi, glue};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Longest timer sleep: a settings change or a missed wake applies within this.
@@ -42,10 +43,6 @@ pub(crate) fn reset_exiting() {
 /// Wake the timer now (an event locked vaults: sync the session). Never held across a call.
 static POKE: Mutex<bool> = Mutex::new(false);
 static WAKE: Condvar = Condvar::new();
-
-fn lock<T>(m: &'static Mutex<T>) -> MutexGuard<'static, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 /// `secure_session` matches "some vault is unlocked". Worker / plugin threads only.
 pub fn sync_session() {

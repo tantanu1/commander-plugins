@@ -6,7 +6,6 @@ pub mod cache;
 pub mod http;
 
 use commander_plugin_abi::{self as abi, glue::Error};
-use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// Root pseudo folder: opening it (or its right-click action) starts a browser sign-in.
 pub const SIGN_IN: &str = "<Sign in>";
@@ -32,31 +31,8 @@ impl Provider {
     }
 }
 
-pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// RFC 3339 / ISO 8601 UTC (`2024-01-02T03:04:05[.123]Z`) -> unix ns.
-pub fn parse_time(s: &str) -> Option<i64> {
-    let n = |a: usize, b: usize| s.get(a..b)?.parse::<i64>().ok();
-    let (y, mo, d, h, mi, se) = (
-        n(0, 4)?,
-        n(5, 7)?,
-        n(8, 10)?,
-        n(11, 13)?,
-        n(14, 16)?,
-        n(17, 19)?,
-    );
-    let frac = s
-        .get(19..)
-        .and_then(|f| f.strip_prefix('.'))
-        .map_or(0, |f| {
-            let digits: String = f.chars().take_while(char::is_ascii_digit).take(9).collect();
-            format!("{digits:0<9}").parse().unwrap_or(0)
-        });
-    let days = abi::time::days_from_civil(y, mo, d);
-    Some(((days * 86_400 + h * 3600 + mi * 60 + se) * 1_000_000_000) + frac)
-}
+pub use abi::lock;
+pub use abi::time::parse_rfc3339 as parse_time;
 
 #[cfg(test)]
 mod tests {
