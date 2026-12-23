@@ -4,6 +4,31 @@ User-facing changes per release. The release workflows copy the `## vX.Y.Z` sect
 GitHub release notes (app: the whole section; plugins: its `### Plugins` part) and refuse to
 publish a tag that has no section here. Add the section in the version-bump commit.
 
+## v0.0.73
+
+### App
+- macOS: Quick Look (Cmd+Opt+Y) previews the selected files; Finder tags can be viewed and edited.
+- macOS: copy, move and delete with administrator rights (asks for your password; Commander itself stays unprivileged).
+- macOS: much faster folder listing on big folders (one bulk call instead of one per file); Keychain can hold the vault's device key; video preview plugin works on macOS.
+- Copying: "not enough free space" stops the copy early with a clear message (how much more is needed) instead of failing file by file; a copy never writes through a symlink at the destination; failures in a batch are reported per file.
+- Google Cloud Storage: when your gcloud sign-in has expired, Commander offers "Sign in" and runs `gcloud auth login` for you.
+
+### Plugins
+- s3 0.4.11 / gcs 0.1.4: interrupted big uploads resume where they stopped (kept for 3 days); F8 on a folder deletes in bulk (like `aws s3 rm --recursive`); a folder move continues past failed files and reports them, and stops after 20 outage failures in a row; extra checks so a lost "upload complete" answer can never lose or duplicate data; faster checksums; gcloud sign-in prompt.
+- system 0.2.4: macOS support.
+- vault 0.1.3: optional macOS Keychain binding (a recovery key still opens the vault on a new Mac).
+- videopreview 0.1.2: macOS support (AVKit).
+- adb 0.1.5, docker 0.1.6, ftp 0.2.8, ftps 0.2.6, gdrive 0.1.3, onedrive 0.1.5, proxmox 0.1.4, registry 0.1.4, sevenzip 0.1.7, sftp 0.2.10, smb 0.1.10, vcenter 0.1.5, vmware-vms-disk 0.2.6, wsl 0.1.5: rebuilt for the new folder-delete and rename-progress host features.
+
+## v0.0.72
+
+### App
+- macOS/Linux: the command line finds programs set up in your shell profile (`code .`, nvm, pyenv, ~/bin) even when Commander is started from Finder, the Dock or a desktop launcher; F4 editor and "open with" too. A command that fails now shows its error in the panel instead of nothing.
+- gs:// / s3:// connection list: F8 / Del deletes a saved Google Cloud Storage connection (after a confirm; never touches buckets or files). S3 connections live in ~/.aws and are edited there.
+
+### Plugins
+- gcs 0.1.3 / s3 0.4.10: new Bucket field in the connection form, so accounts that can only see some buckets work (no project needed; "(unset)" handled). Opening a bucket only needs permission to list it. gcloud is found however it was installed (Homebrew, Google's installer, a folder added in ~/.zshrc), and gcloud update notices no longer break sign-in.
+
 ## v0.0.71
 
 ### App
