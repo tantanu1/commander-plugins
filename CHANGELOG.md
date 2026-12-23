@@ -4,6 +4,21 @@ User-facing changes per release. The release workflows copy the `## vX.Y.Z` sect
 GitHub release notes (app: the whole section; plugins: its `### Plugins` part) and refuse to
 publish a tag that has no section here. Add the section in the version-bump commit.
 
+## v0.0.74
+
+### App
+- macOS: one universal download (`commander-<version>-universal-apple-darwin.dmg`) runs natively on both Apple Silicon and Intel Macs; the per-chip downloads stay, and self-update keeps using them.
+- macOS: Files > Remove quarantine clears the "downloaded from the internet" flag from the selected files (optionally including subfolders; never follows links).
+- macOS: Find Files (Alt+F7) can use the Spotlight index for file names (opt-in checkbox; text inside files is still checked by reading them; results say "may be incomplete" because Spotlight skips hidden folders, app bundles and very new files).
+- Windows: copy/move with administrator rights refuses links and junctions inside the folders it works on, keeps files that changed during a move instead of deleting them, and keeps alternate data streams.
+- Fewer freezes: creating/removing folders, starting programs, the lister preview, Finder aliases, tags and selection files no longer block the window on a slow or hung drive.
+- Fix: the plugin registry window no longer traps the Tab key.
+
+### Plugins
+- s3 0.4.12 / gcs 0.1.5: a folder move stops safely if the listing returns a key outside the folder; a UTF-8 BOM in ~/.aws/credentials or config no longer hides the first profile.
+- gdrive 0.1.4 / onedrive 0.1.6: share one sign-in and account module (no behaviour change).
+- office 0.1.3, proxmox 0.1.5, sftp 0.2.11, smb 0.1.11, vault 0.1.4, vcenter 0.1.6, videopreview 0.1.3, vmware-vms-disk 0.2.7: shared helper code (no behaviour change).
+
 ## v0.0.73
 
 ### App
