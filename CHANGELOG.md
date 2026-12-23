@@ -4,6 +4,15 @@ User-facing changes per release. The release workflows copy the `## vX.Y.Z` sect
 GitHub release notes (app: the whole section; plugins: its `### Plugins` part) and refuse to
 publish a tag that has no section here. Add the section in the version-bump commit.
 
+## v0.0.72
+
+### App
+- macOS/Linux: the command line finds programs set up in your shell profile (`code .`, nvm, pyenv, ~/bin) even when Commander is started from Finder, the Dock or a desktop launcher; F4 editor and "open with" too. A command that fails now shows its error in the panel instead of nothing.
+- gs:// / s3:// connection list: F8 / Del deletes a saved Google Cloud Storage connection (after a confirm; never touches buckets or files). S3 connections live in ~/.aws and are edited there.
+
+### Plugins
+- gcs 0.1.3 / s3 0.4.10: new Bucket field in the connection form, so accounts that can only see some buckets work (no project needed; "(unset)" handled). Opening a bucket only needs permission to list it. gcloud is found however it was installed (Homebrew, Google's installer, a folder added in ~/.zshrc), and gcloud update notices no longer break sign-in.
+
 ## v0.0.71
 
 ### App
