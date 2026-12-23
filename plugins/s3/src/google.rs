@@ -7,9 +7,11 @@
 //! error text. Bucket listing also needs a project id (`x-goog-project-id`).
 use crate::client::Error;
 use crate::config::json_str;
+use crate::lock;
+use commander_plugin_abi::url::pct_encode;
 use commander_plugin_abi::{self as abi, auth::Expired};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
@@ -69,10 +71,6 @@ pub struct Google {
     adc: Option<PathBuf>,
     token_url: String,
     cache: Mutex<Slot>,
-}
-
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// An account / project value safe as one argv item and header value.
@@ -275,7 +273,7 @@ impl Google {
             body.push('&');
             body.push_str(k);
             body.push('=');
-            body.push_str(&crate::sign::uri_encode(v, true));
+            body.push_str(&pct_encode(v, false));
         }
         let agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
@@ -697,10 +695,17 @@ mod tests {
     fn a_sign_in_offer_is_not_served_to_later_requests() {
         let n = Arc::new(AtomicUsize::new(0));
         let calls = Arc::clone(&n);
+        // the failing fetch ends only once all 8 requests asked (the last may still be between its count and token(): 100 ms grace)
+        let asking = Arc::new(AtomicUsize::new(0));
+        let arrived = Arc::clone(&asking);
         let g = Arc::new(Google::fake(
             move |_: &[&str]| match calls.fetch_add(1, SeqCst) {
                 0 => {
-                    std::thread::sleep(Duration::from_millis(300));
+                    while arrived.load(SeqCst) < 8 {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    // the last one counted itself just before calling token()
+                    std::thread::sleep(Duration::from_millis(100));
                     Err(Run::Failed("Reauthentication required".into()))
                 }
                 _ => Ok("ya29.new\n".into()),
@@ -710,8 +715,11 @@ mod tests {
         ));
         let waiting: Vec<_> = (0..8)
             .map(|_| {
-                let g = Arc::clone(&g);
-                std::thread::spawn(move || g.token().unwrap_err())
+                let (g, asking) = (Arc::clone(&g), Arc::clone(&asking));
+                std::thread::spawn(move || {
+                    asking.fetch_add(1, SeqCst);
+                    g.token().unwrap_err()
+                })
             })
             .collect();
         for h in waiting {

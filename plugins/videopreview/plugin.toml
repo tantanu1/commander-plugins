@@ -6,7 +6,7 @@
 id = "videopreview"
 name = "Video preview"
 description = "Plays videos and audio in the Lister (F3) and quick view (Ctrl+Q), with play/pause, seek, volume and full screen. Windows: libVLC from VideoLAN; macOS: the system player."
-version = "0.1.2"
+version = "0.1.3"
 abi = 1
 transport = "dylib"
 kinds = ["wlx"]

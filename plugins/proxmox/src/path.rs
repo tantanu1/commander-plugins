@@ -6,6 +6,8 @@
 //! <node>/lxc/<vmid>-<name>/<key>.<fmt>    container volume (rootfs.raw, mp0.raw, ...)
 //! ```
 
+use commander_plugin_abi::url::pct_encode;
+
 /// Content types shown as folders of a storage, in this order.
 pub const CONTENT: [&str; 7] = [
     "iso", "vztmpl", "backup", "images", "rootdir", "snippets", "import",
@@ -282,18 +284,9 @@ pub fn upid_node(upid: &str) -> Option<&str> {
     upid.strip_prefix("UPID:")?.split(':').next()
 }
 
-/// RFC 3986 percent-encoding of everything but unreserved chars (path segments, form values).
+/// [`pct_encode`] of everything but unreserved chars (path segments).
 pub fn enc(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char)
-            }
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
+    pct_encode(s, false)
 }
 
 #[cfg(test)]

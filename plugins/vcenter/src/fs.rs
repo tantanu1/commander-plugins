@@ -33,6 +33,7 @@ use crate::config::{self, Bookmarks, Target};
 use crate::soap::{Client, Mo, Obj, X, el};
 use commander_plugin_abi::auth::Expired;
 use commander_plugin_abi::glue::{Cancel, Error, Item, Result, part_name, valid_name};
+use commander_plugin_abi::url::pct_encode;
 use commander_plugin_abi::{self as abi, archive_url};
 use std::collections::HashMap;
 use std::io::{Read, Seek, Write};
@@ -85,20 +86,6 @@ fn file(name: String, size: u64, mtime: Option<i64>) -> Item {
         link: false,
         ..Default::default()
     }
-}
-
-/// Percent-encode everything but RFC 3986 unreserved chars (and `/` when `slash`).
-fn pct(s: &str, slash: bool) -> String {
-    s.bytes().fold(String::new(), |mut o, b| {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                o.push(b as char)
-            }
-            b'/' if slash => o.push('/'),
-            _ => o.push_str(&format!("%{b:02X}")),
-        }
-        o
-    })
 }
 
 /// Last `/` segment and the rest (`""` parent at the top).
@@ -308,9 +295,9 @@ impl DsPath {
     fn url(&self, origin: &str) -> String {
         format!(
             "{origin}/folder/{}?dcPath={}&dsName={}",
-            pct(&self.rel, true),
-            pct(&self.dc, false),
-            pct(&self.ds, false)
+            pct_encode(&self.rel, true),
+            pct_encode(&self.dc, false),
+            pct_encode(&self.ds, false)
         )
     }
 

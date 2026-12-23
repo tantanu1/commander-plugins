@@ -3,7 +3,7 @@
 use crate::config::Flavor;
 use commander_plugin_abi as abi;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 pub const MIB: u64 = 1 << 20;
@@ -34,7 +34,7 @@ pub fn lease(unit: u64, want: usize) -> Lease {
 }
 
 fn lease_in(budget: &'static Mutex<u64>, cap: u64, unit: u64, want: usize) -> Lease {
-    let mut used = budget.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut used = crate::lock(budget);
     let free = cap.saturating_sub(*used) / unit.max(1);
     let n = want.min(usize::try_from(free).unwrap_or(usize::MAX));
     let bytes = n as u64 * unit;
@@ -56,7 +56,7 @@ impl Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        *self.budget.lock().unwrap_or_else(PoisonError::into_inner) -= self.bytes;
+        *crate::lock(self.budget) -= self.bytes;
     }
 }
 
@@ -185,7 +185,7 @@ impl Cache {
             .ok()
             .and_then(|m| Some((m.modified().ok()?, m.len())));
         let stamp = (path, meta);
-        let mut c = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut c = crate::lock(&self.0);
         match &*c {
             Some((s, t)) if *s == stamp => *t,
             _ => {

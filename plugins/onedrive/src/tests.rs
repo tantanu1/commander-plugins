@@ -36,6 +36,7 @@ fn resp(status: u16, body: impl Into<Vec<u8>>) -> Resp {
         status,
         retry_after: None,
         location: None,
+        range_end: None,
         body: Box::new(io::Cursor::new(body.into())),
     }
 }

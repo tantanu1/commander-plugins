@@ -10,18 +10,20 @@
 //!   host needs exact sizes up front, which an export (docx / xlsx) can't give without
 //!   downloading it during the listing. Shortcuts to folders are folder links.
 //! - Deletes go to the Drive trash.
-use crate::auth::{self, Accounts, Endpoints, Settings};
+use crate::auth::{self, Endpoints, Settings};
 use crate::http::{Req, Resp, Transport, enc};
+use cloudauth::auth::Accounts;
+use cloudauth::cache::{self, TokenCache};
+use cloudauth::lock;
+pub use cloudauth::{SIGN_IN, parse_time};
 use commander_plugin_abi::{self as abi, glue::Error, glue::Item, glue::Props, glue::Result};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-/// Root pseudo folder: opening it (or its right-click action) starts a browser sign-in.
-pub const SIGN_IN: &str = "<Sign in>";
 /// The account folders.
 pub const MY_DRIVE: &str = "My Drive";
 pub const SHARED: &str = "Shared with me";
@@ -55,10 +57,6 @@ fn err(st: abi::Status, msg: impl Into<String>) -> Error {
     Error::new(st, msg)
 }
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 fn cancelled_err() -> Error {
     err(abi::CANCELLED, "gdrive: cancelled")
 }
@@ -87,28 +85,6 @@ fn http_err(what: &str, status: u16, text: &str) -> Error {
         .filter(|s| !s.is_empty())
         .collect();
     err(st, format!("gdrive: {what}: {}", parts.join(" ")))
-}
-
-/// RFC 3339 UTC (`2024-01-02T03:04:05[.123]Z`) -> unix ns.
-pub fn parse_time(s: &str) -> Option<i64> {
-    let n = |a: usize, b: usize| s.get(a..b)?.parse::<i64>().ok();
-    let (y, mo, d, h, mi, se) = (
-        n(0, 4)?,
-        n(5, 7)?,
-        n(8, 10)?,
-        n(11, 13)?,
-        n(14, 16)?,
-        n(17, 19)?,
-    );
-    let frac = s
-        .get(19..)
-        .and_then(|f| f.strip_prefix('.'))
-        .map_or(0, |f| {
-            let digits: String = f.chars().take_while(char::is_ascii_digit).take(9).collect();
-            format!("{digits:0<9}").parse().unwrap_or(0)
-        });
-    let days = abi::glue::days_from_civil(y, mo, d);
-    Some(((days * 86_400 + h * 3600 + mi * 60 + se) * 1_000_000_000) + frac)
 }
 
 /// The bytes of a link file: a Windows internet shortcut to the item.
@@ -314,12 +290,6 @@ fn raw_candidates(seg: &str) -> Vec<&str> {
     v
 }
 
-/// A cached access token.
-struct Access {
-    token: String,
-    until: Instant,
-}
-
 /// Where a mount path points.
 #[derive(Debug, PartialEq, Eq)]
 pub enum At<'a> {
@@ -408,90 +378,26 @@ impl Urls {
 pub struct Session {
     http: Arc<dyn Transport>,
     token_url: String,
-    tokens: Option<PathBuf>,
+    auth: TokenCache,
     settings: fn() -> Settings,
     sleep: fn(Duration),
-    /// Access tokens (locked only to read / store one).
-    access: Mutex<HashMap<String, Access>>,
-    /// Held across a token refresh / sign-in / sign-out.
-    refreshing: Mutex<()>,
 }
 
 impl Session {
-    fn token_path(&self) -> Result<&PathBuf> {
-        self.tokens
-            .as_ref()
-            .ok_or_else(|| err(abi::IO, "gdrive: no config folder for the sign-ins"))
-    }
-
     pub fn accounts(&self) -> Result<Accounts> {
-        auth::load_accounts(self.token_path()?)
+        self.auth.accounts()
     }
 
-    fn cached(&self, acct: &str) -> Option<String> {
-        let map = lock(&self.access);
-        let a = map.get(acct).filter(|a| a.until > Instant::now())?;
-        Some(a.token.clone())
-    }
-
-    /// Access token of `acct`; `refused` = the token the last try sent and got a 401 for
-    /// (refresh, unless another request already did: then its new token). A refresh
-    /// blocks other refreshes, not requests with a valid cached token.
+    /// Access token of `acct` ([`TokenCache::token`]).
     fn token(&self, acct: &str, refused: Option<&str>) -> Result<String> {
-        let usable = |t: &String| refused != Some(t.as_str());
-        if let Some(t) = self.cached(acct).filter(usable) {
-            return Ok(t);
-        }
-        let _r = lock(&self.refreshing);
-        if let Some(t) = self.cached(acct).filter(usable) {
-            return Ok(t); // another thread just refreshed it
-        }
-        let expired = || {
-            err(
-                abi::AUTH_EXPIRED,
-                format!("gdrive: {acct}: signed out or expired: open {SIGN_IN} to sign in again"),
-            )
-        };
-        let rt = self.accounts()?.remove(acct).ok_or_else(expired)?;
-        let t =
-            auth::refresh(&*self.http, &(self.settings)(), &self.token_url, &rt).map_err(|e| {
-                match e.status {
-                    abi::AUTH_EXPIRED => expired(),
-                    _ => e,
-                }
-            })?;
-        if let Some(new) = t.refresh.filter(|n| *n != rt) {
-            auth::update_accounts(self.token_path()?, |a| {
-                // signed out meanwhile: stays out
-                if let Some(old) = a.get_mut(acct) {
-                    *old = new;
-                }
-            })?;
-        }
-        self.remember(acct, t.access.clone(), t.expires);
-        Ok(t.access)
+        self.auth.token(acct, refused, |rt| {
+            auth::refresh(&*self.http, &(self.settings)(), &self.token_url, rt)
+        })
     }
 
-    /// Cache an access token until 2 min before it expires.
-    fn remember(&self, acct: &str, token: String, expires: Instant) {
-        let until = expires
-            .checked_sub(Duration::from_secs(120))
-            .unwrap_or(expires);
-        lock(&self.access).insert(acct.to_owned(), Access { token, until });
-    }
-
-    /// Waits `d` in short steps; `false` = cancelled meanwhile.
+    /// [`cache::wait`] with this mount's sleep.
     fn wait(&self, d: Duration, cancelled: &dyn Fn() -> bool) -> bool {
-        let step = Duration::from_millis(250);
-        let mut left = d;
-        while !left.is_zero() {
-            if cancelled() {
-                return false;
-            }
-            (self.sleep)(left.min(step));
-            left = left.saturating_sub(step);
-        }
-        true
+        cache::wait(self.sleep, d, cancelled)
     }
 
     /// One request of `acct` with retries: 429 / 403 rate limits / 5xx / network errors wait
@@ -627,11 +533,9 @@ impl GDrive {
             s: Arc::new(Session {
                 http,
                 token_url: urls.token.clone(),
-                tokens,
+                auth: TokenCache::new(&auth::PROVIDER, tokens),
                 settings: Settings::load,
                 sleep: std::thread::sleep,
-                access: Mutex::default(),
-                refreshing: Mutex::default(),
             }),
             urls,
             open_browser: auth::open_browser,
@@ -984,9 +888,7 @@ impl GDrive {
         let rt = t
             .refresh
             .ok_or_else(|| err(abi::AUTH, "gdrive: sign-in incomplete"))?;
-        let _r = lock(&self.s.refreshing);
-        auth::update_accounts(self.s.token_path()?, |a| a.insert(user.clone(), rt))?;
-        self.s.remember(&user, t.access, t.expires);
+        self.s.auth.sign_in(&user, rt, t.access, t.expires)?;
         Ok(user)
     }
 
@@ -1192,7 +1094,7 @@ impl GDrive {
                 let url = format!(
                     "{}/drives?requestId={}",
                     self.urls.api,
-                    enc(&auth::random()?, false)
+                    enc(&cloudauth::auth::random(&auth::PROVIDER)?, false)
                 );
                 self.s
                     .json(a, "POST", &url, Some(json!({ "name": name })), c)
@@ -1287,13 +1189,8 @@ impl GDrive {
         let full = self.full(path);
         let (a, p) = self.drive(&full)?;
         if p.is_empty() {
-            let _r = lock(&self.s.refreshing);
-            lock(&self.s.access).remove(a);
             self.forget(a);
-            return match auth::update_accounts(self.s.token_path()?, |accts| accts.remove(a))? {
-                Some(_) => Ok(()),
-                None => Err(err(abi::NOT_FOUND, format!("gdrive: {a}: no such account"))),
-            };
+            return self.s.auth.sign_out(a);
         }
         let key = format!("{a}/{p}");
         let n = self.item_at(a, p, &|| false)?;
@@ -1607,7 +1504,7 @@ impl Writer {
             Some(_) => None,
             None => Some(self.d.new_id(&self.acct, &cancel)?),
         };
-        let b = format!("cmdr-{}", auth::random()?);
+        let b = format!("cmdr-{}", cloudauth::auth::random(&auth::PROVIDER)?);
         let mut body = format!(
             "--{b}\r\ncontent-type: application/json; charset=UTF-8\r\n\r\n{}\r\n\
              --{b}\r\ncontent-type: application/octet-stream\r\n\r\n",
@@ -1657,6 +1554,7 @@ impl Drop for Writer {
         // one attempt, no retries: must not hold the copy thread (Drive expires it anyway)
         if let Some(url) = self.session.take() {
             let headers = (self.d.s)
+                .auth
                 .cached(&self.acct)
                 .map(|t| ("authorization", format!("Bearer {t}")))
                 .into_iter()

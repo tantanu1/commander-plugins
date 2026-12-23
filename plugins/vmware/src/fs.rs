@@ -7,8 +7,7 @@
 use crate::backend::{Backend, Session, VM_PASSWORD, cancelled, is_vm_password};
 use crate::config::Config;
 use crate::discover::Vm;
-use commander_plugin_abi::auth::Passphrase;
-use commander_plugin_abi::glue::{Error, Item, PART_TRIES, Result, part_name, valid_name};
+use commander_plugin_abi::glue::{self, Error, Item, PART_TRIES, Result, part_name, valid_name};
 use commander_plugin_abi::stage::Stage;
 use commander_plugin_abi::{self as abi, archive_url, url};
 use std::collections::HashMap;
@@ -124,13 +123,7 @@ fn need_login(vm: &str, user: Option<&str>, wrong: bool, backend: &str) -> Error
             format!("{vm} (user:password)"),
         ),
     };
-    let x = Passphrase {
-        msg,
-        key,
-        wrong,
-        password: true,
-    };
-    Error::new(abi::NEED_PASSPHRASE, x.detail())
+    glue::need_password(msg, key, wrong)
 }
 
 /// Ask the host for the VM encryption password of encrypted VM `vm` (`why`: the failed open).
@@ -141,13 +134,11 @@ fn need_vm_password(vm: &str, wrong: bool, why: Option<&Error>) -> Error {
             e.msg.strip_prefix(VM_PASSWORD).unwrap_or(&e.msg).trim()
         )
     });
-    let x = Passphrase {
-        msg: format!("{VM_PASSWORD} of {vm} (VM encryption password, not the guest login){detail}"),
-        key: format!("{vm} (VM encryption password)"),
+    glue::need_password(
+        format!("{VM_PASSWORD} of {vm} (VM encryption password, not the guest login){detail}"),
+        format!("{vm} (VM encryption password)"),
         wrong,
-        password: true,
-    };
-    Error::new(abi::NEED_PASSPHRASE, x.detail())
+    )
 }
 
 /// `(user, vm)` of an authority: a VM name as is, else `user@name` (user `%XX`-decoded).
@@ -766,6 +757,7 @@ mod tests {
     use super::*;
     use crate::fake::{Fake, State};
     use commander_plugin_abi::Status;
+    use commander_plugin_abi::auth::Passphrase;
     use std::path::PathBuf;
 
     fn vm(name: &str, windows: bool) -> Vm {

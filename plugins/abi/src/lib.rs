@@ -20,6 +20,7 @@ pub mod secmem;
 pub mod shfs;
 #[cfg(feature = "stage")]
 pub mod stage;
+pub mod time;
 #[cfg(feature = "glue")]
 pub mod url;
 

@@ -1,6 +1,7 @@
 //! Shared by the network plugins (feature `glue`): `[user@]host[:port]` authorities and the
 //! per-plugin bookmark file next to Commander's config.toml. Errors never echo the input
 //! (a mistyped `user:password` would land in it).
+use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
 /// `%XX` decoding for user names (`@`, `:` and `/` must be escaped in a URL).
@@ -19,6 +20,32 @@ pub fn pct_decode(s: &str) -> Option<String> {
         }
     }
     String::from_utf8(out).ok()
+}
+
+/// `%XX` (uppercase) everything but RFC 3986 unreserved chars (and `/` when `keep_slash`).
+pub fn pct_encode(s: &str, keep_slash: bool) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            b'/' if keep_slash => out.push('/'),
+            _ => {
+                let _ = write!(out, "%{b:02X}");
+            }
+        }
+    }
+    out
+}
+
+/// `application/x-www-form-urlencoded` body (space = `%20`).
+pub fn form(pairs: &[(&str, &str)]) -> String {
+    pairs
+        .iter()
+        .map(|(k, v)| format!("{}={}", pct_encode(k, false), pct_encode(v, false)))
+        .collect::<Vec<_>>()
+        .join("&")
 }
 
 /// A host name or address (no brackets): non-empty, no whitespace or `/ \ [ ] @`.
@@ -174,6 +201,28 @@ mod tests {
         let xdg_old = |d: &Path| d == Path::new("X").join("commander");
         assert_eq!(config_base("macos", None, p("X"), p("H"), xdg_old), p("X"));
         assert_eq!(config_base("macos", None, None, None, none), None);
+    }
+
+    #[test]
+    fn pct_encode_edges() {
+        let keep = "AZaz09-_.~";
+        assert_eq!(pct_encode(keep, false), keep);
+        assert_eq!(
+            pct_encode(" !#$%&'()*+,:;=?@[]\0\n", false),
+            "%20%21%23%24%25%26%27%28%29%2A%2B%2C%3A%3B%3D%3F%40%5B%5D%00%0A"
+        );
+        assert_eq!(pct_encode("a/b é", true), "a/b%20%C3%A9");
+        assert_eq!(pct_encode("a/b é", false), "a%2Fb%20%C3%A9");
+        assert_eq!(pct_encode("", true), "");
+    }
+
+    #[test]
+    fn form_body() {
+        assert_eq!(
+            form(&[("a b", "c&d=/+"), ("e", "")]),
+            "a%20b=c%26d%3D%2F%2B&e="
+        );
+        assert_eq!(form(&[]), "");
     }
 
     fn a(s: &str) -> Authority {

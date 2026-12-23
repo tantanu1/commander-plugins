@@ -527,16 +527,7 @@ pub fn date(serial: f64, is_1904: bool) -> String {
     };
     let days = unix.floor() as i64;
     let secs = ((unix - unix.floor()) * 86400.0).round() as i64;
-    // civil_from_days (H. Hinnant)
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
+    let (y, m, d) = commander_plugin_abi::time::civil_from_days(days);
     let day = format!("{y:04}-{m:02}-{d:02}");
     match (secs / 3600, secs / 60 % 60, secs % 60) {
         (0, 0, 0) | (24, _, _) => day,

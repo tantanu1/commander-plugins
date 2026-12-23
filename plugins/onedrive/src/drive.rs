@@ -1,17 +1,17 @@
 //! OneDrive over Microsoft Graph (`/me/drive`). Mount `onedrive://`: the signed-in accounts
 //! plus [`SIGN_IN`]; `onedrive://<account>/path` = that account's drive. Path addressing
 //! (`root:/a/b:`), deletes go to the OneDrive recycle bin.
-use crate::auth::{self, Accounts, Settings};
+use crate::auth::{self, Settings};
 use crate::http::{Req, Resp, Transport, enc};
+use cloudauth::auth::Accounts;
+use cloudauth::cache::{self, TokenCache};
+pub use cloudauth::{SIGN_IN, parse_time};
 use commander_plugin_abi::{self as abi, glue::Error, glue::Item, glue::Result};
-use std::collections::HashMap;
 use std::io::{self, Read};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
-/// Root pseudo folder: opening it (or its right-click action) starts a browser sign-in.
-pub const SIGN_IN: &str = "<Sign in>";
 pub const GRAPH: &str = "https://graph.microsoft.com/v1.0";
 /// Files up to this go in one PUT; bigger ones through an upload session.
 pub const SIMPLE_MAX: u64 = 4 << 20;
@@ -23,10 +23,6 @@ const LIST: &str = "$top=1000&$select=name,size,folder,lastModifiedDateTime";
 
 fn err(st: abi::Status, msg: impl Into<String>) -> Error {
     Error::new(st, msg)
-}
-
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// HTTP error -> ABI status + Graph's message.
@@ -51,28 +47,6 @@ fn http_err(what: &str, r: Resp) -> Error {
     )
 }
 
-/// Graph ISO 8601 UTC (`2024-01-02T03:04:05[.123]Z`) -> unix ns.
-pub fn parse_time(s: &str) -> Option<i64> {
-    let n = |a: usize, b: usize| s.get(a..b)?.parse::<i64>().ok();
-    let (y, mo, d, h, mi, se) = (
-        n(0, 4)?,
-        n(5, 7)?,
-        n(8, 10)?,
-        n(11, 13)?,
-        n(14, 16)?,
-        n(17, 19)?,
-    );
-    let frac = s
-        .get(19..)
-        .and_then(|f| f.strip_prefix('.'))
-        .map_or(0, |f| {
-            let digits: String = f.chars().take_while(char::is_ascii_digit).take(9).collect();
-            format!("{digits:0<9}").parse().unwrap_or(0)
-        });
-    let days = abi::glue::days_from_civil(y, mo, d);
-    Some(((days * 86_400 + h * 3600 + mi * 60 + se) * 1_000_000_000) + frac)
-}
-
 fn item_of(v: &serde_json::Value) -> Item {
     let dir = v.get("folder").is_some();
     Item {
@@ -86,12 +60,6 @@ fn item_of(v: &serde_json::Value) -> Item {
         mtime: v["lastModifiedDateTime"].as_str().and_then(parse_time),
         ..Item::default()
     }
-}
-
-/// A cached access token.
-struct Access {
-    token: String,
-    until: Instant,
 }
 
 /// Where a mount path points.
@@ -119,14 +87,10 @@ pub struct OneDrive {
     http: Arc<dyn Transport>,
     graph: String,
     login: String,
-    tokens: Option<PathBuf>,
+    auth: TokenCache,
     settings: fn() -> Settings,
     open_browser: fn(&str) -> io::Result<()>,
     sleep: fn(Duration),
-    /// Access tokens (locked only to read / store one).
-    access: Mutex<HashMap<String, Access>>,
-    /// Held across a token refresh / sign-out (refresh token rotation stays in order).
-    refreshing: Mutex<()>,
     /// Desktop-client folders ([`crate::local`]), found at mount open: (root name, path).
     pub locals: Vec<(String, PathBuf)>,
 }
@@ -159,12 +123,10 @@ impl OneDrive {
             http,
             graph: graph.to_owned(),
             login: login.to_owned(),
-            tokens,
+            auth: TokenCache::new(&auth::PROVIDER, tokens),
             settings: Settings::load,
             open_browser: auth::open_browser,
             sleep: std::thread::sleep,
-            access: Mutex::default(),
-            refreshing: Mutex::default(),
             locals: Vec::new(),
         }
     }
@@ -236,80 +198,20 @@ impl OneDrive {
         }
     }
 
-    fn token_path(&self) -> Result<&PathBuf> {
-        self.tokens
-            .as_ref()
-            .ok_or_else(|| err(abi::IO, "onedrive: no config folder for the sign-ins"))
-    }
-
     pub fn accounts(&self) -> Result<Accounts> {
-        auth::load_accounts(self.token_path()?)
+        self.auth.accounts()
     }
 
-    fn cached(&self, acct: &str) -> Option<String> {
-        let map = lock(&self.access);
-        let a = map.get(acct).filter(|a| a.until > Instant::now())?;
-        Some(a.token.clone())
-    }
-
-    /// Access token of `acct`; `refused` = the token the last try sent and got a 401 for
-    /// (refresh, unless another request already did: then its new token). A refresh
-    /// blocks other refreshes, not requests with a valid cached token.
+    /// Access token of `acct` ([`TokenCache::token`]).
     fn token(&self, acct: &str, refused: Option<&str>) -> Result<String> {
-        let usable = |t: &String| refused != Some(t.as_str());
-        if let Some(t) = self.cached(acct).filter(usable) {
-            return Ok(t);
-        }
-        let _r = lock(&self.refreshing);
-        if let Some(t) = self.cached(acct).filter(usable) {
-            return Ok(t); // another thread just refreshed it
-        }
-        let expired = || {
-            err(
-                abi::AUTH_EXPIRED,
-                format!("onedrive: {acct}: signed out or expired: open {SIGN_IN} to sign in again"),
-            )
-        };
-        let rt = self.accounts()?.remove(acct).ok_or_else(expired)?;
-        let t =
-            auth::refresh(&*self.http, &(self.settings)(), &self.login, &rt).map_err(
-                |e| match e.status {
-                    abi::AUTH_EXPIRED => expired(),
-                    _ => e,
-                },
-            )?;
-        if let Some(new) = t.refresh.filter(|n| *n != rt) {
-            auth::update_accounts(self.token_path()?, |a| {
-                // signed out meanwhile: stays out
-                if let Some(old) = a.get_mut(acct) {
-                    *old = new;
-                }
-            })?;
-        }
-        self.remember(acct, t.access.clone(), t.expires);
-        Ok(t.access)
+        self.auth.token(acct, refused, |rt| {
+            auth::refresh(&*self.http, &(self.settings)(), &self.login, rt)
+        })
     }
 
-    /// Cache an access token until 2 min before it expires.
-    fn remember(&self, acct: &str, token: String, expires: Instant) {
-        let until = expires
-            .checked_sub(Duration::from_secs(120))
-            .unwrap_or(expires);
-        lock(&self.access).insert(acct.to_owned(), Access { token, until });
-    }
-
-    /// Waits `d` in short steps; `false` = cancelled meanwhile.
+    /// [`cache::wait`] with this mount's sleep.
     fn wait(&self, d: Duration, cancelled: &dyn Fn() -> bool) -> bool {
-        let step = Duration::from_millis(250);
-        let mut left = d;
-        while !left.is_zero() {
-            if cancelled() {
-                return false;
-            }
-            (self.sleep)(left.min(step));
-            left = left.saturating_sub(step);
-        }
-        true
+        cache::wait(self.sleep, d, cancelled)
     }
 
     /// One request with retries: 429 / 503 after `Retry-After` (else 1, 2, 4, 8 s), other 5xx
@@ -474,9 +376,7 @@ impl OneDrive {
         let (Some(user), Some(rt)) = (t.user, t.refresh) else {
             return Err(err(abi::AUTH, "onedrive: sign-in incomplete"));
         };
-        let _r = lock(&self.refreshing);
-        auth::update_accounts(self.token_path()?, |a| a.insert(user.clone(), rt))?;
-        self.remember(&user, t.access, t.expires);
+        self.auth.sign_in(&user, rt, t.access, t.expires)?;
         Ok(user)
     }
 
@@ -582,15 +482,7 @@ impl OneDrive {
         let full = self.full(path);
         let (a, p) = self.drive(&full)?;
         if p.is_empty() {
-            let _r = lock(&self.refreshing);
-            lock(&self.access).remove(a);
-            return match auth::update_accounts(self.token_path()?, |accts| accts.remove(a))? {
-                Some(_) => Ok(()),
-                None => Err(err(
-                    abi::NOT_FOUND,
-                    format!("onedrive: {a}: no such account"),
-                )),
-            };
+            return self.auth.sign_out(a);
         }
         let v = self.json(
             a,

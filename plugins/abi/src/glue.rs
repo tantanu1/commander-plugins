@@ -210,13 +210,18 @@ pub fn valid_name(n: &str) -> bool {
         && !n.contains(char::is_control)
 }
 
-/// Days since 1970-01-01 of a proleptic Gregorian date (Howard Hinnant's days_from_civil).
-pub fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let doy = (153 * ((m + 9) % 12) + 2) / 5 + d - 1;
-    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+pub use crate::time::days_from_civil;
+
+/// `NEED_PASSPHRASE` error asking the host for the account password of `key` (`wrong` = the
+/// last one was refused).
+pub fn need_password(msg: String, key: String, wrong: bool) -> Error {
+    let x = crate::auth::Passphrase {
+        msg,
+        key,
+        wrong,
+        password: true,
+    };
+    Error::new(abi::NEED_PASSPHRASE, x.detail())
 }
 
 /// A plugin filesystem. Paths are validated ('/'-separated, "" = root, no `.`/`..`/empty
@@ -1038,6 +1043,19 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::Mutex;
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn need_password_detail() {
+        for wrong in [false, true] {
+            let e = need_password("x: password needed for u@h".into(), "u@h".into(), wrong);
+            assert_eq!(e.status, abi::NEED_PASSPHRASE);
+            let flag = if wrong { "\nwrong=1" } else { "" };
+            assert_eq!(
+                e.msg,
+                format!("x: password needed for u@h\nkey=u@h{flag}\npassword=1")
+            );
+        }
+    }
 
     /// In-memory flat fs: files only, "boom" panics, "deny" is DENIED.
     #[derive(Default)]

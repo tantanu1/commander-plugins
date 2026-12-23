@@ -106,7 +106,8 @@ fn parse_ini(text: &str) -> Ini {
     let mut ini = Ini::new();
     let mut section = String::new();
     let mut parent: Option<String> = None;
-    for raw in text.lines() {
+    // a UTF-8 BOM (Notepad) would hide the first section header
+    for raw in text.strip_prefix('\u{feff}').unwrap_or(text).lines() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
             continue;
@@ -681,6 +682,17 @@ mod tests {
         assert!(!usable_name("a/b") && !usable_name("-x") && usable_name("dev.1"));
         assert!(!usable_name(".") && !usable_name(".."));
         assert!(!usable_name(crate::fs::NEW_CONNECTION));
+    }
+
+    /// A BOM'd credentials / config file (Notepad): its first profile is still seen.
+    #[test]
+    fn a_utf8_bom_hides_no_profile() {
+        let a = Aws::fixture(
+            "\u{feff}[default]\r\naws_access_key_id = AK\r\naws_secret_access_key = SK\r\n",
+            "\u{feff}[profile first]\r\nregion = eu-west-1\r\n",
+        );
+        assert_eq!(a.profiles(), ["default", "first"]);
+        assert_eq!(a.get("first", "region").as_deref(), Some("eu-west-1"));
     }
 
     #[test]

@@ -1,4 +1,6 @@
 //! AWS SigV4 (header auth) + the URI encoding and date helpers it needs. No secrets in errors.
+use commander_plugin_abi::time::{civil_from_days, days_from_civil};
+use commander_plugin_abi::url::pct_encode;
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 use std::fmt::Write;
@@ -73,28 +75,11 @@ fn hmac(key: &[u8], msg: &str) -> Vec<u8> {
     m.finalize().into_bytes().to_vec()
 }
 
-/// S3 URI encoding: everything but `A-Za-z0-9-_.~` as `%XX`; `/` kept unless `slash`.
-pub fn uri_encode(s: &str, slash: bool) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char)
-            }
-            b'/' if !slash => out.push('/'),
-            _ => {
-                let _ = write!(out, "%{b:02X}");
-            }
-        }
-    }
-    out
-}
-
 /// Canonical (sorted, encoded) query string; also used verbatim in the URL.
 pub fn canonical_query(q: &[(&str, String)]) -> String {
     let mut v: Vec<(String, String)> = q
         .iter()
-        .map(|(k, v)| (uri_encode(k, true), uri_encode(v, true)))
+        .map(|(k, v)| (pct_encode(k, false), pct_encode(v, false)))
         .collect();
     v.sort();
     v.iter()
@@ -150,24 +135,9 @@ pub fn authorization(c: &Creds, r: &Canonical) -> String {
     )
 }
 
-/// Days since 1970-01-01 -> (y, m, d). Howard Hinnant's civil_from_days.
-fn civil(days: i64) -> (i64, i64, i64) {
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    (yoe + era * 400 + i64::from(m <= 2), m, d)
-}
-
-use commander_plugin_abi::glue::days_from_civil;
-
 /// `YYYYMMDDTHHMMSSZ` for unix seconds.
 pub fn amz_date(unix: i64) -> String {
-    let (y, m, d) = civil(unix.div_euclid(86_400));
+    let (y, m, d) = civil_from_days(unix.div_euclid(86_400));
     let s = unix.rem_euclid(86_400);
     format!(
         "{y:04}{m:02}{d:02}T{:02}{:02}{:02}Z",
@@ -314,9 +284,6 @@ mod tests {
 
     #[test]
     fn encoding() {
-        assert_eq!(uri_encode("a b/ż~.txt", false), "a%20b/%C5%BC~.txt");
-        assert_eq!(uri_encode("a/b+c=", true), "a%2Fb%2Bc%3D");
-        assert_eq!(uri_encode("a+b c~", false), "a%2Bb%20c~");
         assert_eq!(
             canonical_query(&[("prefix", "d/x y".into()), ("delimiter", "/".into())]),
             "delimiter=%2F&prefix=d%2Fx%20y"

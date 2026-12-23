@@ -1,4 +1,5 @@
 //! The OS-free parts: detect string, settings, where libVLC is looked for, time text, PE CPU.
+use commander_plugin_abi::url::config_base;
 use std::path::{Path, PathBuf};
 
 /// Extensions shown (video, then audio-only).
@@ -96,7 +97,7 @@ impl Settings {
 }
 
 /// `$COMMANDER_VIDEOPREVIEW_CONFIG`, else `videopreview.toml` next to Commander's config.toml
-/// (see [`config_base`]).
+/// (see [`config_base`]; `env` injected for tests).
 pub fn settings_file(
     os: &str,
     env: impl Fn(&str) -> Option<String>,
@@ -113,29 +114,6 @@ pub fn settings_file(
         )
         .map(|b| b.join("commander").join("videopreview.toml"))
     })
-}
-
-/// Config folder base (the parent of `commander/`) per OS. Copy of
-/// `commander_plugin_abi::url::config_base` (this crate doesn't link abi; keep in sync):
-/// `%APPDATA%` on Windows; `$XDG_CONFIG_HOME` or `~/.config` on Linux; macOS
-/// `~/Library/Application Support` unless an old `commander` folder exists under
-/// `$XDG_CONFIG_HOME` / `~/.config`.
-fn config_base(
-    os: &str,
-    appdata: Option<PathBuf>,
-    xdg: Option<PathBuf>,
-    home: Option<PathBuf>,
-    exists: impl Fn(&Path) -> bool,
-) -> Option<PathBuf> {
-    if os == "windows" {
-        return appdata;
-    }
-    let dot_config = xdg.or_else(|| home.as_ref().map(|h| h.join(".config")));
-    if os == "macos" {
-        let old = dot_config.filter(|b| exists(&b.join("commander")));
-        return old.or_else(|| home.map(|h| h.join("Library").join("Application Support")));
-    }
-    dot_config
 }
 
 /// Folders tried for libvlc.dll, in order, each once: the plugin's own `libvlc` folder (the

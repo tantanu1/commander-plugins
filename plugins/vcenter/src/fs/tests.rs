@@ -571,8 +571,6 @@ fn guest_paths() {
     assert_eq!(dir.os, "/etc");
     assert_eq!(GuestPath::of(&vm(false), "etc").split().unwrap().0.os, "/");
     assert!(GuestPath::of(&vm(false), "").split().is_none());
-    assert_eq!(pct("a b/ü", true), "a%20b/%C3%BC");
-    assert_eq!(pct("a/b", false), "a%2Fb");
     assert_eq!(split_ds_path("[ds 1] a/b"), Some(("ds 1", "a/b")));
     assert_eq!(split_ds_path("nope"), None);
 }

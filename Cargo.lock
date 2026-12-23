@@ -498,6 +498,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "cloudauth"
+version = "0.0.73"
+dependencies = [
+ "commander_plugin_abi",
+ "data-encoding",
+ "ring",
+ "serde_json",
+ "toml",
+ "ureq",
+]
+
+[[package]]
 name = "cmac"
 version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -569,12 +581,10 @@ dependencies = [
 name = "commander_gdrive"
 version = "0.0.73"
 dependencies = [
+ "cloudauth",
  "commander_plugin_abi",
- "data-encoding",
- "ring",
  "serde_json",
  "toml",
- "ureq",
 ]
 
 [[package]]
@@ -595,12 +605,11 @@ dependencies = [
 name = "commander_onedrive"
 version = "0.0.73"
 dependencies = [
+ "cloudauth",
  "commander_plugin_abi",
  "data-encoding",
- "ring",
  "serde_json",
  "toml",
- "ureq",
 ]
 
 [[package]]
@@ -743,6 +752,7 @@ dependencies = [
 name = "commander_videopreview"
 version = "0.0.73"
 dependencies = [
+ "commander_plugin_abi",
  "objc2",
  "objc2-app-kit",
  "objc2-av-foundation",

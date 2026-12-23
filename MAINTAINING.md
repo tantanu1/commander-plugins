@@ -7,7 +7,7 @@ and exported here.
   regenerates everything here except `.git`, then runs a privacy scan that fails the export on
   any finding. Changes made directly in this repo are overwritten by the next export.
 - **Versions:** every plugin has its own version in `plugins/<p>/plugin.toml`. Any change to a
-  plugin's code (or to the shared `plugins/abi` glue it links) bumps it: patch = fix,
+  plugin's code (or to the shared `plugins/abi` / `plugins/cloudauth` code it links) bumps it: patch = fix,
   minor = feature. The workspace version in `Cargo.toml` is the Commander version the export
   came from.
 - **Releases:** push a tag `vX.Y.Z` equal to the workspace version. `.github/workflows/release.yml`

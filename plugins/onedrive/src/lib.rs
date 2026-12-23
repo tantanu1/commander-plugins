@@ -4,9 +4,9 @@
 //! onto the shared ABI glue.
 mod auth;
 mod drive;
-mod http;
 mod local;
 
+use cloudauth::http;
 use commander_plugin_abi::{self as abi, glue, glue::Result};
 use drive::{Lister, OneDrive, SIGN_IN};
 use std::io::Read;

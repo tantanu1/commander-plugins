@@ -2,8 +2,8 @@
 //! task waits. Everything that talks HTTP lives here.
 use crate::config::Target;
 use crate::path::{enc, upid_node};
-use commander_plugin_abi::auth::Passphrase;
-use commander_plugin_abi::glue::{Error, Result};
+use commander_plugin_abi::glue::{self, Error, Result};
+use commander_plugin_abi::url::form;
 use commander_plugin_abi::{self as abi, Status};
 use serde_json::Value;
 use std::io::Read;
@@ -42,13 +42,7 @@ pub fn need_password(account: &str, wrong: bool) -> Error {
         true => "login failed (wrong password?)",
         false => "password needed",
     };
-    let x = Passphrase {
-        msg: format!("pve: {why} for {account}"),
-        key: account.into(),
-        wrong,
-        password: true,
-    };
-    Error::new(abi::NEED_PASSPHRASE, x.detail())
+    glue::need_password(format!("pve: {why} for {account}"), account.into(), wrong)
 }
 
 /// HTTP status + Proxmox message -> ABI status.
@@ -99,15 +93,6 @@ fn api_error(http: u16, body: &str, what: &str) -> Error {
         false => format!("pve: {what}: {msg} (HTTP {http})"),
     };
     Error::new(status_of(http, &msg), text)
-}
-
-/// `application/x-www-form-urlencoded`.
-fn form(pairs: &[(&str, &str)]) -> String {
-    let p: Vec<String> = pairs
-        .iter()
-        .map(|(k, v)| format!("{}={}", enc(k), enc(v)))
-        .collect();
-    p.join("&")
 }
 
 /// `data` of a reply body.
@@ -443,6 +428,7 @@ pub(crate) mod mock {
 mod tests {
     use super::mock::{Req, serve};
     use super::*;
+    use commander_plugin_abi::auth::Passphrase;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 

@@ -16,7 +16,12 @@ use client::{Error, Result};
 use commander_plugin_abi::{self as abi, glue};
 use fs::{Item, Lister, S3, Writer};
 use std::io::Read;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+/// The lock, even if a thread panicked holding it (its data is still the last value written).
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 impl From<Error> for glue::Error {
     fn from(e: Error) -> Self {

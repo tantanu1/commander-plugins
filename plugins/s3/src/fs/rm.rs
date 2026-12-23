@@ -4,7 +4,7 @@
 //! once - its XML API has no multi-object delete). ~1000x fewer requests than the host's walk
 //! (a listing per folder + a HEAD, DELETE and marker check per object). Only keys under the
 //! prefix are ever deleted: a listed key outside it stops everything.
-use super::mv::{BATCH, POLL, cancel_error, named, push, take};
+use super::mv::{BATCH, Listed, cancel_error, named, outside_msg, poll_until_done, push, take};
 use super::{Flavor, Store, lock};
 use crate::client::{Error, Result};
 use commander_plugin_abi as abi;
@@ -42,46 +42,22 @@ impl Store {
         };
         let stop = &AtomicBool::new(false);
         let (listed, gone) = (&AtomicU64::new(0), &AtomicU64::new(0));
-        let listing_done = &AtomicBool::new(false);
-        let list_err: &Mutex<Option<Error>> = &Mutex::new(None);
-        let outside: &Mutex<Option<String>> = &Mutex::new(None);
+        let listing: &Mutex<Listed> = &Mutex::default();
         let stuck = &Mutex::new(Vec::new());
         let (tx, rx) = mpsc::sync_channel::<Vec<String>>(batches);
         let rx = &Mutex::new(rx);
         std::thread::scope(|s| {
             let mut hs = vec![s.spawn(move || {
-                let mut token = None;
                 let mut batch = Vec::with_capacity(BATCH);
-                while !stop.load(Relaxed) {
-                    let page = match self.page_until(b, pre, token.as_deref(), stop) {
-                        Ok(p) => p,
-                        Err(e) => {
-                            *lock(list_err) = Some(e);
-                            stop.store(true, Relaxed);
-                            return;
-                        }
-                    };
-                    for o in page.files {
-                        // the server ignored the prefix (a broken proxy?): delete nothing more
-                        if !o.key.starts_with(pre) {
-                            *lock(outside) = Some(o.key);
-                            stop.store(true, Relaxed);
-                            return;
-                        }
-                        listed.fetch_add(1, Relaxed);
-                        batch.push(o.key);
-                        if batch.len() == BATCH && !push(&tx, std::mem::take(&mut batch), stop) {
-                            return;
-                        }
-                    }
-                    token = page.next;
-                    if token.is_none() {
-                        if batch.is_empty() || push(&tx, batch, stop) {
-                            listing_done.store(true, Relaxed);
-                        }
-                        return;
-                    }
-                }
+                let end = self.stream_listing(b, pre, stop, |o| {
+                    listed.fetch_add(1, Relaxed);
+                    batch.push(o.key);
+                    batch.len() < BATCH || push(&tx, std::mem::take(&mut batch), stop)
+                });
+                *lock(listing) = match end {
+                    Listed::All if !batch.is_empty() && !push(&tx, batch, stop) => Listed::Stopped,
+                    end => end,
+                };
             })];
             for _ in 0..batches {
                 hs.push(s.spawn(move || {
@@ -97,20 +73,16 @@ impl Store {
                     }
                 }));
             }
-            while !hs.iter().all(|h| h.is_finished()) {
-                if cancelled() {
-                    stop.store(true, Relaxed);
-                }
-                progress(gone.load(Relaxed), listed.load(Relaxed));
-                std::thread::sleep(POLL);
-            }
+            poll_until_done(&hs, stop, cancelled, || {
+                progress(gone.load(Relaxed), listed.load(Relaxed))
+            });
         });
         let (gone, listed) = (gone.load(Relaxed), listed.load(Relaxed));
         progress(gone, listed);
         lock(&self.dirs).clear(); // it and anything cached below it are gone
         let k = pre.trim_end_matches('/');
-        let (stuck, list_err, outside) = (take(stuck), take(list_err), take(outside));
-        let all_listed = listing_done.load(Relaxed);
+        let stuck = take(stuck);
+        let (all_listed, list_err, outside) = take(listing).split();
         if all_listed && gone == listed && stuck.is_empty() {
             if listed == 0 {
                 let msg = format!("{scheme}: {b}/{k}: not found");
@@ -133,7 +105,7 @@ impl Store {
             msg += &format!("\nlisting failed: {}", e.msg);
         }
         if let Some(key) = &outside {
-            msg += &format!("\nthe server listed {key:?}, which is not under {pre:?}: stopped");
+            msg += &format!("\n{}", outside_msg(key, pre));
         }
         if !stuck.is_empty() {
             msg += &format!("\nnot deleted:{}", named(&stuck, stuck.len()));

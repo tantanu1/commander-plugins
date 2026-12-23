@@ -3,8 +3,7 @@
 //! readers and writers own clones of the connection, so transfers run in parallel.
 use crate::config::Target;
 use crate::fs::{Batches, Fail, ReadAt, Session, Upload, Xfer};
-use commander_plugin_abi::auth::Passphrase;
-use commander_plugin_abi::glue::{Error, Item, Result};
+use commander_plugin_abi::glue::{self, Error, Item, Result};
 use commander_plugin_abi::{self as abi, Status};
 use smb2::types::status::NtStatus;
 use smb2::{
@@ -105,13 +104,7 @@ fn need_password(t: &Target, wrong: bool) -> Error {
         false => "password needed",
     };
     let who = account(t);
-    let x = Passphrase {
-        msg: format!("smb: {why} for {who}"),
-        key: who,
-        wrong,
-        password: true,
-    };
-    Error::new(abi::NEED_PASSPHRASE, x.detail())
+    glue::need_password(format!("smb: {why} for {who}"), who, wrong)
 }
 
 /// What a failed sign-in becomes: a named account asks for its password (again); a refused
@@ -497,6 +490,7 @@ impl Drop for Up {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use commander_plugin_abi::auth::Passphrase;
     use zeroize::Zeroizing;
 
     fn target(user: &str, pass: Option<&str>) -> Target {

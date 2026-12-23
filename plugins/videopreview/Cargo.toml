@@ -10,6 +10,7 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
+commander_plugin_abi = { path = "../abi", features = ["glue"] }
 toml = "0.9"
 
 # Windows: libVLC in a Win32 window. Linux: an empty library (no plugin.toml entry).

@@ -4,13 +4,14 @@
 //! besides the one being read (reorder window).
 use crate::client::{Error, Req, Resp, Result};
 use crate::fs::Store;
+use crate::lock;
 use crate::settings::{self, Tuning};
 use commander_plugin_abi::{self as abi, glue::Cancel};
 use std::collections::HashMap;
 use std::io::{self, Cursor, Read};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
 /// An attempt that brought less than this made no progress.
@@ -38,10 +39,6 @@ fn transient(e: &Error) -> bool {
 
 fn io_err(e: Error) -> io::Error {
     io::Error::other(e.msg)
-}
-
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The read stream for the response to `Range: bytes=<offset>-<offset + chunk - 1>`: the

@@ -3,8 +3,8 @@
 //! ABI glue.
 mod auth;
 mod drive;
-mod http;
 
+use cloudauth::http;
 use commander_plugin_abi::{glue, glue::Result};
 use drive::{GDrive, Lister, SIGN_IN, Writer};
 use std::io::Read;

@@ -5,7 +5,7 @@ use crate::config::{self, Target};
 use crate::known_hosts;
 use commander_plugin_abi as abi;
 use commander_plugin_abi::auth::{HostKey, Passphrase};
-use commander_plugin_abi::glue::{Error, Result};
+use commander_plugin_abi::glue::{self, Error, Result};
 use commander_plugin_abi::url;
 use data_encoding::BASE64;
 use russh::client::{self, AuthResult, Handle};
@@ -518,13 +518,8 @@ async fn authenticate(s: &mut Handle<Client>, t: &Target, env: &Env) -> Result<(
             true => "wrong password",
             false => "password needed",
         };
-        let x = Passphrase {
-            msg: format!("sftp: {why} for {name}"),
-            key: name,
-            wrong: t.pass.is_some(),
-            password: true,
-        };
-        return Err(Error::new(abi::NEED_PASSPHRASE, x.detail()));
+        let msg = format!("sftp: {why} for {name}");
+        return Err(glue::need_password(msg, name, t.pass.is_some()));
     }
     let tried = match tried.is_empty() {
         true => "nothing: no agent, key file or bookmark password".to_owned(),

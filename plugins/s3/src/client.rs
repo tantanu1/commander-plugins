@@ -3,6 +3,7 @@
 use crate::config::{Auth, Config, Flavor};
 use crate::settings::{self, Tuning};
 use crate::sign::{self, Canonical};
+use commander_plugin_abi::url::pct_encode;
 use commander_plugin_abi::{self as abi, Status};
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -231,7 +232,7 @@ impl Drop for Permit<'_> {
 
 impl Gate {
     fn state(&self) -> std::sync::MutexGuard<'_, GateState> {
-        self.st.lock().unwrap_or_else(PoisonError::into_inner)
+        crate::lock(&self.st)
     }
 
     /// Waits for room; `None` once `stop` is set.
@@ -337,7 +338,7 @@ impl Client {
     }
 
     fn regions(&self) -> std::sync::MutexGuard<'_, HashMap<String, String>> {
-        self.regions.lock().unwrap_or_else(PoisonError::into_inner)
+        crate::lock(&self.regions)
     }
 
     fn region(&self, bucket: Option<&str>) -> String {
@@ -375,7 +376,7 @@ impl Client {
             }
             None => ("https".to_owned(), format!("s3.{region}.amazonaws.com")),
         };
-        let key = sign::uri_encode(key, false);
+        let key = pct_encode(key, true);
         match bucket {
             None => (scheme, base, "/".to_owned()),
             Some(b) if !self.cfg.path_style && dns_bucket(b) => {

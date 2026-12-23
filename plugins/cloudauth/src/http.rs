@@ -1,4 +1,5 @@
-//! The HTTP layer behind a trait, so Drive / sign-in logic runs against a fake in tests.
+//! The HTTP layer behind a trait, so API / sign-in logic runs against a fake in tests.
+pub use commander_plugin_abi::url::{form, pct_encode as enc};
 use std::io::{self, Read};
 use std::time::Duration;
 
@@ -13,9 +14,10 @@ pub struct Resp {
     pub status: u16,
     /// `Retry-After` seconds (429 / 503).
     pub retry_after: Option<u64>,
-    /// `Location` (a resumable upload's session URL).
+    /// `Location` (a resumable upload's session URL; the 302 of a `/content` download).
     pub location: Option<String>,
-    /// Last byte of `Range: bytes=0-<n>` (a resumable upload's 308: what Drive has).
+    /// Last byte of `Range: bytes=0-<n>` (a resumable upload's 308: what Drive has; Graph never
+    /// sends it).
     pub range_end: Option<u64>,
     pub body: Box<dyn Read + Send>,
 }
@@ -34,16 +36,16 @@ pub trait Transport: Send + Sync {
     fn send(&self, r: &Req) -> io::Result<Resp>;
 }
 
-/// Tests: a closure is a transport.
-#[cfg(test)]
+/// A closure is a transport (the plugins' tests; not `cfg(test)`: they are other crates).
 impl<F: Fn(&Req) -> io::Result<Resp> + Send + Sync> Transport for F {
     fn send(&self, r: &Req) -> io::Result<Resp> {
         self(r)
     }
 }
 
-/// The real one: ureq, rustls, no redirects followed (a 308 is an upload answer, not a redirect).
-pub struct Ureq(pub(crate) ureq::Agent);
+/// The real one: ureq, rustls, no redirects followed (a 308 is an upload answer, not a redirect;
+/// a download's 302 must drop the token).
+pub struct Ureq(pub ureq::Agent);
 
 /// Idle connections kept (ureq's default: 3 per host): a copy job runs up to 64 files at once
 /// (plugin.toml `parallel_files`); with fewer kept, each later file would pay a new TLS handshake.
@@ -105,39 +107,12 @@ fn range_end(v: &str) -> Option<u64> {
         .ok()
 }
 
-/// `%XX` everything but RFC 3986 unreserved chars (and `/` when `slash`).
-pub fn enc(s: &str, slash: bool) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char)
-            }
-            b'/' if slash => out.push('/'),
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
-}
-
-/// `application/x-www-form-urlencoded` body.
-pub fn form(pairs: &[(&str, &str)]) -> String {
-    pairs
-        .iter()
-        .map(|(k, v)| format!("{}={}", enc(k, false), enc(v, false)))
-        .collect::<Vec<_>>()
-        .join("&")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn encoding() {
-        assert_eq!(enc("a b/c#%é", true), "a%20b/c%23%25%C3%A9");
-        assert_eq!(enc("a/b", false), "a%2Fb");
-        assert_eq!(form(&[("k", "a&b"), ("x", "1 2")]), "k=a%26b&x=1%202");
+    fn range_ends() {
         assert_eq!(range_end("bytes=0-1023"), Some(1023));
         assert_eq!(range_end("0-1"), None);
     }

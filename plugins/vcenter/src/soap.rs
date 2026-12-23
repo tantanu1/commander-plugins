@@ -3,8 +3,7 @@
 //! plain HTTP file endpoints (`/folder`, guest transfer URLs). Everything that talks HTTP lives
 //! here.
 use crate::config::Target;
-use commander_plugin_abi::auth::Passphrase;
-use commander_plugin_abi::glue::{Error, Result};
+use commander_plugin_abi::glue::{self, Error, Result};
 use commander_plugin_abi::{self as abi, Status};
 use std::io::Read;
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -246,13 +245,7 @@ pub fn need_password(account: &str, wrong: bool) -> Error {
         true => "login failed (wrong password?)",
         false => "password needed",
     };
-    let x = Passphrase {
-        msg: format!("vc: {why} for {account}"),
-        key: account.into(),
-        wrong,
-        password: true,
-    };
-    Error::new(abi::NEED_PASSPHRASE, x.detail())
+    glue::need_password(format!("vc: {why} for {account}"), account.into(), wrong)
 }
 
 type Resp = ureq::http::Response<ureq::Body>;
