@@ -1,7 +1,7 @@
 id = "gdrive"
 name = "Google Drive"
 description = "Your Google Drive as a drive: gdrive://<account>/path. My Drive, Shared with me and shared drives; sign in with your Google account in the browser."
-version = "0.1.5"
+version = "0.1.6"
 abi = 1
 transport = "dylib"
 kinds = ["vfs"]

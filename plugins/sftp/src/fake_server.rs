@@ -43,6 +43,28 @@ pub struct State {
     pub reads: (u64, u64),
     pub quick_gap: Duration,
     pub reads_file: Option<PathBuf>,
+    /// File handles open at once, written as "<peak> <at_first_close> <before_first_open>" to
+    /// `files_file` (the bin's tests read it). Deleting that file starts the counts again at
+    /// the next request.
+    pub files: Files,
+    pub files_file: Option<PathBuf>,
+}
+
+/// Counts over the file handles since the last reset ([`State::files`]).
+#[derive(Default)]
+pub struct Files {
+    /// Which reset: a handle from an earlier one is not counted when it closes.
+    round: u32,
+    /// `log` length at the reset.
+    log_start: usize,
+    open: usize,
+    opened: usize,
+    /// Most handles open at the same time.
+    peak: usize,
+    /// Files opened by the time the first one closed.
+    at_first_close: usize,
+    /// Logged requests up to and including the first file OPEN.
+    before_first_open: usize,
 }
 
 pub type Shared = Arc<Mutex<State>>;
@@ -55,6 +77,41 @@ fn parent(p: &str) -> &str {
 }
 
 impl State {
+    fn write_files(&self) {
+        if let Some(f) = &self.files_file {
+            let c = &self.files;
+            let t = format!("{} {} {}", c.peak, c.at_first_close, c.before_first_open);
+            std::fs::write(f, t).unwrap();
+        }
+    }
+
+    /// A file handle opened; returns the round it counts in.
+    fn file_opened(&mut self) -> u32 {
+        let requests = self.log.len() - self.files.log_start;
+        let c = &mut self.files;
+        if c.opened == 0 {
+            c.before_first_open = requests;
+        }
+        c.opened += 1;
+        c.open += 1;
+        c.peak = c.peak.max(c.open);
+        let round = c.round;
+        self.write_files();
+        round
+    }
+
+    fn file_closed(&mut self, round: u32) {
+        let c = &mut self.files;
+        if round != c.round {
+            return;
+        }
+        c.open -= 1;
+        if c.at_first_close == 0 {
+            c.at_first_close = c.opened;
+            self.write_files();
+        }
+    }
+
     fn is_dir(&self, p: &str) -> bool {
         p == "/" || matches!(self.tree.get(p), Some(None))
     }
@@ -127,7 +184,8 @@ fn s(p: &SftpString) -> String {
 }
 
 enum Open {
-    File(String),
+    /// Path, and the [`Files`] round its open was counted in.
+    File(String, u32),
     /// Entries still to send: READDIR answers a few at a time (servers may split a listing).
     Dir(Vec<File>),
 }
@@ -153,6 +211,14 @@ impl Srv {
 
     fn lock(&self, req: String) -> std::sync::MutexGuard<'_, State> {
         let mut g = self.st.lock().unwrap();
+        if g.files_file.as_ref().is_some_and(|f| !f.exists()) {
+            g.files = Files {
+                round: g.files.round + 1,
+                log_start: g.log.len(),
+                ..Files::default()
+            };
+            g.write_files();
+        }
         g.log.push(req);
         g
     }
@@ -232,7 +298,8 @@ impl russh_sftp::server::Handler for Srv {
                 return Err(StatusCode::NoSuchFile);
             }
         }
-        Ok(self.handle(id, Open::File(p)))
+        let round = self.st.lock().unwrap().file_opened();
+        Ok(self.handle(id, Open::File(p, round)))
     }
 
     async fn close(
@@ -240,7 +307,9 @@ impl russh_sftp::server::Handler for Srv {
         id: u32,
         handle: SftpHandle,
     ) -> std::result::Result<Status, StatusCode> {
-        self.open.remove(handle.as_bytes());
+        if let Some(Open::File(_, round)) = self.open.remove(handle.as_bytes()) {
+            self.st.lock().unwrap().file_closed(round);
+        }
         self.replied.remove(handle.as_bytes());
         Ok(ok(id))
     }
@@ -252,7 +321,7 @@ impl russh_sftp::server::Handler for Srv {
         offset: u64,
         len: u32,
     ) -> std::result::Result<Data, StatusCode> {
-        let Some(Open::File(p)) = self.open.get(handle.as_bytes()) else {
+        let Some(Open::File(p, _)) = self.open.get(handle.as_bytes()) else {
             return Err(StatusCode::Failure);
         };
         let mut st = self.st.lock().unwrap();
@@ -289,7 +358,7 @@ impl russh_sftp::server::Handler for Srv {
         offset: u64,
         data: Vec<u8>,
     ) -> std::result::Result<Status, StatusCode> {
-        let Some(Open::File(p)) = self.open.get(handle.as_bytes()) else {
+        let Some(Open::File(p, _)) = self.open.get(handle.as_bytes()) else {
             return Err(StatusCode::Failure);
         };
         let mut st = self.st.lock().unwrap();

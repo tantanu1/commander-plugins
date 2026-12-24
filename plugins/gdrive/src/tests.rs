@@ -187,6 +187,14 @@ fn fake_at(
     }
 }
 
+/// Item `path` of [`ME`], from the path cache when it is there (a stat asks Drive again).
+fn item(f: &Fake, path: &str) -> drive::Node {
+    match f.d.resolve(ME, path, &|| false).unwrap() {
+        Place::Item(n) => n,
+        place => panic!("{path}: {place:?}"),
+    }
+}
+
 fn all(d: &Arc<GDrive>, dir: &str) -> glue::Result<Vec<Vec<String>>> {
     let mut l = d.list(dir)?;
     let mut batches = Vec::new();
@@ -355,10 +363,7 @@ fn listing_pages_duplicates_and_cache() {
     // everything listed is cached: no lookups
     f.clear();
     for (name, size) in [("a {A2}.txt", 7), ("b_c {B1}", 1), ("a.txt", 5)] {
-        assert_eq!(
-            f.d.stat(&p(&format!("{MY_DRIVE}/{name}"))).unwrap().size,
-            size
-        );
+        assert_eq!(item(&f, &format!("{MY_DRIVE}/{name}")).size, size);
     }
     assert_eq!(
         f.d.stat(&p(&format!("{MY_DRIVE}/sub"))).unwrap().kind,
@@ -397,11 +402,12 @@ fn lookups_by_name_suffix_and_id() {
             }
             _ => files(""),
         },
+        ("GET", Some("root")) => resp(200, r#"{"id":"0ROOT"}"#),
         ("GET", Some("A2")) => {
             assert!(r.param("fields").contains("parents,trashed"));
             resp(
                 200,
-                r#"{"id":"A2","name":"a.txt","size":"3","parents":["root"]}"#,
+                r#"{"id":"A2","name":"a.txt","size":"3","parents":["0ROOT"]}"#,
             )
         }
         ("GET", Some("W1")) => resp(200, r#"{"id":"W1","name":"a.txt","parents":["F1"]}"#),
@@ -442,13 +448,90 @@ fn lookups_by_name_suffix_and_id() {
     );
     // all from the cache now
     f.clear();
-    assert!(f.d.stat(&p("My Drive/sub/Doc.gdoc.url")).is_ok());
+    item(&f, "My Drive/sub/Doc.gdoc.url");
     assert!(f.api().is_empty());
     assert!(matches!(
         f.d.resolve(ME, MY_DRIVE, &|| false).unwrap(),
         Place::Item(n) if n.id == "root"
     ));
     assert_eq!(f.d.resolve(ME, "", &|| false).unwrap(), Place::Account);
+}
+
+/// A move deletes its source only if a second stat shows no change: a file edited, moved away
+/// or trashed on Drive after it was listed must not be answered from the path cache. One
+/// request per stat; the folders above are not asked again.
+#[test]
+fn a_stat_sees_what_changed_on_drive_since_the_listing() {
+    type Get = (u16, String);
+    let now: Arc<Mutex<Get>> = Arc::default();
+    let get = now.clone();
+    let f = fake("fresh", move |r| match (r.file_id(), r.q().as_str()) {
+        (Some("root"), _) => resp(200, r#"{"id":"0ROOT"}"#),
+        (Some("A1" | "A2"), _) => {
+            let (status, body) = get.lock().unwrap().clone();
+            resp(status, body)
+        }
+        (None, "'root' in parents and trashed = false") => files(
+            r#"{"id":"F1","name":"sub","mimeType":"application/vnd.google-apps.folder"},
+            {"id":"A1","name":"a","size":"4","modifiedTime":"1970-01-01T00:00:01Z"},
+            {"id":"A2","name":"a","size":"4","modifiedTime":"1970-01-01T00:00:01Z"}"#,
+        ),
+        (None, "'F1' in parents and trashed = false") => {
+            files(r#"{"id":"A1","name":"a","size":"4","modifiedTime":"1970-01-01T00:00:01Z"}"#)
+        }
+        (None, q) if q.contains("name = ") => files(""), // no other one of that name
+        x => panic!("{x:?}"),
+    });
+    let set = |id: &str, name: &str, size: u32, secs: u32, parent: &str| {
+        let time = format!("1970-01-01T00:00:0{secs}Z");
+        let body = serde_json::json!({"id": id, "name": name, "size": size.to_string(),
+            "modifiedTime": time, "parents": [parent], "trashed": secs == 9});
+        *now.lock().unwrap() = (200, body.to_string());
+    };
+    for (path, id, name, parent) in [
+        ("My Drive/a", "A1", "a", "0ROOT"),
+        ("My Drive/a {A2}", "A2", "a", "0ROOT"),
+        ("My Drive/sub/a", "A1", "a", "F1"),
+    ] {
+        let path = &p(path);
+        let relist = || {
+            all(&f.d, &p(MY_DRIVE)).unwrap();
+            all(&f.d, &p("My Drive/sub")).unwrap();
+        };
+        let stat = || {
+            f.d.stat(path)
+                .map(|i| (i.size, i.mtime))
+                .map_err(|e| e.status)
+        };
+        relist();
+        set(id, name, 4, 1, parent);
+        assert_eq!(stat(), Ok((4, Some(1_000_000_000))), "{path}");
+        f.clear();
+        set(id, name, 5, 1, parent);
+        assert_eq!(stat(), Ok((5, Some(1_000_000_000))), "{path}: longer");
+        set(id, name, 5, 2, parent);
+        assert_eq!(stat(), Ok((5, Some(2_000_000_000))), "{path}: newer");
+        assert_eq!(f.api().len(), 2, "one request each");
+        let gone = [
+            ("moved away", id, name, 1, "ELSEWHERE"),
+            ("renamed", id, "b", 1, parent),
+            ("trashed", id, name, 9, parent),
+        ];
+        for (what, id, name, secs, parent) in gone {
+            relist();
+            set(id, name, 4, secs, parent);
+            assert_eq!(stat(), Err(abi::NOT_FOUND), "{path}: {what}");
+        }
+        relist();
+        *now.lock().unwrap() = (404, "{}".into());
+        assert_eq!(stat(), Err(abi::NOT_FOUND), "{path}: deleted");
+        relist();
+        *now.lock().unwrap() = (403, "{}".into());
+        assert!(
+            stat().is_err_and(|e| e != abi::NOT_FOUND),
+            "{path}: no answer"
+        );
+    }
 }
 
 #[test]
@@ -702,7 +785,7 @@ fn small_uploads_are_one_multipart_request() {
     assert_eq!(media, b"hello");
     // the new file is cached
     f.clear();
-    assert_eq!(f.d.stat(&p("My Drive/new.txt")).unwrap().size, 5);
+    assert_eq!(item(&f, "My Drive/new.txt").size, 5);
     assert!(f.api().is_empty());
     // overwrite: new content under the same id
     let e = f.d.writer(&p("My Drive/old"), false, None).err().unwrap();
@@ -1050,7 +1133,7 @@ fn mkdir_delete_rename_copy() {
         serde_json::json!({"name": "c.txt", "parents": ["F1"]})
     );
     f.clear();
-    assert_eq!(f.d.stat(&p("My Drive/sub/c.txt")).unwrap().size, 1);
+    assert_eq!(item(&f, "My Drive/sub/c.txt").size, 1);
     assert!(f.api().is_empty(), "the copy is cached");
     f.d.copy(
         &p("My Drive/Doc.gdoc.url"),

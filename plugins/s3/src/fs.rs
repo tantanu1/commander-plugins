@@ -1002,8 +1002,8 @@ impl Store {
 }
 
 /// Properties rows of a HEAD Object answer: key, size, date, ETag (multipart `-N` noted),
-/// content headers, storage class, encryption, version, restore/archive state, then every
-/// `x-amz-meta-*` as `Metadata: <name>`. Absent headers give no row (storage: STANDARD).
+/// GCS hashes, content headers, storage class, encryption, version, restore/archive state, then
+/// every `x-amz-meta-*` as `Metadata: <name>`. Absent headers give no row (storage: STANDARD).
 fn object_props(b: &str, k: &str, h: &ureq::http::HeaderMap) -> Vec<(String, String)> {
     let get = |n: &str| h.get(n).and_then(|v| v.to_str().ok()).map(str::to_owned);
     let mut rows = vec![
@@ -1026,6 +1026,11 @@ fn object_props(b: &str, k: &str, h: &ureq::http::HeaderMap) -> Vec<(String, Str
             _ => e,
         }),
     );
+    // GCS sends one header per hash. A multipart (composite) object has only crc32c.
+    let hashes: Vec<_> = (h.get_all("x-goog-hash").iter())
+        .filter_map(|v| v.to_str().ok())
+        .collect();
+    add("x-goog-hash", Some(hashes.join(", ")));
     for (label, n) in [
         ("Content-Type", "content-type"),
         ("Content-Encoding", "content-encoding"),

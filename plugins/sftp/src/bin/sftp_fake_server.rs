@@ -4,7 +4,8 @@
 //! unlimited, requests pipeline like on a WAN). Args: `<dir> <rtt ms> <small files> <big files>
 //! <big MiB>`. Tree: `/many/fNNNNN` (1..4000 bytes), `/big/bN`; password `pw`. Writes the
 //! client key (`<dir>/id`) and the host's `<dir>/known_hosts` line, prints `port <n>`; keeps
-//! `<dir>/reads` (`State::reads`: pipelined READs); exits when stdin closes.
+//! `<dir>/reads` (`State::reads`: pipelined READs) and `<dir>/files` (`State::files`: files
+//! open at once); exits when stdin closes.
 // The plugin's own test server source (no `crate::` paths); not every item is used here.
 #[allow(dead_code)]
 #[path = "../fake_server.rs"]
@@ -79,6 +80,7 @@ fn main() {
         g.readdir_batch = 100; // like OpenSSH
         g.quick_gap = Duration::from_millis(rtt as u64) / 2;
         g.reads_file = Some(dir.join("reads"));
+        g.files_file = Some(dir.join("files"));
         g.tree.insert("/many".into(), None);
         g.tree.insert("/big".into(), None);
         for i in 0..many {

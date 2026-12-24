@@ -325,7 +325,7 @@ enum Scope<'a> {
     Shared,
 }
 
-impl Scope<'_> {
+impl<'a> Scope<'a> {
     fn clause(&self) -> String {
         match self {
             Self::In(n) => format!("'{}' in parents", q_esc(&n.target)),
@@ -341,12 +341,11 @@ impl Scope<'_> {
         }
     }
 
-    fn holds(&self, v: &Value) -> bool {
-        match self {
-            Self::In(n) => v["parents"]
-                .as_array()
-                .is_some_and(|p| p.iter().any(|x| x.as_str() == Some(&n.target))),
-            Self::Shared => true,
+    /// The scope of the items in `dir` (see [`GDrive::scope_place`]).
+    fn of(dir: &'a Place) -> Self {
+        match dir {
+            Place::Item(f) => Self::In(f),
+            _ => Self::Shared,
         }
     }
 }
@@ -672,28 +671,86 @@ impl GDrive {
             .find(|(name, n)| clean(name) == *name && shown(name, n) == seg)
             .map(|x| x.1);
         if found.is_none()
-            && let Some((display, id)) = undup(seg)
+            && let Some((_, id)) = undup(seg)
         {
-            let url = self.file_url(
-                id,
-                &format!(
-                    "?supportsAllDrives=true&fields={}",
-                    enc(&format!("{FIELDS},parents,trashed"), false)
-                ),
-            );
-            found = match self.s.json(acct, "GET", &url, None, cancelled) {
-                Ok(f) if f["trashed"] != true && scope.holds(&f) => node_of(&f, &corpus)
-                    .filter(|(name, n)| shown(name, n) == display)
-                    .map(|x| x.1),
-                Ok(_) => None,
-                Err(e) if e.status == abi::NOT_FOUND => None,
-                Err(e) => return Err(e),
-            };
+            found = self.by_id(acct, id, scope, seg, cancelled)?;
         }
         if let Some(n) = &found {
             self.keep(key.to_owned(), n.clone());
         }
         Ok(found)
+    }
+
+    /// Item `id` if it (still) is what `scope` shows as `seg`.
+    fn by_id(
+        &self,
+        acct: &str,
+        id: &str,
+        scope: &Scope,
+        seg: &str,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<Node>> {
+        let fields = enc(&format!("{FIELDS},parents,trashed"), false);
+        let url = self.file_url(id, &format!("?supportsAllDrives=true&fields={fields}"));
+        let f = match self.s.json(acct, "GET", &url, None, cancelled) {
+            Err(e) if e.status == abi::NOT_FOUND => return Ok(None),
+            r => r?,
+        };
+        if f["trashed"] == true || !self.holds(acct, scope, &f, cancelled)? {
+            return Ok(None);
+        }
+        Ok(node_of(&f, &scope.corpus().1)
+            .filter(|(name, n)| {
+                let s = shown(name, n);
+                s == seg || dup_name(&s, &n.id) == seg
+            })
+            .map(|x| x.1))
+    }
+
+    /// Item `v` is in `scope`. Drive takes `root` for My Drive's folder but answers with its
+    /// real id: asked once, kept as the account's My Drive.
+    fn holds(
+        &self,
+        acct: &str,
+        scope: &Scope,
+        v: &Value,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<bool> {
+        let Scope::In(dir) = scope else {
+            return Ok(true);
+        };
+        let within = |id: &str| {
+            (v["parents"].as_array()).is_some_and(|p| p.iter().any(|x| x.as_str() == Some(id)))
+        };
+        if within(&dir.target) || dir.target != "root" {
+            return Ok(within(&dir.target));
+        }
+        let key = format!("{acct}/{MY_DRIVE}");
+        if let Some(root) = self.cached_node(&key) {
+            return Ok(within(&root.id));
+        }
+        let url = self.file_url("root", "?fields=id");
+        let r = self.s.json(acct, "GET", &url, None, cancelled)?;
+        let id = r["id"].as_str().unwrap_or("root");
+        self.keep(key, Node::folder(id, Corpus::User));
+        Ok(within(id))
+    }
+
+    /// Asks Drive about the cached file `p` again, by its id: what a listing or lookup said
+    /// may be old, and a move deletes its source only if a stat shows no change. One request,
+    /// its folders stay cached; a file no longer there is forgotten.
+    fn refresh(&self, acct: &str, p: &str, cancelled: &dyn Fn() -> bool) -> Result<()> {
+        let key = format!("{acct}/{p}");
+        let Some(n) = self.cached_node(&key).filter(|n| n.kind != Kind::Dir) else {
+            return Ok(());
+        };
+        let (dir, seg) = split(p);
+        let dir = self.scope_place(acct, dir, cancelled)?;
+        match self.by_id(acct, &n.id, &Scope::of(&dir), seg, cancelled)? {
+            Some(n) => self.keep(key, n),
+            None => self.forget(&key),
+        }
+        Ok(())
     }
 
     /// The shared drive at `key` (`<account>/Shared drives/<name>`).
@@ -800,10 +857,13 @@ impl GDrive {
         let full = self.full(path);
         match at(&full) {
             At::Accounts | At::SignIn => Ok(Item::dir("")),
-            At::Drive(a, p) => match self.resolve(a, p, &|| false)? {
-                Place::Item(n) => Ok(n.item(String::new())),
-                _ => Ok(Item::dir("")),
-            },
+            At::Drive(a, p) => {
+                self.refresh(a, p, &|| false)?;
+                match self.resolve(a, p, &|| false)? {
+                    Place::Item(n) => Ok(n.item(String::new())),
+                    _ => Ok(Item::dir("")),
+                }
+            }
         }
     }
 
@@ -1256,10 +1316,7 @@ impl GDrive {
             true => self.scope_place(a, qd, cancelled)?,
             false => Place::Item(self.folder_at(a, qd, cancelled)?),
         };
-        let scope = match &parent {
-            Place::Item(f) => Scope::In(f),
-            _ => Scope::Shared,
-        };
+        let scope = Scope::of(&parent);
         if let Some(e) = self.child(a, &to_key, &scope, qn, cancelled)?
             && e.id != n.id
         {

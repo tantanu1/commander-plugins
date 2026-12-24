@@ -4,7 +4,7 @@
 id = "gcs"
 name = "Google Cloud Storage"
 description = "Browse Google Cloud Storage buckets as a drive: gs://<connection>/bucket/path. Sign in with your Google account (gcloud auth login; no keys needed) or an HMAC key (installs the s3 plugin's library with it)."
-version = "0.1.6"
+version = "0.1.7"
 abi = 1
 transport = "dylib"
 kinds = ["vfs"]

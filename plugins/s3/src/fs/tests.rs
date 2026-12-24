@@ -1729,6 +1729,7 @@ fn properties_from_head_object() {
     assert_eq!(get("Content-Type"), Some("text/plain"));
     assert_eq!(get("Cache-Control"), Some("no-cache"));
     assert_eq!(get("Content-Encoding"), None);
+    assert_eq!(get("x-goog-hash"), None);
     assert_eq!(get("Storage class"), Some("GLACIER"));
     assert_eq!(get("Restore"), Some("ongoing-request=\"true\""));
     assert_eq!(get("Server-side encryption"), Some("aws:kms"));
@@ -1786,9 +1787,15 @@ fn gcs_mounts() {
 #[test]
 fn gcs_head_headers_as_properties() {
     let st = serve(
-        |_, _, _| {
-            let h = "x-goog-storage-class: NEARLINE\r\nx-goog-meta-owner: me\r\n";
-            (200, h.into(), String::new())
+        |_, p, _| {
+            let h = "x-goog-storage-class: NEARLINE\r\nx-goog-meta-owner: me\r\n\
+                     x-goog-hash: crc32c=FnKFFQ==\r\n";
+            // a plain upload also has an md5, in a header of its own
+            let md5 = match p {
+                "/b/k" => "x-goog-hash: md5=EivGmzgsUzAdL6zmtp0zRw==\r\n",
+                _ => "",
+            };
+            (200, format!("{h}{md5}"), String::new())
         },
         Tuning::default(),
     );
@@ -1796,4 +1803,11 @@ fn gcs_head_headers_as_properties() {
     let get = |n: &str| rows.iter().find(|(k, _)| k == n).map(|(_, v)| v.as_str());
     assert_eq!(get("Storage class"), Some("NEARLINE"));
     assert_eq!(get("Metadata: owner"), Some("me"));
+    assert_eq!(
+        get("x-goog-hash"),
+        Some("crc32c=FnKFFQ==, md5=EivGmzgsUzAdL6zmtp0zRw==")
+    );
+    let rows = st.head_props("b", "multipart").unwrap().unwrap();
+    let hash = rows.iter().find(|(k, _)| k == "x-goog-hash");
+    assert_eq!(hash.unwrap().1, "crc32c=FnKFFQ==");
 }

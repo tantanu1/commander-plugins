@@ -4,6 +4,14 @@ User-facing changes per release. The release workflows copy the `## vX.Y.Z` sect
 GitHub release notes (app: the whole section; plugins: its `### Plugins` part) and refuse to
 publish a tag that has no section here. Add the section in the version-bump commit.
 
+## v0.0.76
+
+### App
+- Interrupted renames can be recovered: if Commander or the computer stops in the middle of a rename, multi-rename, undo of a rename, or a restore from the Recycle Bin, the next start lists the files left under a temporary name and offers to put the original names back. Nothing is deleted or overwritten; "Keep as is" saves a readable list of the names. (Not covered: renames with administrator rights on Windows.)
+- Closing Commander during a multi-rename or an undo no longer cuts it off: it shows "Renaming N of M...", then closes by itself when it is done. If the rename or undo fails, the window stays open and shows the error.
+- Multi-rename and undo run in the background, so a slow drive no longer freezes the window.
+- macOS/Linux: copy and move with administrator rights refuse a file that is mostly empty space (more than 64 MB of holes) instead of filling the disk with it, as on Windows. Compressed files copy as before.
+
 ## v0.0.75
 
 ### App
