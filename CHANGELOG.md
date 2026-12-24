@@ -4,6 +4,29 @@ User-facing changes per release. The release workflows copy the `## vX.Y.Z` sect
 GitHub release notes (app: the whole section; plugins: its `### Plugins` part) and refuse to
 publish a tag that has no section here. Add the section in the version-bump commit.
 
+## v0.0.77
+
+### App
+- Safer moves: a move into an archive, or into or out of a plugin (S3, SFTP, Google Drive...), checks each file again before deleting the original. A file that changed meanwhile stays where it is and is named.
+- Packing names every file it could not read instead of leaving it out silently.
+- macOS/Linux: copy and move keep links as links (they used to become copies of the file behind them, or stop the job), so Mac apps keep their internal links. Pipes, sockets and devices are left out by name instead of hanging the job.
+- macOS/Linux: unpacking keeps file permissions, so programs can run, and creates the links stored in tar, zip and 7z archives. A link that leads outside the target folder is never created. Zips packed by Commander store permissions too (links are still left out of zips, and named).
+- Tar hard links unpack with their content; anything left out while unpacking is counted and named.
+- Windows: links in archives are left out with a note (links in zips used to become small text files); folder links and dead links no longer stop a copy, they are left out by name.
+- Uploads to plugins: folder links, dead links and special files are left out by name; moving a link to a file leaves the link in place (plugins cannot store links).
+- macOS: Control+Tab and Control+Shift+Tab switch the folder tabs (also in the Window menu; Cmd+Opt+Right/Left still work). Commander's windows no longer open as macOS window tabs.
+- New checksum type CRC32C (.crc32c), the one Google Cloud Storage uses: create and verify; a pasted `x-goog-hash` value is accepted as it is.
+- Checksum verify says how many lines it could not understand, and which format it expected.
+- Folder sync by content goes on past a file it cannot read, marks it, and asks before overwriting it.
+- Fewer freezes: after a big delete, in sync compare, and while checking an archive's size. Undo of a big delete is much faster.
+- A failed delete is always reported, with a retry for what is left.
+- Rename errors name your file instead of an internal temporary name; the Multi-Rename buttons stay visible in small windows.
+- "Unload idle plugins" also unloads viewer plugins that are no longer in use.
+
+### Plugins
+- s3 0.4.14, gcs 0.1.7: Properties show `x-goog-hash` (CRC32C, and MD5 when Google has it), also for multipart uploads, to check a file's integrity.
+- gdrive 0.1.6: a file edited on Google Drive while it is being moved out is no longer sent to the trash.
+
 ## v0.0.76
 
 ### App
