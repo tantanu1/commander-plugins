@@ -72,12 +72,21 @@ fn resp(status: u16, body: impl Into<Vec<u8>>) -> Resp {
         retry_after: None,
         location: None,
         range_end: None,
+        content_range: None,
         body: Box::new(io::Cursor::new(body.into())),
     }
 }
 
 fn files(json: &str) -> Resp {
     resp(200, format!(r#"{{"files":[{json}]}}"#))
+}
+
+/// A 206 with the bytes from `from` to the end of a file of `size`.
+fn part(from: usize, size: usize, body: &str) -> Resp {
+    Resp {
+        content_range: Some(format!("bytes {from}-{}/{size}", size - 1)),
+        ..resp(206, body)
+    }
 }
 
 thread_local! {
@@ -457,6 +466,30 @@ fn lookups_by_name_suffix_and_id() {
     assert_eq!(f.d.resolve(ME, "", &|| false).unwrap(), Place::Account);
 }
 
+/// An answer without My Drive's id is an error, not "not found", and is not remembered.
+#[test]
+fn my_drive_without_an_id_is_an_error() {
+    let n = AtomicU32::new(0);
+    let f = fake("rootid", move |r| match r.file_id() {
+        None => files(""),
+        Some("root") => match n.fetch_add(1, SeqCst) {
+            0 => resp(200, "{}"),
+            _ => resp(200, r#"{"id":"0ROOT"}"#),
+        },
+        Some(_) => resp(
+            200,
+            r#"{"id":"A2","name":"a.txt","size":"3","parents":["0ROOT"]}"#,
+        ),
+    });
+    let stat = || f.d.stat(&p("My Drive/a {A2}.txt"));
+    let e = stat().unwrap_err();
+    assert_eq!(
+        (e.status, e.msg.as_str()),
+        (abi::IO, "gdrive: Drive gave no id for My Drive")
+    );
+    assert_eq!(stat().unwrap().size, 3, "asked again");
+}
+
 /// A move deletes its source only if a second stat shows no change: a file edited, moved away
 /// or trashed on Drive after it was listed must not be answered from the path cache. One
 /// request per stat; the folders above are not asked again.
@@ -620,7 +653,9 @@ fn reads_are_ranged_and_resume() {
     let n = AtomicU32::new(0);
     let f = fake("read", move |r| match (r.method, r.file_id()) {
         ("GET", None) => match r.q().as_str() {
-            q if q.contains("name = 'f'") => files(r#"{"id":"F","name":"f","size":"10"}"#),
+            q if q.contains("name = 'f'") => {
+                files(r#"{"id":"F","name":"f","size":"10","md5Checksum":"m1"}"#)
+            }
             q if q.contains("name = 'g'") => files(r#"{"id":"G","name":"g","size":"4"}"#),
             q if q.contains("name = 'Doc.gdoc.url'") => files(
                 r#"{"id":"D","name":"Doc","mimeType":"application/vnd.google-apps.document"}"#,
@@ -630,15 +665,18 @@ fn reads_are_ranged_and_resume() {
             }
             _ => files(""),
         },
+        ("GET", Some("F")) if r.param("fields") == "md5Checksum" => {
+            resp(200, r#"{"md5Checksum":"m1"}"#)
+        }
         ("GET", Some("F")) => {
             assert_eq!(r.param("alt"), "media");
             assert!(r.h("authorization").is_some());
             match (n.fetch_add(1, SeqCst), r.h("range")) {
                 (0, Some("bytes=3-")) => Resp {
                     body: Box::new(Broken(io::Cursor::new(b"de".to_vec()))),
-                    ..resp(206, "")
+                    ..part(3, 10, "")
                 },
-                (1, Some("bytes=5-")) => resp(206, "fghij"),
+                (1, Some("bytes=5-")) => part(5, 10, "fghij"),
                 (2, None) => resp(200, "0123456789"),
                 x => panic!("{x:?}"),
             }
@@ -688,13 +726,14 @@ fn reads_are_ranged_and_resume() {
 fn broken_downloads_give_up_and_cancel() {
     let n = AtomicU32::new(0);
     let f = fake("readfail", move |r| match r.file_id() {
-        None => files(r#"{"id":"F","name":"f","size":"10"}"#),
+        None => files(r#"{"id":"F","name":"f","size":"10","md5Checksum":"m1"}"#),
+        Some(_) if r.param("fields") == "md5Checksum" => resp(200, r#"{"md5Checksum":"m1"}"#),
         Some(_) => match n.fetch_add(1, SeqCst) {
             0 => Resp {
                 body: Box::new(Broken(io::Cursor::new(b"ab".to_vec()))),
                 ..resp(200, "")
             },
-            1 => resp(206, "cdefghij"),
+            1 => part(2, 10, "cdefghij"),
             2 => Resp {
                 body: Box::new(Broken(io::Cursor::new(Vec::new()))),
                 ..resp(200, "")
@@ -729,6 +768,77 @@ fn broken_downloads_give_up_and_cancel() {
     r.read_exact(&mut [0u8; 1]).unwrap();
     flag.store(true, SeqCst);
     assert!(r.read(&mut [0u8; 1]).is_err());
+}
+
+/// The lookups before a read or a write look at the job's flag too.
+#[test]
+fn a_cancel_stops_the_lookups() {
+    let f = fake("lookupcancel", |_| Resp {
+        retry_after: Some(60),
+        ..resp(429, "")
+    });
+    let cancel = || -> Option<drive::Cancel> {
+        SLEPT.with(|s| s.borrow_mut().clear());
+        Some(Box::new(|| SLEPT.with(|s| !s.borrow().is_empty())))
+    };
+    let e = f.d.reader(&p("My Drive/f"), 0, cancel()).err().unwrap();
+    assert_eq!(e.status, abi::CANCELLED);
+    let e = f.d.writer(&p("My Drive/f"), false, cancel()).err().unwrap();
+    assert_eq!(e.status, abi::CANCELLED);
+    let e =
+        f.d.writer(&p("My Drive/sub/f"), false, cancel())
+            .err()
+            .unwrap();
+    assert_eq!(e.status, abi::CANCELLED);
+    assert_eq!(f.api().len(), 3, "one request each");
+}
+
+/// The MD5 asked after a break may break off as well: asked again. A 416 at the exact end is
+/// the end.
+#[test]
+fn a_resume_survives_a_broken_answer_and_the_exact_end() {
+    let n = AtomicU32::new(0);
+    let f = fake("readagain", move |r| match (r.file_id(), r.h("range")) {
+        (None, _) => files(r#"{"id":"F","name":"f","size":"2","md5Checksum":"m1"}"#),
+        (_, Some("bytes=2-")) => resp(416, ""),
+        _ if r.param("alt") == "media" => Resp {
+            body: Box::new(Broken(io::Cursor::new(b"ab".to_vec()))),
+            ..resp(200, "")
+        },
+        _ => match n.fetch_add(1, SeqCst) {
+            0 => resp(200, r#"{"md5Check"#),
+            _ => resp(200, r#"{"md5Checksum":"m1"}"#),
+        },
+    });
+    assert_eq!(read_all(f.d.reader(&p("My Drive/f"), 0, None)), "ab");
+}
+
+#[test]
+fn a_resumed_download_never_mixes_two_versions() {
+    for (name, now, whole) in [
+        ("same", r#"{"md5Checksum":"m1"}"#, true),
+        ("changed", r#"{"md5Checksum":"m2"}"#, false),
+        ("unknown", "{}", false),
+    ] {
+        let f = fake(&format!("readver-{name}"), move |r| {
+            match (r.file_id(), r.h("range")) {
+                (None, _) => {
+                    assert!(r.param("fields").contains("md5Checksum"));
+                    files(r#"{"id":"F","name":"f","size":"4","md5Checksum":"m1"}"#)
+                }
+                (_, Some("bytes=2-")) => part(2, 4, "cd"),
+                _ if r.param("alt") == "media" => Resp {
+                    body: Box::new(Broken(io::Cursor::new(b"ab".to_vec()))),
+                    ..resp(200, "")
+                },
+                _ => resp(200, now),
+            }
+        });
+        let mut got = Vec::new();
+        let mut r = f.d.reader(&p("My Drive/f"), 0, None).unwrap();
+        assert_eq!(r.read_to_end(&mut got).is_ok(), whole, "{name}");
+        assert_eq!(got, if whole { &b"abcd"[..] } else { b"ab" }, "{name}");
+    }
 }
 
 /// The multipart body's metadata JSON and media.
@@ -818,9 +928,16 @@ fn small_uploads_are_one_multipart_request() {
         );
     }
     // a cancelled writer refuses data
+    let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let c = flag.clone();
     let mut w =
-        f.d.writer(&p("My Drive/c"), false, Some(Box::new(|| true)))
-            .unwrap();
+        f.d.writer(
+            &p("My Drive/c"),
+            false,
+            Some(Box::new(move || c.load(SeqCst))),
+        )
+        .unwrap();
+    flag.store(true, SeqCst);
     assert_eq!(w.write(b"x").unwrap_err().status, abi::CANCELLED);
     // an upload answer without an item: the cache entry is dropped
     let g = fake("small2", |r| match r.method {
@@ -1710,7 +1827,9 @@ fn resumable_upload_resends_what_drive_lacks() {
 fn downloads_refresh_their_token_and_need_200_or_206() {
     let f = fake("dltoken", |r| {
         match (r.file_id(), r.h("authorization"), r.h("range")) {
-            (None, ..) if r.q().contains("'f'") => files(r#"{"id":"F","name":"f","size":"4"}"#),
+            (None, ..) if r.q().contains("'f'") => {
+                files(r#"{"id":"F","name":"f","size":"4","md5Checksum":"m1"}"#)
+            }
             (None, ..) => files(r#"{"id":"N","name":"n","size":"4"}"#),
             (Some("F"), Some("Bearer at1"), None) => Resp {
                 body: Box::new(Broken(io::Cursor::new(b"ab".to_vec()))),
@@ -1718,7 +1837,8 @@ fn downloads_refresh_their_token_and_need_200_or_206() {
             },
             // the first token expired meanwhile
             (Some("F"), Some("Bearer at1"), Some(_)) => resp(401, ""),
-            (Some("F"), Some("Bearer at2"), Some("bytes=2-")) => resp(206, "cd"),
+            (Some("F"), Some("Bearer at2"), Some("bytes=2-")) => part(2, 4, "cd"),
+            (Some("F"), Some("Bearer at2"), None) => resp(200, r#"{"md5Checksum":"m1"}"#),
             (Some("N"), ..) => resp(204, ""),
             x => panic!("{x:?}"),
         }

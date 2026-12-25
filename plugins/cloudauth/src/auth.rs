@@ -324,6 +324,8 @@ mod tests {
         expired: &["invalid_grant"],
         trim_refusal: true,
         redirect_description: false,
+        http_err: |_, _, _| unreachable!(),
+        limited: |_, _| false,
     };
     const O: Provider = Provider {
         name: "onedrive",
@@ -331,6 +333,8 @@ mod tests {
         expired: &["invalid_grant", "interaction_required"],
         trim_refusal: false,
         redirect_description: true,
+        http_err: |_, _, _| unreachable!(),
+        limited: |_, _| false,
     };
 
     #[test]

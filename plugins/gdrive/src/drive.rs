@@ -14,8 +14,10 @@ use crate::auth::{self, Endpoints, Settings};
 use crate::http::{Req, Resp, Transport, enc};
 use cloudauth::auth::Accounts;
 use cloudauth::cache::{self, TokenCache};
+use cloudauth::download::{Download, Opened, Source};
 use cloudauth::lock;
-pub use cloudauth::{SIGN_IN, parse_time};
+use cloudauth::request::{Sender, TRIES, Token};
+pub use cloudauth::{At, SIGN_IN, at, parse_time};
 use commander_plugin_abi::{self as abi, glue::Error, glue::Item, glue::Props, glue::Result};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -32,14 +34,13 @@ pub const DRIVES: &str = "Shared drives";
 pub const SIMPLE_MAX: usize = 5 << 20;
 /// Resumable upload chunk: a multiple of 256 KiB (Drive rule).
 pub const CHUNK: usize = 256 * 1024 * 32;
-/// Attempts per request on 429 / 403 rate limits / 5xx / network errors.
-const TRIES: u32 = 5;
 /// Path cache entries kept at most (then it starts over).
 const CACHE_MAX: usize = 100_000;
 const FOLDER: &str = "application/vnd.google-apps.folder";
 const SHORTCUT: &str = "application/vnd.google-apps.shortcut";
 const GAPPS: &str = "application/vnd.google-apps.";
-const FIELDS: &str = "id,name,mimeType,size,modifiedTime,shortcutDetails(targetId,targetMimeType)";
+const FIELDS: &str = "id,name,mimeType,size,modifiedTime,md5Checksum,\
+                      shortcutDetails(targetId,targetMimeType)";
 /// Name suffixes of link files ([`Kind::Url`]); `.url` alone = a shortcut to a file.
 const SUFFIXES: [(&str, &str); 9] = [
     ("document", ".gdoc.url"),
@@ -66,8 +67,17 @@ fn reason(v: &Value) -> &str {
     v["error"]["errors"][0]["reason"].as_str().unwrap_or("")
 }
 
+/// Drive's rate limits also come as a 403.
+pub fn limited(status: u16, text: &str) -> bool {
+    status == 403
+        && matches!(
+            reason(&serde_json::from_str(text).unwrap_or_default()),
+            "rateLimitExceeded" | "userRateLimitExceeded"
+        )
+}
+
 /// HTTP error -> ABI status + Drive's reason and message.
-fn http_err(what: &str, status: u16, text: &str) -> Error {
+pub fn http_err(what: &str, status: u16, text: &str) -> Error {
     let v: Value = serde_json::from_str(text).unwrap_or_default();
     let msg = v["error"]["message"].as_str().unwrap_or("");
     let st = match status {
@@ -159,6 +169,8 @@ pub struct Node {
     pub kind: Kind,
     pub size: u64,
     pub mtime: Option<i64>,
+    /// MD5 of a file's bytes: a resumed download checks it.
+    pub md5: Option<String>,
     /// What a listing of this folder asks: one shared drive only below `Shared drives/` (the
     /// user is a member); through a shortcut or `Shared with me` all drives (a folder's
     /// `driveId` may name a drive the user can't list: 404).
@@ -176,6 +188,7 @@ impl Node {
             kind: Kind::Dir,
             size: 0,
             mtime: None,
+            md5: None,
             corpus,
             shortcut: false,
             suffix: "",
@@ -224,6 +237,10 @@ pub enum Corpus {
     All,
 }
 
+fn md5_of(v: &Value) -> Option<String> {
+    v["md5Checksum"].as_str().map(str::to_owned)
+}
+
 /// (Drive name, item) of a `files` entry listed with `corpus` (its folder's); the shown name
 /// is `name + suffix`.
 pub fn node_of(v: &Value, corpus: &Corpus) -> Option<(String, Node)> {
@@ -266,6 +283,7 @@ pub fn node_of(v: &Value, corpus: &Corpus) -> Option<(String, Node)> {
             kind,
             size,
             mtime: v["modifiedTime"].as_str().and_then(parse_time),
+            md5: md5_of(v),
             corpus: match shortcut {
                 true => Corpus::All,
                 false => corpus.clone(),
@@ -288,25 +306,6 @@ fn raw_candidates(seg: &str) -> Vec<&str> {
         }
     }
     v
-}
-
-/// Where a mount path points.
-#[derive(Debug, PartialEq, Eq)]
-pub enum At<'a> {
-    Accounts,
-    SignIn,
-    /// (account, path in it; "" = its root).
-    Drive(&'a str, &'a str),
-}
-
-pub fn at(full: &str) -> At<'_> {
-    match full.split_once('/') {
-        _ if full.is_empty() => At::Accounts,
-        None if full == SIGN_IN => At::SignIn,
-        Some((SIGN_IN, _)) => At::SignIn,
-        None => At::Drive(full, ""),
-        Some((a, p)) => At::Drive(a, p),
-    }
 }
 
 /// A path inside an account.
@@ -399,9 +398,24 @@ impl Session {
         cache::wait(self.sleep, d, cancelled)
     }
 
-    /// One request of `acct` with retries: 429 / 403 rate limits / 5xx / network errors wait
-    /// `Retry-After` (else 1, 2, 4, 8 s); a 401 refreshes the token once. 2xx / 3xx = `Ok`,
-    /// anything else a mapped error (URL query strings, e.g. upload ids, never in it).
+    fn sender<'a>(
+        &'a self,
+        token: Token<'a>,
+        resend: bool,
+        cancelled: &'a dyn Fn() -> bool,
+    ) -> Sender<'a> {
+        Sender {
+            provider: &auth::PROVIDER,
+            http: &*self.http,
+            sleep: self.sleep,
+            token: Some(token),
+            resend,
+            cancelled,
+        }
+    }
+
+    /// One request of `acct` with retries ([`Sender::send`]). Creates name a generated id
+    /// ([`GDrive::created`]): a retry can't duplicate.
     fn send(
         &self,
         acct: &str,
@@ -414,8 +428,7 @@ impl Session {
         self.send_opts(acct, method, url, headers, body, cancelled, true)
     }
 
-    /// [`Self::send`]; `!resend`: a 5xx / network error is returned at once (IO), for a caller
-    /// that must ask the server what arrived before sending again (upload chunks).
+    /// [`Self::send`]; `!resend` ([`Sender::resend`]) for upload chunks.
     #[expect(
         clippy::too_many_arguments,
         reason = "send's arguments plus the resend switch"
@@ -430,54 +443,13 @@ impl Session {
         cancelled: &dyn Fn() -> bool,
         resend: bool,
     ) -> Result<Resp> {
-        let what = format!("{method} {}", url.split('?').next().unwrap_or(url));
-        let mut stale = false;
-        // The token a 401 refused (refreshed on the next try unless another request did).
-        let mut refused: Option<String> = None;
-        for n in 0..TRIES {
-            if cancelled() {
-                return Err(cancelled_err());
-            }
-            let mut h = headers.to_vec();
-            let used = self.token(acct, refused.take().as_deref())?;
-            h.push(("authorization", format!("Bearer {used}")));
-            let last = n + 1 == TRIES;
-            let wait = |after: Option<u64>| Duration::from_secs(after.unwrap_or(1 << n).min(120));
-            let after = match self.http.send(&Req {
+        self.sender(&|refused| self.token(acct, refused), resend, cancelled)
+            .send(&Req {
                 method,
                 url,
-                headers: h,
+                headers: headers.to_vec(),
                 body,
-            }) {
-                Ok(r) if r.status < 400 => return Ok(r),
-                Ok(r) if r.status == 401 && !stale && !last => {
-                    stale = true;
-                    refused = Some(used);
-                    continue;
-                }
-                // creates name a generated id ([`GDrive::created`]): a retry can't duplicate
-                Ok(r) if (r.status == 429 || (resend && r.status >= 500)) && !last => r.retry_after,
-                Ok(r) => {
-                    let (status, after) = (r.status, r.retry_after);
-                    let text = r.text();
-                    let limited = status == 403
-                        && matches!(
-                            reason(&serde_json::from_str(&text).unwrap_or_default()),
-                            "rateLimitExceeded" | "userRateLimitExceeded"
-                        );
-                    if !limited || last {
-                        return Err(http_err(&what, status, &text));
-                    }
-                    after
-                }
-                Err(_) if resend && !last => None,
-                Err(e) => return Err(err(abi::IO, format!("gdrive: {what}: {e}"))),
-            };
-            if !self.wait(wait(after), cancelled) {
-                return Err(cancelled_err());
-            }
-        }
-        unreachable!("the last try returns")
+            })
     }
 
     pub fn json(
@@ -495,8 +467,13 @@ impl Session {
             ),
             None => (Vec::new(), String::new()),
         };
-        let r = self.send(acct, method, url, &h, b.as_bytes(), cancelled)?;
-        Ok(serde_json::from_str(&r.text()).unwrap_or_default())
+        self.sender(&|refused| self.token(acct, refused), true, cancelled)
+            .json(&Req {
+                method,
+                url,
+                headers: h,
+                body: b.as_bytes(),
+            })
     }
 }
 
@@ -731,7 +708,9 @@ impl GDrive {
         }
         let url = self.file_url("root", "?fields=id");
         let r = self.s.json(acct, "GET", &url, None, cancelled)?;
-        let id = r["id"].as_str().unwrap_or("root");
+        let id = r["id"]
+            .as_str()
+            .ok_or_else(|| err(abi::IO, "gdrive: Drive gave no id for My Drive"))?;
         self.keep(key, Node::folder(id, Corpus::User));
         Ok(within(id))
     }
@@ -994,7 +973,7 @@ impl GDrive {
         let full = self.full(path);
         let (a, p) = self.drive(&full)?;
         let key = format!("{a}/{p}");
-        let n = self.item_at(a, p, &|| false)?;
+        let n = self.item_at(a, p, &|| cancel.as_ref().is_some_and(|c| c()))?;
         let rest = |b: Vec<u8>| -> Box<dyn Read + Send> {
             let mut c = io::Cursor::new(b);
             c.set_position(offset);
@@ -1005,17 +984,17 @@ impl GDrive {
             Kind::Url => Ok(rest(url_text(&n.target).into_bytes())),
             Kind::File if offset >= n.size => Ok(Box::new(io::empty())),
             Kind::File => {
-                let mut d = Download {
+                let media = Media {
                     s: self.s.clone(),
                     acct: a.to_owned(),
                     url: self.file_url(&n.target, "?alt=media&supportsAllDrives=true"),
-                    pos: offset,
-                    body: None,
-                    cancel,
+                    md5_url: self.file_url(&n.target, "?supportsAllDrives=true&fields=md5Checksum"),
+                    md5: n.md5,
+                    size: n.size,
                 };
-                let r = d.open();
-                self.gone(&key, r)?;
-                Ok(Box::new(d))
+                let source = Box::new(media);
+                let d = Download::new(&auth::PROVIDER, self.s.sleep, cancel, offset, source);
+                Ok(Box::new(self.gone(&key, d)?))
             }
         }
     }
@@ -1079,14 +1058,31 @@ fn range(offset: u64) -> Vec<(&'static str, String)> {
     }
 }
 
-/// A download answer's body at `offset`: a 200 (range ignored) skips there itself.
-fn skip_unranged(r: Resp, offset: u64) -> Result<Box<dyn Read + Send>> {
-    let mut body = r.body;
-    if r.status == 200 && offset > 0 {
-        io::copy(&mut (&mut body).take(offset), &mut io::sink())
-            .map_err(|e| err(abi::IO, format!("gdrive: download: {e}")))?;
+/// A file's bytes by its id.
+struct Media {
+    s: Arc<Session>,
+    acct: String,
+    url: String,
+    /// Asks its MD5 only.
+    md5_url: String,
+    /// Its MD5 and size as listed.
+    md5: Option<String>,
+    size: u64,
+}
+
+impl Source for Media {
+    fn open(&mut self, pos: u64, cancelled: &dyn Fn() -> bool) -> Result<Opened> {
+        Ok(Opened {
+            resp: (self.s).send(&self.acct, "GET", &self.url, &range(pos), &[], cancelled)?,
+            size: Some(self.size),
+            version: self.md5.clone(),
+        })
     }
-    Ok(body)
+
+    fn version(&mut self, cancelled: &dyn Fn() -> bool) -> Result<Option<String>> {
+        let v = (self.s).json(&self.acct, "GET", &self.md5_url, None, cancelled)?;
+        Ok(md5_of(&v))
+    }
 }
 
 /// Writes and the rest of the mutating calls.
@@ -1100,9 +1096,10 @@ impl GDrive {
         let full = self.full(path);
         let (a, p) = self.drive(&full)?;
         let (dir, name) = split(p);
-        let parent = self.folder_at(a, dir, &|| false)?;
+        let cancelled = || cancel.as_ref().is_some_and(|c| c());
+        let parent = self.folder_at(a, dir, &cancelled)?;
         let key = format!("{a}/{p}");
-        let existing = match self.child(a, &key, &Scope::In(&parent), name, &|| false)? {
+        let existing = match self.child(a, &key, &Scope::In(&parent), name, &cancelled)? {
             None => None,
             Some(_) if !overwrite => {
                 return Err(err(abi::EXISTS, format!("gdrive: {full}: exists")));
@@ -1623,71 +1620,6 @@ impl Drop for Writer {
                 body: &[],
             };
             let _ = self.d.s.http.send(&req);
-        }
-    }
-}
-
-/// A download read from `pos`; a broken stream re-opens at the byte it stopped (`Range`, a
-/// fresh token if the old one expired meanwhile), up to [`TRIES`] times in a row without
-/// progress.
-struct Download {
-    s: Arc<Session>,
-    acct: String,
-    url: String,
-    pos: u64,
-    body: Option<Box<dyn Read + Send>>,
-    cancel: Option<Cancel>,
-}
-
-impl Download {
-    fn cancelled(&self) -> bool {
-        self.cancel.as_ref().is_some_and(|c| c())
-    }
-
-    /// (Re-)opens the stream at `pos` (retries and token refresh by [`Session::send`]).
-    fn open(&mut self) -> Result<()> {
-        let c = || self.cancelled();
-        let r = self
-            .s
-            .send(&self.acct, "GET", &self.url, &range(self.pos), &[], &c)?;
-        if !matches!(r.status, 200 | 206) {
-            return Err(err(abi::IO, format!("gdrive: download: HTTP {}", r.status)));
-        }
-        self.body = Some(skip_unranged(r, self.pos)?);
-        Ok(())
-    }
-}
-
-impl Read for Download {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let mut fails = 0;
-        loop {
-            if self.cancelled() {
-                return Err(io::Error::other("cancelled"));
-            }
-            let res = match &mut self.body {
-                Some(b) => b.read(buf),
-                None => match self.open() {
-                    Ok(()) => continue,
-                    Err(e) => return Err(io::Error::other(e.msg)),
-                },
-            };
-            match res {
-                Ok(n) => {
-                    self.pos += n as u64;
-                    return Ok(n);
-                }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) if fails + 1 >= TRIES => return Err(e),
-                Err(_) => {
-                    fails += 1;
-                    self.body = None;
-                    let c = || self.cancelled();
-                    if !self.s.wait(Duration::from_secs(1 << fails), &c) {
-                        return Err(io::Error::other("cancelled"));
-                    }
-                }
-            }
         }
     }
 }

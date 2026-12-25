@@ -37,7 +37,16 @@ fn resp(status: u16, body: impl Into<Vec<u8>>) -> Resp {
         retry_after: None,
         location: None,
         range_end: None,
+        content_range: None,
         body: Box::new(io::Cursor::new(body.into())),
+    }
+}
+
+/// A 206 with the bytes from `from` to the end of a file of `size`.
+fn part(from: usize, size: usize, body: &str) -> Resp {
+    Resp {
+        content_range: Some(format!("bytes {from}-{}/{size}", size - 1)),
+        ..resp(206, body)
     }
 }
 
@@ -411,6 +420,8 @@ impl Read for Broken {
 fn download_is_ranged_and_resumes() {
     let data: Vec<u8> = (0..100u8).collect();
     let f = fake("down", move |r| match r.url.as_str() {
+        // an item without a download URL: `/content` redirects to it
+        "https://g.test/me/drive/root:/f.bin" => resp(200, r#"{"cTag":"c1"}"#),
         "https://g.test/me/drive/root:/f.bin:/content" => Resp {
             location: Some("https://dl.test/f".into()),
             ..resp(302, "")
@@ -435,13 +446,13 @@ fn download_is_ranged_and_resumes() {
                     io::Cursor::new(data[from..].to_vec()),
                     cut.min(100 - from),
                 )),
-                ..resp(206, "")
+                ..part(from, 100, "")
             }
         }
         u => panic!("{u}"),
     });
     let mut out = Vec::new();
-    f.d.reader("me@example.com/f.bin", 5)
+    f.d.reader("me@example.com/f.bin", 5, None)
         .unwrap()
         .read_to_end(&mut out)
         .unwrap();
@@ -452,6 +463,191 @@ fn download_is_ranged_and_resumes() {
         .filter_map(|r| r.h("range").map(str::to_owned))
         .collect();
     assert_eq!(ranges, ["bytes=5-", "bytes=15-"]);
+}
+
+/// The `n`-th request for the item of `/f` answers a fresh pre-authorized URL (`...SECRET<n>`)
+/// and the cTag `ctags[n]` ("" = none; the last one stays); `dl` answers at those URLs, called
+/// with the request count.
+fn download_fake(
+    name: &str,
+    ctags: &'static [&'static str],
+    dl: impl Fn(u32, &Rec) -> Resp + Send + Sync + 'static,
+) -> Fake {
+    let (items, n) = (AtomicU32::new(0), AtomicU32::new(0));
+    fake(name, move |r| match r.url.starts_with(G) {
+        true => {
+            assert_eq!(r.url, "https://g.test/me/drive/root:/f");
+            let i = items.fetch_add(1, SeqCst) as usize;
+            let mut v = serde_json::json!({"name": "f", "file": {},
+                "@microsoft.graph.downloadUrl": format!("https://dl.test/f?tempauth=SECRET{i}")});
+            match ctags[i.min(ctags.len() - 1)] {
+                "" => {}
+                h if h.starts_with("hash") => v["file"]["hashes"]["quickXorHash"] = h.into(),
+                t => v["cTag"] = t.into(),
+            }
+            resp(200, v.to_string())
+        }
+        false => {
+            assert_eq!(r.h("authorization"), None);
+            dl(n.fetch_add(1, SeqCst), r)
+        }
+    })
+}
+
+/// `body`, then a broken connection.
+fn breaks_after(status: u16, body: &str) -> Resp {
+    struct Reset;
+    impl Read for Reset {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::ConnectionReset.into())
+        }
+    }
+    let body = io::Cursor::new(body.as_bytes().to_vec());
+    Resp {
+        body: Box::new(body.chain(Reset)),
+        ..resp(status, "")
+    }
+}
+
+#[test]
+fn a_cancel_stops_the_waits_of_a_download() {
+    use glue::Fs;
+    let cancel = || Box::new(|| SLEPT.with(|s| !s.borrow().is_empty()));
+    // the wait before the re-open of a broken stream
+    let f = download_fake("dlcancel", &["c1"], |_, _| breaks_after(200, "ab"));
+    SLEPT.with(|s| s.borrow_mut().clear());
+    let mut r = <OneDrive as Fs>::reader_job(&f.d, "me@example.com/f", 0, cancel()).unwrap();
+    let mut got = Vec::new();
+    assert!(r.read_to_end(&mut got).is_err());
+    assert_eq!(got, b"ab");
+    assert_eq!(SLEPT.with(|s| s.borrow().len()), 1, "one 250 ms step");
+    assert_eq!(f.graph().len(), 2, "never re-opened");
+    // the waits of the first open: a throttled Graph, a throttled download host
+    let throttled = || Resp {
+        retry_after: Some(60),
+        ..resp(429, "")
+    };
+    let g = fake("dlcancel2", move |_| throttled());
+    let h = download_fake("dlcancel3", &["c1"], move |_, _| throttled());
+    for (f, requests) in [(g, 1), (h, 2)] {
+        SLEPT.with(|s| s.borrow_mut().clear());
+        let r = <OneDrive as Fs>::reader_job(&f.d, "me@example.com/f", 0, cancel());
+        assert_eq!(r.err().unwrap().status, abi::CANCELLED);
+        assert_eq!(SLEPT.with(|s| s.borrow().len()), 1);
+        assert_eq!(f.graph().len(), requests);
+    }
+}
+
+/// Graph's cTag (else quickXorHash) tells whether a broken download may go on.
+#[test]
+fn a_resumed_download_never_mixes_two_versions() {
+    const SAME: &str = "";
+    const CHANGED: &str =
+        "onedrive: download broke off and can't go on: the file changed meanwhile";
+    const UNKNOWN: &str = "onedrive: download broke off and can't go on: the service doesn't tell \
+                           whether the file changed meanwhile";
+    // cTags of the first open, the re-open, the check after it; outcome
+    let cases: [(&'static [&'static str], &str); 6] = [
+        (&["c1"], SAME),
+        (&["hash1"], SAME),
+        (&["c1", "c2"], CHANGED),
+        (&["hash1", "hash2"], CHANGED),
+        // changed between the item request and the re-open
+        (&["c1", "c1", "c2"], CHANGED),
+        (&[""], UNKNOWN),
+    ];
+    for (i, (ctags, want)) in cases.into_iter().enumerate() {
+        let f = download_fake(&format!("dlver{i}"), ctags, |n, r| match n {
+            0 => breaks_after(200, "ab"),
+            _ => {
+                assert_eq!(r.h("range"), Some("bytes=2-"));
+                part(2, 4, "cd")
+            }
+        });
+        let mut got = Vec::new();
+        let mut r = f.d.reader("me@example.com/f", 0, None).unwrap();
+        let e = r.read_to_end(&mut got).err().map(|e| e.to_string());
+        assert_eq!(e.as_deref().unwrap_or(SAME), want, "{ctags:?}");
+        assert_eq!(got, if want == SAME { &b"abcd"[..] } else { b"ab" });
+    }
+}
+
+/// An item answer that breaks off is asked again, at the first open and at a re-open; the
+/// 416 of a stream that broke at the exact end is the end by the item's size.
+#[test]
+fn a_download_survives_broken_item_answers() {
+    let n = AtomicU32::new(0);
+    let f = fake("dlitem", move |r| match r.url.starts_with(G) {
+        true => {
+            let item =
+                r#"{"size":2,"cTag":"c1","@microsoft.graph.downloadUrl":"https://dl.test/f"}"#;
+            match n.fetch_add(1, SeqCst) % 2 {
+                0 => breaks_after(200, &item[..20]),
+                _ => resp(200, item),
+            }
+        }
+        false if r.h("range").is_some() => resp(416, ""),
+        false => breaks_after(200, "ab"),
+    });
+    let mut got = String::new();
+    let mut r = f.d.reader("me@example.com/f", 0, None).unwrap();
+    r.read_to_string(&mut got).unwrap();
+    assert_eq!(got, "ab");
+}
+
+/// The URL of a long download expires: a re-open asks for a new one.
+#[test]
+fn a_resumed_download_gets_a_fresh_url() {
+    let f = download_fake("dlfresh", &["c1"], |n, r| match (n, r.h("range")) {
+        (0, None) => breaks_after(200, "ab"),
+        (_, Some("bytes=2-")) if r.url.ends_with("SECRET1") => part(2, 4, "cd"),
+        // the range ignored: skipped to the offset
+        (_, Some("bytes=1-")) => resp(200, "abcd"),
+        _ => resp(401, ""),
+    });
+    let read = |offset| {
+        let mut got = String::new();
+        let mut r = f.d.reader("me@example.com/f", offset, None).unwrap();
+        r.read_to_string(&mut got).unwrap();
+        got
+    };
+    assert_eq!(read(0), "abcd");
+    assert_eq!(read(1), "bcd");
+}
+
+#[test]
+fn a_range_past_the_end_is_the_end() {
+    let f = download_fake("dl416", &["c1"], |_, _| Resp {
+        content_range: Some("bytes */9".into()),
+        ..resp(416, "")
+    });
+    let mut got = Vec::new();
+    let mut r = f.d.reader("me@example.com/f", 9, None).unwrap();
+    r.read_to_end(&mut got).unwrap();
+    assert!(got.is_empty());
+    assert_eq!(f.graph().len(), 2);
+    let e = f.d.reader("me@example.com/f", 8, None).err().unwrap();
+    assert_eq!(e.status, abi::IO);
+}
+
+#[test]
+fn the_download_url_is_never_in_errors() {
+    let refused = |_, _: &Rec| resp(401, r#"{"error":{"code":"unauthenticated"}}"#);
+    let f = download_fake("dlleak", &["c1"], refused);
+    let e = f.d.reader("me@example.com/f", 0, None).err().unwrap();
+    // IO: the link was refused, not the sign-in
+    assert_eq!(
+        (e.status, e.msg.as_str()),
+        (abi::IO, "onedrive: GET download: HTTP 401 unauthenticated")
+    );
+    // the same for a re-open
+    let f = download_fake("dlleak2", &["c1"], move |n, r| match n {
+        0 => breaks_after(200, "ab"),
+        _ => refused(n, r),
+    });
+    let mut r = f.d.reader("me@example.com/f", 0, None).unwrap();
+    let e = r.read_to_end(&mut Vec::new()).unwrap_err().to_string();
+    assert_eq!(e, "onedrive: GET download: HTTP 401 unauthenticated");
 }
 
 #[test]
@@ -608,6 +804,7 @@ fn edge_cases() {
     // network errors are retried; a direct 200 download skips to the offset
     let n = AtomicU32::new(0);
     let f = fake("edge", move |r| match (r.method, r.url.as_str()) {
+        ("GET", u) if u.ends_with("/root:/f") => resp(200, "{}"),
         ("GET", u) if u.ends_with("/f:/content") => resp(200, "0123456789"),
         ("GET", u) if u.contains("?$select=folder") => resp(200, r#"{"name":"file"}"#),
         ("GET", _) => match n.fetch_add(1, SeqCst) {
@@ -620,13 +817,13 @@ fn edge_cases() {
         (m, u) => panic!("{m} {u}"),
     });
     let mut s = String::new();
-    f.d.reader("me@example.com/f", 4)
+    f.d.reader("me@example.com/f", 4, None)
         .unwrap()
         .read_to_string(&mut s)
         .unwrap();
     assert_eq!(s, "456789");
     s.clear();
-    f.d.reader("me@example.com/f", 0)
+    f.d.reader("me@example.com/f", 0, None)
         .unwrap()
         .read_to_string(&mut s)
         .unwrap();
@@ -655,7 +852,7 @@ fn edge_cases() {
         abi::INVALID
     );
     assert_eq!(
-        f.d.reader(SIGN_IN, 0).err().unwrap().status,
+        f.d.reader(SIGN_IN, 0, None).err().unwrap().status,
         abi::UNSUPPORTED
     );
     for p in ["", SIGN_IN, "me@example.com", "<Sign in>/x"] {
@@ -685,7 +882,7 @@ fn edge_cases() {
     // cancelled before a request; the network down
     let w =
         g.d.writer("me@example.com/c", false, big, Some(Box::new(|| true)));
-    assert!(w.is_ok(), "the session is made before any data");
+    assert_eq!(w.err().unwrap().status, abi::CANCELLED);
     let down = OneDrive::with(
         Arc::new(|_: &Req| -> io::Result<Resp> { Err(io::ErrorKind::ConnectionReset.into()) }),
         G,
@@ -761,6 +958,7 @@ fn glue_delegates() {
     let f = fake("glue", |r| match (r.method, r.url.as_str()) {
         ("GET", u) if u.contains(":/children") => resp(200, r#"{"value":[{"name":"a"}]}"#),
         ("GET", u) if u.contains("?$select=folder") => resp(200, r#"{"folder":{"childCount":0}}"#),
+        ("GET", u) if u.ends_with("root:/f") => resp(200, "{}"),
         ("GET", _) => resp(200, "xyz"),
         _ => resp(201, "{}"),
     });
@@ -802,7 +1000,8 @@ fn ureq_transport() {
         for answer in [
             "HTTP/1.1 302 Found\r\nlocation: https://dl.test/x\r\nretry-after: 3\r\n\
              connection: close\r\ncontent-length: 0\r\n\r\n",
-            "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 2\r\n\r\nok",
+            "HTTP/1.1 206 Partial Content\r\nconnection: close\r\n\
+             content-range: bytes 1-2/3\r\ncontent-length: 2\r\n\r\nok",
         ] {
             let (mut s, _) = l.accept().unwrap();
             let mut buf = vec![0; 4096];
@@ -838,7 +1037,8 @@ fn ureq_transport() {
             body: b"hi",
         })
         .unwrap();
-    assert_eq!((r.status, r.text()), (200, "ok".to_owned()));
+    assert_eq!(r.content_range.as_deref(), Some("bytes 1-2/3"));
+    assert_eq!((r.status, r.text()), (206, "ok".to_owned()));
     let reqs = h.join().unwrap();
     assert!(
         reqs[0].starts_with("GET /a ") && reqs[0].contains("x-a: 1"),
@@ -895,9 +1095,15 @@ fn upload_url_never_in_errors_and_low_hint_spills() {
 
 #[test]
 fn download_3xx_without_url_is_an_error() {
-    let f = fake("3xx", |_| resp(302, ""));
+    let f = fake("3xx", |r| match r.url.ends_with(":/content") {
+        true => resp(302, ""),
+        false => resp(200, "{}"),
+    });
     assert_eq!(
-        f.d.reader("me@example.com/f", 0).err().unwrap().status,
+        f.d.reader("me@example.com/f", 0, None)
+            .err()
+            .unwrap()
+            .status,
         abi::IO
     );
 }
@@ -1002,7 +1208,53 @@ fn desktop_client_folder_is_used_without_sign_in() {
         assert_eq!(e.status, abi::INVALID, "{bad}");
     }
     assert!(m.is_local_root(""));
+    #[cfg(windows)]
+    never_the_twin_of_an_odd_name(&d, root, &dir);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Without `\\?\` Windows takes `x.` for `x` and `D.\f` for `D\f` (B124).
+#[cfg(windows)]
+fn never_the_twin_of_an_odd_name(d: &Arc<OneDrive>, root: &str, dir: &std::path::Path) {
+    use glue::Fs;
+    let exact = std::path::PathBuf::from(format!(r"\\?\{}", dir.display()));
+    for sub in ["D", "D."] {
+        std::fs::create_dir(exact.join(sub)).unwrap();
+    }
+    let files = ["x", "x.", r"D\f", r"D.\f"];
+    for f in files {
+        std::fs::write(exact.join(f), f).unwrap();
+    }
+    for odd in ["x.", "D./f", "nul"] {
+        let name = odd.split('/').next().unwrap();
+        let (at, new) = (format!("{root}/{odd}"), format!("{root}/new"));
+        let errs = [
+            <OneDrive as Fs>::stat(d, &at).err(),
+            <OneDrive as Fs>::reader(d, &at, 0).err(),
+            <OneDrive as Fs>::writer(d, &at, true, 0).err(),
+            <OneDrive as Fs>::mkdir(d, &at).err(),
+            <OneDrive as Fs>::remove_file(d, &at).err(),
+            <OneDrive as Fs>::remove_dir(d, &at).err(),
+            <OneDrive as Fs>::rename(d, &at, &new, &|| false).err(),
+            <OneDrive as Fs>::rename(d, &format!("{root}/x"), &at, &|| false).err(),
+            <OneDrive as Fs>::list(d, &at).err(),
+        ];
+        for (i, e) in errs.into_iter().enumerate() {
+            let e = e.unwrap_or_else(|| panic!("{odd}: call {i} went through"));
+            assert_eq!(e.status, abi::INVALID);
+            assert!(e.msg.contains(&format!("'{name}' ")), "{}", e.msg);
+        }
+    }
+    for f in files {
+        assert_eq!(std::fs::read_to_string(exact.join(f)).unwrap(), f);
+    }
+    // `dir` itself goes in the caller; the odd names only this way.
+    for sub in ["D.", "D"] {
+        std::fs::remove_dir_all(exact.join(sub)).unwrap();
+    }
+    for f in ["x.", "x"] {
+        std::fs::remove_file(exact.join(f)).unwrap();
+    }
 }
 
 /// A copy job runs many files at once (plugin.toml `parallel_files`): each request goes out on

@@ -78,6 +78,8 @@ pub struct Tuning {
     /// Per request: TCP/TLS connect and wait for the response headers.
     pub connect: Duration,
     pub response: Duration,
+    /// Longest silence inside a GET's body (at least `response`; not a setting).
+    pub stall: Duration,
     /// Extra attempts after a 5xx / transport error ([`crate::client::Client::send`]).
     pub retries: u32,
     /// ListObjectsV2 `max-keys` for listings.
@@ -95,6 +97,7 @@ impl Default for Tuning {
             up_part: 8 * MIB,
             connect: Duration::from_secs(15),
             response: Duration::from_secs(120),
+            stall: Duration::from_secs(120),
             retries: 2,
             page: 1000,
         }

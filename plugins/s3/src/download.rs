@@ -1,8 +1,9 @@
 //! Parallel ranged downloads: an object with more than one chunk left after the read offset is
 //! fetched by up to `download_parallel` workers (`Range` + `If-Match` per chunk) and handed to
 //! the read stream in order. At most `download_parallel` chunks are in flight / buffered
-//! besides the one being read (reorder window).
-use crate::client::{Error, Req, Resp, Result};
+//! besides the one being read (reorder window). A body that breaks off or stalls goes on where
+//! it stopped, pinned to the ETag ([`Resume`]).
+use crate::client::{Error, Req, Resp, Result, Stop};
 use crate::fs::Store;
 use crate::lock;
 use crate::settings::{self, Tuning};
@@ -11,6 +12,7 @@ use std::collections::HashMap;
 use std::io::{self, Cursor, Read};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -20,16 +22,44 @@ const PROGRESS: usize = 64 << 10;
 const POLL: Duration = Duration::from_millis(50);
 const CHANGED: &str = "object changed during the download";
 
+/// The host's cancel callback, shared by the parts of one read stream. Only called inside the
+/// host's own calls (it points into its job), never from our threads.
+pub type Flag = Arc<Mutex<Cancel>>;
+
+pub fn stopped(c: Option<&Flag>) -> bool {
+    c.is_some_and(|c| lock(c)())
+}
+
 fn header<'a>(resp: &'a Resp, name: &str) -> Option<&'a str> {
     resp.headers().get(name).and_then(|v| v.to_str().ok())
 }
 
-/// `Content-Range: bytes a-b/total` -> (a, total).
+/// `Content-Range: bytes a-b/total` -> (a, total). `None` for a total of `*` too: without the
+/// size, a short body or another version's could pass for the whole object.
 fn content_range(resp: &Resp) -> Option<(u64, u64)> {
     let (range, total) = header(resp, "content-range")?
         .strip_prefix("bytes ")?
         .split_once('/')?;
     Some((range.split_once('-')?.0.parse().ok()?, total.parse().ok()?))
+}
+
+/// The ETag byte ranges can be pinned to (If-Match compares strongly: never a weak one).
+fn strong_etag(resp: &Resp) -> Option<String> {
+    header(resp, "etag")
+        .filter(|t| !t.starts_with("W/"))
+        .map(str::to_owned)
+}
+
+/// Where the object ends, by a 206's Content-Range or a 200's length.
+fn total(resp: &Resp) -> Option<u64> {
+    match resp.status().as_u16() {
+        206 => Some(content_range(resp)?.1),
+        _ => header(resp, "content-length")?.parse().ok(),
+    }
+}
+
+fn body(r: Resp) -> Box<dyn Read + Send> {
+    Box::new(r.into_body().into_reader())
 }
 
 /// Worth another attempt: network / body errors and 5xx (permanent ones carry their status).
@@ -49,18 +79,17 @@ pub fn stream(
     (bucket, key): (&str, &str),
     (offset, tune): (u64, Tuning),
     resp: Resp,
-    cancelled: Cancel,
+    cancelled: Option<Flag>,
 ) -> Result<Option<Box<dyn Read + Send>>> {
-    let body = |r: Resp| -> Box<dyn Read + Send> { Box::new(r.into_body().into_reader()) };
     let st = resp.status().as_u16();
-    // a weak ETag can't pin byte ranges (If-Match compares strongly)
-    let etag = header(&resp, "etag")
-        .filter(|t| !t.starts_with("W/"))
-        .map(str::to_owned);
     let total = match (st, content_range(&resp)) {
         (206, Some((a, total))) if a == offset => total,
         (206, _) => return Ok(None),
-        _ if offset == 0 => return Ok(Some(body(resp))), // Range ignored: the whole object
+        // Range ignored: the whole object
+        _ if offset == 0 => {
+            let at = (offset, tune);
+            return Ok(Some(single(store, (bucket, key), at, resp, cancelled)));
+        }
         _ => {
             let msg = format!("s3: {bucket}/{key}: server ignored the Range request (HTTP {st})");
             return Err(Error::new(abi::IO, msg));
@@ -72,18 +101,13 @@ pub fn stream(
         chunk: tune.chunk,
     };
     if plan.count() <= 1 {
-        return Ok(Some(body(resp)));
+        let at = (offset, tune);
+        return Ok(Some(single(store, (bucket, key), at, resp, cancelled)));
     }
-    let Some(etag) = etag else {
+    let obj = Obj::new(store, (bucket, key), tune, &resp);
+    if obj.etag.is_none() {
         return Ok(None);
-    };
-    let obj = Obj {
-        store: Arc::clone(store),
-        bucket: bucket.to_owned(),
-        key: key.to_owned(),
-        etag,
-        tries: tune.tries,
-    };
+    }
     // Buffers from the shared budget: one per worker + the chunk being read. Less than two
     // left (many large files at once): one plain GET streams it, nothing buffered.
     let want = tune.parallel.min(plan.count() as usize - 1) + 1;
@@ -91,8 +115,26 @@ pub fn stream(
     if lease.n < 2 {
         return Ok(None);
     }
-    let p = Parallel::start(obj, plan, lease, body(resp), cancelled)?;
+    let first = Resume::new(obj.clone(), offset, Some(plan.range(0).1), body(resp));
+    let first = Box::new(Pump::start(first, cancelled.clone()));
+    let p = Parallel::start(obj, plan, lease, first, cancelled)?;
     Ok(Some(Box::new(p)))
+}
+
+/// The read stream over one GET's response (`resp`, from `offset` to the object's end).
+pub fn single(
+    store: &Arc<Store>,
+    name: (&str, &str),
+    (offset, tune): (u64, Tuning),
+    resp: Resp,
+    cancelled: Option<Flag>,
+) -> Box<dyn Read + Send> {
+    let (obj, end) = (Obj::new(store, name, tune, &resp), total(&resp));
+    let mut r = Resume::new(obj, offset, end, body(resp));
+    // No [`Pump`]: a thread per small file, or every byte handed over, costs speed. A cancel
+    // during a stall is seen once the stall limit ends it.
+    r.stop = Box::new(move || stopped(cancelled.as_ref()));
+    Box::new(r)
 }
 
 /// Byte range `start..total` in `chunk`-sized pieces.
@@ -115,16 +157,31 @@ impl Plan {
 }
 
 /// One object, pinned to the ETag of the first response.
+#[derive(Clone)]
 struct Obj {
     store: Arc<Store>,
     bucket: String,
     key: String,
-    etag: String,
+    /// `None`: the server sent no strong one, so parts of two versions could not be told apart.
+    etag: Option<String>,
+    /// The whole object's size, if told.
+    total: Option<u64>,
     /// [`Tuning::tries`].
     tries: u32,
 }
 
 impl Obj {
+    fn new(store: &Arc<Store>, (bucket, key): (&str, &str), tune: Tuning, first: &Resp) -> Self {
+        Self {
+            store: Arc::clone(store),
+            bucket: bucket.to_owned(),
+            key: key.to_owned(),
+            etag: strong_etag(first),
+            total: total(first),
+            tries: tune.tries,
+        }
+    }
+
     fn err(&self, http: u16, why: &str) -> Error {
         Error {
             status: abi::IO,
@@ -133,20 +190,32 @@ impl Obj {
         }
     }
 
-    /// GET bytes `a..b`, only while the object still has our ETag.
-    fn get(&self, a: u64, b: u64) -> Result<Resp> {
-        let r = Req::new("GET", Some(&self.bucket), &self.key)
-            .h("range", format!("bytes={a}-{}", b - 1))
-            .h("if-match", self.etag.clone());
+    /// GET bytes `a..b` (`None` = to the end), only while the object still has our ETag.
+    fn get(&self, a: u64, b: Option<u64>, stop: &dyn Stop) -> Result<Resp> {
+        let mut r = Req::new("GET", Some(&self.bucket), &self.key).stop(stop);
+        r = match b {
+            Some(b) => r.h("range", format!("bytes={a}-{}", b - 1)),
+            None if a > 0 => r.h("range", format!("bytes={a}-")),
+            None => r,
+        };
+        if let Some(t) = &self.etag {
+            r = r.h("if-match", t.as_str());
+        }
         let resp = match self.store.c.send(&r) {
             Err(e) if e.http == 412 => return Err(self.err(412, CHANGED)),
             r => r?,
         };
-        if header(&resp, "etag").is_some_and(|t| t != self.etag) {
+        let ours = self.etag.as_deref();
+        if ours.is_some() && header(&resp, "etag").is_some_and(|t| Some(t) != ours) {
             return Err(self.err(412, CHANGED)); // a server that ignores If-Match
+        }
+        // The same ETag for another size: not our version either.
+        if ours.is_some() && total(&resp).zip(self.total).is_some_and(|(t, n)| t != n) {
+            return Err(self.err(412, CHANGED));
         }
         match (resp.status().as_u16(), content_range(&resp)) {
             (206, Some((s, _))) if s == a => Ok(resp),
+            (200, _) if a == 0 => Ok(resp), // Range ignored: the whole object
             (st, _) => Err(self.err(st, "server ignored the Range request")),
         }
     }
@@ -160,7 +229,7 @@ impl Obj {
         loop {
             let before = buf.len();
             let got = self
-                .get(a + before as u64, b)
+                .get(a + before as u64, Some(b), &stop)
                 .and_then(|resp| self.fill(resp, &mut buf, len, stop));
             if buf.len() == len {
                 return Ok(buf);
@@ -208,6 +277,177 @@ impl Obj {
         };
         buf.truncate(at);
         r
+    }
+}
+
+/// One GET's body. When it breaks off or stalls ([`Tuning::stall`]) the rest is asked for again,
+/// by the rules of [`Obj::fetch`]. Without an ETag, or a size (GCS unpacks gzip objects on the
+/// way: its ranges could count other bytes), only a stream nothing was read from yet starts
+/// anew; a later break is an error.
+struct Resume {
+    obj: Obj,
+    cur: Box<dyn Read + Send>,
+    /// Absolute offsets: first byte of the stream, next byte, end (`None` = not told).
+    start: u64,
+    pos: u64,
+    end: Option<u64>,
+    /// `pos` at the last break, and the breaks in a row without [`PROGRESS`].
+    mark: u64,
+    idle: u32,
+    stop: Cancel,
+}
+
+impl Resume {
+    fn new(obj: Obj, start: u64, end: Option<u64>, cur: Box<dyn Read + Send>) -> Self {
+        Self {
+            obj,
+            cur,
+            start,
+            pos: start,
+            end,
+            mark: start,
+            idle: 0,
+            stop: Box::new(|| false),
+        }
+    }
+
+    /// A new response from `pos` on; `why` the last one ended.
+    fn reopen(&mut self, why: &str) -> Result<()> {
+        let mut why = self.obj.err(0, &format!("read: {why}"));
+        let pinned = self.obj.etag.is_some() && self.end.is_some();
+        if !pinned && self.pos > self.start {
+            why.msg += " (not resumed: the server sent no ETag or no size)";
+            return Err(why);
+        }
+        if self.pos - self.mark >= PROGRESS as u64 {
+            self.idle = 0;
+        }
+        self.mark = self.pos;
+        while self.idle < self.obj.tries {
+            if (self.stop)() {
+                return Err(Error::new(abi::CANCELLED, "cancelled"));
+            }
+            self.idle += 1;
+            match self.obj.get(self.pos, self.end, &self.stop) {
+                Ok(resp) => {
+                    if !pinned {
+                        self.end = total(&resp); // maybe another version: its own size
+                    }
+                    self.cur = body(resp);
+                    return Ok(());
+                }
+                Err(e) if !transient(&e) => return Err(e),
+                Err(e) => why = e,
+            }
+        }
+        Err(why)
+    }
+}
+
+impl Read for Resume {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            let why = match self.cur.read(out) {
+                Ok(0) if self.end.is_none() => return Ok(0),
+                Ok(0) | Err(_) if self.end.is_some_and(|e| self.pos >= e) => return Ok(0),
+                Ok(0) => "connection closed early".to_owned(),
+                Ok(n) => {
+                    // a 200 to a chunk's range goes on past the chunk
+                    let left = self.end.map_or(u64::MAX, |e| e.saturating_sub(self.pos));
+                    let n = n.min(usize::try_from(left).unwrap_or(usize::MAX));
+                    self.pos += n as u64;
+                    return Ok(n);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => e.to_string(),
+            };
+            self.reopen(&why).map_err(io_err)?;
+        }
+    }
+}
+
+/// A [`Resume`] read on a thread of its own, so a cancel ends a read that waits for a silent
+/// server (the thread goes when its read does). For chunk 0 of a big object.
+struct Pump {
+    /// Pieces in order; an empty one = the end.
+    rx: Receiver<io::Result<Vec<u8>>>,
+    piece: Cursor<Vec<u8>>,
+    stop: Arc<AtomicBool>,
+    cancelled: Option<Flag>,
+    done: bool,
+}
+
+impl Pump {
+    /// Bytes per piece (the first one holds what came first), and pieces read ahead.
+    const PIECE: usize = 512 << 10;
+    const AHEAD: usize = 2;
+
+    fn start(mut src: Resume, cancelled: Option<Flag>) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let s = Arc::clone(&stop);
+        src.stop = Box::new(move || s.load(Relaxed));
+        let (tx, rx) = sync_channel(Self::AHEAD);
+        // No thread: `tx` is gone, which the first read reports.
+        let _ = std::thread::Builder::new()
+            .name("s3-read".into())
+            .spawn(move || {
+                let mut first = vec![0; 64 << 10];
+                let mut got = src.read(&mut first).map(|n| {
+                    first.truncate(n);
+                    first
+                });
+                loop {
+                    let last = got.as_ref().map_or(true, Vec::is_empty);
+                    if tx.send(got).is_err() || last {
+                        return;
+                    }
+                    // Whole pieces from here on: few handovers between the threads.
+                    let mut buf = Vec::with_capacity(Self::PIECE);
+                    let mut piece = src.by_ref().take(Self::PIECE as u64);
+                    got = piece.read_to_end(&mut buf).map(|_| buf);
+                }
+            });
+        Self {
+            rx,
+            piece: Cursor::default(),
+            stop,
+            cancelled,
+            done: false,
+        }
+    }
+}
+
+impl Read for Pump {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let n = self.piece.read(out)?;
+            if n > 0 || out.is_empty() || self.done {
+                return Ok(n);
+            }
+            if stopped(self.cancelled.as_ref()) {
+                self.stop.store(true, Relaxed);
+                return Err(io::Error::other("cancelled"));
+            }
+            match self.rx.recv_timeout(POLL) {
+                Ok(p) => {
+                    self.piece = Cursor::new(p?);
+                    self.done = self.piece.get_ref().is_empty();
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(io::Error::other("s3: the read thread ended early"));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Pump {
+    fn drop(&mut self) {
+        self.stop.store(true, Relaxed);
     }
 }
 
@@ -274,7 +514,6 @@ fn worker(obj: &Obj, sh: &Shared, plan: Plan) {
 /// In-order read stream over the chunks: chunk 0 straight from the first response, the rest
 /// from the workers.
 struct Parallel {
-    obj: Arc<Obj>,
     sh: Arc<Shared>,
     plan: Plan,
     /// Current chunk, its source, next byte and end (absolute offsets).
@@ -282,7 +521,7 @@ struct Parallel {
     cur: Box<dyn Read + Send>,
     pos: u64,
     end: u64,
-    cancelled: Cancel,
+    cancelled: Option<Flag>,
     /// First error: every later read repeats it (never skips a chunk).
     failed: Option<String>,
     /// The buffers' share of the budget: `n - 1` workers + the chunk being read.
@@ -296,7 +535,7 @@ impl Parallel {
         plan: Plan,
         lease: settings::Lease,
         first: Box<dyn Read + Send>,
-        cancelled: Cancel,
+        cancelled: Option<Flag>,
     ) -> Result<Self> {
         let (obj, window) = (Arc::new(obj), lease.n.saturating_sub(1).max(1) as u64);
         let sh = Arc::new(Shared {
@@ -320,11 +559,10 @@ impl Parallel {
         }
         let (pos, end) = plan.range(0);
         Ok(Self {
-            obj,
             sh,
             plan,
             i: 0,
-            cur: Box::new(first.take(end - pos)),
+            cur: first,
             pos,
             end,
             cancelled,
@@ -344,7 +582,7 @@ impl Parallel {
         st.base = i;
         self.sh.cv.notify_all();
         loop {
-            if (self.cancelled)() {
+            if stopped(self.cancelled.as_ref()) {
                 drop(st);
                 return Err(self.cancel());
             }
@@ -376,23 +614,16 @@ impl Parallel {
             return Ok(0);
         }
         loop {
-            if (self.cancelled)() {
+            if stopped(self.cancelled.as_ref()) {
                 return Err(self.cancel());
             }
             if self.pos < self.end {
-                match self.cur.read(out) {
-                    Ok(0) | Err(_) => {
-                        // chunk 0's response broke off: fetch the rest of it
-                        let stop = || (self.cancelled)() || self.sh.stop.load(Relaxed);
-                        let rest = self.obj.fetch(self.pos, self.end, &stop);
-                        self.cur = Box::new(Cursor::new(rest.map_err(io_err)?));
-                    }
-                    Ok(n) => {
-                        self.pos += n as u64;
-                        return Ok(n);
-                    }
+                let n = self.cur.read(out)?;
+                if n == 0 {
+                    return Err(io::ErrorKind::UnexpectedEof.into()); // never a skipped byte
                 }
-                continue;
+                self.pos += n as u64;
+                return Ok(n);
             }
             if self.i + 1 >= self.plan.count() {
                 return Ok(0);
@@ -429,6 +660,9 @@ mod tests {
         Serve,
         /// Send half the body, then close (a connection reset mid-body).
         Cut,
+        /// Send that many body bytes, then nothing more until the client leaves. One still
+        /// there after 30 s has no limit: logged as a request, so that the test fails.
+        Stall(usize),
         Status(u16),
     }
 
@@ -442,8 +676,11 @@ mod tests {
         if_match: bool,
         ranges: bool,
         send_etag: bool,
+        send_length: bool,
         /// Content-Range claims a start one byte off.
         wrong_start: bool,
+        /// Total any 206 but the first from byte 0 names (`None` = the true one).
+        later_total: Option<&'static str>,
         /// Pause per 16 KiB piece sent (bench only).
         throttle: Option<Duration>,
         /// (range start, If-Match) per request; range starts fully served.
@@ -466,7 +703,9 @@ mod tests {
                 if_match: true,
                 ranges: true,
                 send_etag: true,
+                send_length: true,
                 wrong_start: false,
+                later_total: None,
                 throttle: None,
                 log: Mutex::default(),
                 served: Mutex::default(),
@@ -531,7 +770,7 @@ mod tests {
             };
             let mut w = &s;
             let mut head = format!("HTTP/1.1 {code} X\r\nConnection: close\r\n");
-            if self.send_etag {
+            if self.send_etag && !etag.is_empty() {
                 head += &format!("ETag: {etag}\r\n");
             }
             if code >= 300 {
@@ -540,12 +779,21 @@ mod tests {
             }
             if code == 206 {
                 let s = a + u64::from(self.wrong_start);
-                head += &format!("Content-Range: bytes {s}-{}/{len}\r\n", b - 1);
+                let total = self
+                    .later_total
+                    .filter(|_| a > 0 || tries > 0)
+                    .map(str::to_owned);
+                let total = total.unwrap_or_else(|| len.to_string());
+                head += &format!("Content-Range: bytes {s}-{}/{total}\r\n", b - 1);
             }
             let body = &self.data[a as usize..b as usize];
-            let _ = write!(w, "{head}Content-Length: {}\r\n\r\n", body.len());
+            if self.send_length {
+                head += &format!("Content-Length: {}\r\n", body.len());
+            }
+            let _ = write!(w, "{head}\r\n");
             let body = match act {
                 Act::Cut => &body[..body.len() / 2],
+                Act::Stall(n) => &body[..n],
                 _ => body,
             };
             for piece in body.chunks(16 << 10) {
@@ -557,6 +805,13 @@ mod tests {
                 }
             }
             let _ = w.flush();
+            if let Act::Stall(_) = act {
+                let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
+                let waits = [io::ErrorKind::WouldBlock, io::ErrorKind::TimedOut];
+                if r.read(&mut [0]).is_err_and(|e| waits.contains(&e.kind())) {
+                    lock(&self.log).push((0, Some("no limit".into())));
+                }
+            }
             if act == Act::Serve {
                 lock(&self.served).push(a);
                 self.cv.notify_all();
@@ -566,6 +821,28 @@ mod tests {
 
     /// Starts `fake`; a store for it with `parallel` workers and `chunk`-byte chunks.
     fn store(fake: &Arc<Fake>, parallel: usize, chunk: u64) -> Arc<Store> {
+        let tuning = Tuning {
+            parallel,
+            chunk,
+            ..Tuning::default()
+        };
+        store_with(fake, tuning)
+    }
+
+    /// [`store`] that takes a server silent for 4 s for gone (less: a busy machine fails).
+    fn hasty(fake: &Arc<Fake>, parallel: usize, chunk: u64) -> Arc<Store> {
+        let limit = Duration::from_secs(4);
+        let tuning = Tuning {
+            parallel,
+            chunk,
+            response: limit,
+            stall: limit,
+            ..Tuning::default()
+        };
+        store_with(fake, tuning)
+    }
+
+    fn store_with(fake: &Arc<Fake>, tuning: Tuning) -> Arc<Store> {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", l.local_addr().unwrap());
         let f = Arc::clone(fake);
@@ -587,11 +864,6 @@ mod tests {
             path_style: true,
             profile: "p".into(),
             login: Vec::new(),
-        };
-        let tuning = Tuning {
-            parallel,
-            chunk,
-            ..Tuning::default()
         };
         Arc::new(Store::new(Client::new(cfg, Some(tuning))))
     }
@@ -699,6 +971,186 @@ mod tests {
         }
     }
 
+    /// `f` for every case, each on its own thread (they mostly wait for a stall limit).
+    fn at_once<T: Send>(cases: impl IntoIterator<Item = T>, f: impl Fn(T) + Sync) {
+        let f = &f;
+        std::thread::scope(|s| {
+            for c in cases {
+                s.spawn(move || f(c));
+            }
+        });
+    }
+
+    /// (what, parallel, object size): chunks are 1000 bytes.
+    const NO_RANGE: &str = "server ignored the Range request";
+    const KINDS: [(&str, usize, usize); 3] =
+        [("small", 4, 900), ("plain", 1, 3000), ("chunk 0", 4, 3000)];
+
+    #[test]
+    fn a_stalled_body_goes_on_where_it_stopped() {
+        at_once(KINDS, |(what, parallel, size)| {
+            let fake = Arc::new(Fake::new(size, |_, a, _| match a {
+                0 => Act::Stall(400),
+                _ => Act::Serve,
+            }));
+            let st = hasty(&fake, parallel, 1000);
+            assert!(read_all(&st, 0).unwrap() == fake.data, "{what}");
+            let log = lock(&fake.log);
+            let rest: Vec<_> = log.iter().filter(|l| l.0 == 400).collect();
+            assert_eq!(rest, [&(400, Some("\"v1\"".to_owned()))], "{what}");
+            assert_eq!(log.iter().filter(|l| l.0 == 0).count(), 1, "{what}");
+        });
+    }
+
+    #[test]
+    fn a_stalled_body_never_goes_on_in_another_version() {
+        at_once([true, false], |if_match| {
+            at_once(KINDS, |(what, parallel, size)| {
+                let mut fake = Fake::new(size, |f, a, _| match a {
+                    0 => Act::Stall(400),
+                    400 => {
+                        *lock(&f.etag) = "\"v2\"".into();
+                        Act::Serve
+                    }
+                    _ => Act::Serve,
+                });
+                fake.if_match = if_match;
+                let fake = Arc::new(fake);
+                let e = read_all(&hasty(&fake, parallel, 1000), 0).unwrap_err();
+                assert!(e.ends_with(CHANGED), "{what}: {e}");
+            });
+        });
+    }
+
+    #[test]
+    fn a_resumed_part_of_another_size_is_another_version() {
+        for (what, parallel, size) in KINDS {
+            for named in ["5000", "*"] {
+                let mut fake = Fake::new(size, |_, a, _| match a {
+                    0 => Act::Cut,
+                    _ => Act::Serve,
+                });
+                fake.later_total = Some(named);
+                let fake = Arc::new(fake);
+                let got = read_all(&store(&fake, parallel, 1000), 0);
+                let e = got.map(|d| d.len()).expect_err(what);
+                let why = if named == "*" { NO_RANGE } else { CHANGED };
+                assert!(e.ends_with(why), "{what}: {e}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_restart_of_unknown_size_never_passes_a_short_body_for_the_object() {
+        at_once(["", "W/\"v1\""], |etag| {
+            // nothing of the first body; then half of one, ended like a whole one
+            let mut fake = Fake::new(900, |_, _, tries| match tries {
+                0 => Act::Stall(0),
+                _ => Act::Cut,
+            });
+            fake.etag = Mutex::new(etag.into());
+            fake.send_length = false;
+            fake.later_total = Some("*");
+            let got = read_all(&hasty(&Arc::new(fake), 4, 1000), 0);
+            let e = got.map(|d| d.len()).expect_err(etag);
+            assert!(e.ends_with(NO_RANGE), "{etag}: {e}");
+        });
+    }
+
+    #[test]
+    fn a_resumed_part_without_etag_and_size_is_refused() {
+        for (what, parallel, size) in KINDS {
+            // another version from the break on, by a server that ignores If-Match
+            let mut fake = Fake::new(size, |f, a, _| match a {
+                0 => Act::Cut,
+                _ => {
+                    lock(&f.etag).clear();
+                    Act::Serve
+                }
+            });
+            fake.if_match = false;
+            fake.later_total = Some("*");
+            let got = read_all(&store(&Arc::new(fake), parallel, 1000), 0);
+            let e = got.map(|d| d.len()).expect_err(what);
+            assert!(e.ends_with(NO_RANGE), "{what}: {e}");
+        }
+    }
+
+    #[test]
+    fn without_an_etag_or_a_size_only_an_unread_body_starts_anew() {
+        let cases = [
+            (0, 4, false),
+            (0, 1, false),
+            (0, 1, true),
+            (400, 4, false),
+            (400, 1, false),
+            (400, 1, true),
+        ];
+        at_once(cases, |(sent, parallel, etag)| {
+            let mut fake = Fake::new(900, move |_, _, tries| match tries {
+                0 => Act::Stall(sent),
+                _ => Act::Serve,
+            });
+            fake.send_etag = etag;
+            fake.send_length = !etag;
+            let fake = Arc::new(fake);
+            let got = read_all(&hasty(&fake, parallel, 1000), 0);
+            match sent {
+                0 => assert!(got.unwrap() == fake.data),
+                _ => assert!(got.unwrap_err().contains("not resumed"), "{parallel}"),
+            }
+            assert_eq!(fake.starts().len(), if sent == 0 { 2 } else { 1 });
+        });
+    }
+
+    #[test]
+    fn a_server_that_keeps_stalling_fails_after_the_tries() {
+        let fake = Arc::new(Fake::new(900, |_, _, _| Act::Stall(0)));
+        let e = read_all(&hasty(&fake, 4, 1000), 0).unwrap_err();
+        assert!(e.starts_with("s3: b/k: read: "), "{e}");
+        assert_eq!(fake.starts().len(), 1 + Tuning::default().tries as usize);
+    }
+
+    #[test]
+    fn a_cancel_ends_a_stalled_first_chunk() {
+        let mib = MIB as usize;
+        // chunk 0, with the stall limit at its 120 s
+        let fake = Arc::new(Fake::new(3 * mib, |_, a, _| match a {
+            0 => Act::Stall(400),
+            _ => Act::Serve,
+        }));
+        let st = store(&fake, 4, MIB);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let c = Arc::clone(&cancel);
+        let c: Cancel = Box::new(move || c.load(Relaxed));
+        let mut r = st.reader("b", "k", 0, Some(c)).unwrap();
+        r.read_exact(&mut [0; 400]).unwrap();
+        let at = Instant::now();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200)); // the read below waits by then
+            cancel.store(true, Relaxed);
+        });
+        let e = r.read(&mut [0; 10]).unwrap_err();
+        assert_eq!(e.to_string(), "cancelled");
+        assert!(at.elapsed() < Duration::from_secs(20), "{:?}", at.elapsed());
+    }
+
+    #[test]
+    fn a_small_stalled_read_obeys_a_cancel_between_its_tries() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let c = Arc::clone(&cancel);
+        let fake = Arc::new(Fake::new(900, move |_, _, tries| {
+            c.store(tries == 1, Relaxed);
+            Act::Stall(0)
+        }));
+        let c = Arc::clone(&cancel);
+        let c: Cancel = Box::new(move || c.load(Relaxed));
+        let mut r = hasty(&fake, 4, 1000).reader("b", "k", 0, Some(c)).unwrap();
+        let e = r.read(&mut [0; 10]).unwrap_err();
+        assert_eq!(e.to_string(), "cancelled");
+        assert_eq!(fake.starts().len(), 2);
+    }
+
     #[test]
     fn offsets_and_small_objects() {
         let fake = Arc::new(Fake::new(10_000, serve));
@@ -769,7 +1221,8 @@ mod tests {
             store: Arc::clone(st),
             bucket: "b".into(),
             key: "k".into(),
-            etag: "\"v1\"".into(),
+            etag: Some("\"v1\"".into()),
+            total: None,
             tries: 3,
         }
     }
@@ -792,7 +1245,7 @@ mod tests {
             plan(10_000),
             settings::Lease::fixed(4),
             first,
-            never(),
+            None,
         )
         .unwrap();
         let mut buf = vec![0; 1000];
@@ -838,7 +1291,7 @@ mod tests {
             plan(6_000),
             settings::Lease::fixed(4),
             first,
-            flag,
+            Some(Arc::new(Mutex::new(flag))),
         )
         .unwrap();
         let mut v = Vec::new();

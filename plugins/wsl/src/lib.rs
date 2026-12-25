@@ -3,7 +3,7 @@
 //! through std::fs on the WSL 9P share, so read/write/mkdir/delete/rename all work.
 use commander_plugin_abi::glue::valid_name;
 use commander_plugin_abi::iofs::{
-    Entry, Flag, Mount, PluginFs, PluginWrite, SharedFlag, cancelled,
+    Entry, Flag, Mount, PluginFs, PluginWrite, SharedFlag, cancelled, local_path,
 };
 use std::fs;
 use std::io::{self, Read, Write};
@@ -154,19 +154,9 @@ impl PluginFs for Distros {
 struct Distro(PathBuf);
 
 impl Distro {
-    /// Mount-relative '/' path -> UNC path; refuses `..` and other non-plain segments.
+    /// Mount-relative '/' path -> UNC path; refuses `..` and names Windows misreads.
     fn real(&self, path: &str) -> io::Result<PathBuf> {
-        let mut p = self.0.clone();
-        for seg in path.split('/').filter(|s| !s.is_empty()) {
-            if !valid_name(seg) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("bad name {seg:?}"),
-                ));
-            }
-            p.push(seg);
-        }
-        Ok(p)
+        local_path(&self.0, path)
     }
 }
 
@@ -428,6 +418,47 @@ mod tests {
         d.remove_file("sub/x").unwrap();
         d.remove_dir("sub").unwrap();
         assert!(d.stat("sub").is_err());
+    }
+
+    /// On Linux `x.` and `x` are two items; without `\\?\` Windows takes one for the other (B124).
+    #[cfg(windows)]
+    #[test]
+    fn never_the_twin_of_an_odd_name() {
+        let t = tempfile::tempdir().unwrap();
+        let exact = PathBuf::from(format!(r"\\?\{}", t.path().display()));
+        for d in ["D", "D."] {
+            fs::create_dir(exact.join(d)).unwrap();
+        }
+        let files = ["x", "x.", "x ", r"D\f", r"D.\f"];
+        for f in files {
+            fs::write(exact.join(f), f).unwrap();
+        }
+        let d = Distro(t.path().to_path_buf());
+        let c: SharedFlag = Arc::new(AtomicBool::new(false));
+        for odd in ["x.", "x ", "D./f", "nul"] {
+            let name = odd.split('/').next().unwrap();
+            let errs = [
+                d.stat(odd).err(),
+                d.reader(odd, 0, &c).err(),
+                d.writer(odd, true, None, &c).err(),
+                d.mkdir(odd).err(),
+                d.remove_file(odd).err(),
+                d.remove_dir(odd).err(),
+                d.rename(odd, "new").err(),
+                d.rename("x", odd).err(),
+                d.list(odd, &c, &mut |_| {}).err(),
+            ];
+            for (i, e) in errs.into_iter().enumerate() {
+                let e = e.unwrap_or_else(|| panic!("{odd}: call {i} went through"));
+                assert!(e.to_string().starts_with(&format!("'{name}' ")), "{e}");
+            }
+        }
+        for f in files {
+            assert_eq!(fs::read_to_string(exact.join(f)).unwrap(), f);
+        }
+        d.remove_file("D/f").unwrap();
+        assert!(exact.join(r"D.\f").exists());
+        fs::remove_dir_all(exact).unwrap();
     }
 
     /// A copy job runs many files at once (plugin.toml `parallel_files`): writes and reads of

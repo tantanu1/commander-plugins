@@ -40,6 +40,23 @@ pub(crate) fn is_auth(status: Status) -> bool {
     matches!(status, abi::AUTH | abi::AUTH_EXPIRED)
 }
 
+/// Says "give up": a flag, or the host's cancel callback.
+pub trait Stop {
+    fn stopped(&self) -> bool;
+}
+
+impl Stop for AtomicBool {
+    fn stopped(&self) -> bool {
+        self.load(Relaxed)
+    }
+}
+
+impl<F: Fn() -> bool> Stop for F {
+    fn stopped(&self) -> bool {
+        self()
+    }
+}
+
 /// One request. Headers: lowercase; `x-amz-*` are signed, the rest (range) sent as is.
 pub struct Req<'a> {
     pub method: &'static str,
@@ -51,7 +68,7 @@ pub struct Req<'a> {
     /// Retry 5xx / network errors (off for non-idempotent CreateMultipartUpload).
     pub retry: bool,
     /// Set = give up (CANCELLED) before the next attempt and during the backoff.
-    pub stop: Option<&'a AtomicBool>,
+    pub stop: Option<&'a dyn Stop>,
 }
 
 impl<'a> Req<'a> {
@@ -68,13 +85,13 @@ impl<'a> Req<'a> {
         }
     }
 
-    pub fn stop(mut self, flag: &'a AtomicBool) -> Self {
+    pub fn stop(mut self, flag: &'a dyn Stop) -> Self {
         self.stop = Some(flag);
         self
     }
 
     fn stopped(&self) -> bool {
-        self.stop.is_some_and(|f| f.load(Relaxed))
+        self.stop.is_some_and(Stop::stopped)
     }
 
     pub fn no_retry(mut self) -> Self {
@@ -256,14 +273,14 @@ impl Gate {
     }
 
     /// Waits for room; `None` once `stop` is set.
-    pub(crate) fn enter(&self, stop: Option<&AtomicBool>) -> Option<Permit<'_>> {
+    pub(crate) fn enter(&self, stop: Option<&dyn Stop>) -> Option<Permit<'_>> {
         let poll = self.poll.unwrap_or(Duration::from_millis(50));
         let mut s = self.state();
         while s
             .limit
             .is_some_and(|l| s.active as f64 >= l.floor().max(1.0))
         {
-            if stop.is_some_and(|f| f.load(Relaxed)) {
+            if stop.is_some_and(Stop::stopped) {
                 return None;
             }
             s = crate::wait_timeout(&self.cv, s, poll);
@@ -506,9 +523,13 @@ impl Client {
         req: Request<impl ureq::AsSendBody>,
         t: &Tuning,
     ) -> std::result::Result<Resp, ureq::Error> {
+        // Bodies too, but only a GET's: a copy or a Complete may work in silence after its 200.
+        // Covers the wait for the headers as well, so never below that limit.
+        let stall = (req.method() == "GET").then(|| t.stall.max(t.response));
         let req = self
             .agent
             .configure_request(req)
+            .timeout_per_read(stall)
             .timeout_connect(Some(t.connect))
             .timeout_recv_response(Some(t.response))
             .build();
@@ -614,6 +635,7 @@ impl Client {
     /// `send` + the body as text; a 200 carrying `<Error>` (CopyObject, UploadPartCopy,
     /// Complete) is an error, retried like an HTTP one when its code is (InternalError,
     /// SlowDown...): `request_retries` times, with the backoff, the gate and `Req::stop`.
+    /// So is a GET whose answer broke off or stalled.
     pub fn send_text(&self, r: &Req) -> Result<String> {
         let max = if r.retry { self.tuning().retries } else { 0 };
         let mut retries = 0;
@@ -639,7 +661,11 @@ impl Client {
         let mut resp = self.send(r).map_err(|e| (e, String::new()))?;
         let text = resp.body_mut().read_to_string().map_err(|e| {
             let msg = format!("{}: {e}", r.what(self.cfg.flavor.scheme()));
-            (Error::new(abi::IO, msg), String::new())
+            let code = match r.method {
+                "GET" => "RequestTimeout", // asked again; anything else may have been done
+                _ => "",
+            };
+            (Error::new(abi::IO, msg), code.to_owned())
         })?;
         match crate::xml::error(&text) {
             Some((code, msg)) => {
@@ -933,6 +959,78 @@ mod tests {
             .unwrap_err();
         assert!(at.elapsed() < Duration::from_secs(5), "{:?}", at.elapsed());
         assert!(e.msg.to_ascii_lowercase().contains("timeout"), "{}", e.msg);
+    }
+
+    /// Server that answers 200 and `<Ok/>`, pausing `pauses[n]` ms inside answer `n`'s body
+    /// (none once they are used up). Its URL, the requests so far.
+    fn pausing(pauses: &'static [u64]) -> (String, Arc<AtomicUsize>) {
+        halves(pauses, b"/>")
+    }
+
+    /// [`pausing`] with `rest` after the pause (shorter = the body breaks off there).
+    fn halves(pauses: &'static [u64], rest: &'static [u8]) -> (String, Arc<AtomicUsize>) {
+        use std::io::{BufRead, BufReader, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let n = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&n);
+        std::thread::spawn(move || {
+            for mut s in l.incoming().flatten() {
+                let n = seen.fetch_add(1, SeqCst);
+                std::thread::spawn(move || {
+                    let head = BufReader::new(&s).lines().map_while(std::io::Result::ok);
+                    head.take_while(|l| !l.is_empty()).for_each(drop);
+                    let _ = s.write_all(
+                        b"HTTP/1.1 200 X\r\nContent-Length: 5\r\nConnection: close\r\n\r\n<Ok",
+                    );
+                    std::thread::sleep(Duration::from_millis(*pauses.get(n).unwrap_or(&0)));
+                    let _ = s.write_all(rest);
+                });
+            }
+        });
+        (url, n)
+    }
+
+    #[test]
+    fn a_change_is_sent_once_when_its_answer_breaks_off() {
+        for method in ["POST", "PUT"] {
+            let (url, n) = halves(&[], b"");
+            let e = client(Some(&url), true).send_text(&Req::new(method, Some("b"), "k"));
+            assert_eq!(e.unwrap_err().status, abi::IO);
+            assert_eq!(n.load(SeqCst), 1, "{method}");
+        }
+    }
+
+    #[test]
+    fn a_stalled_answer_is_asked_again_only_for_a_get() {
+        let limits = |stall, response| Tuning {
+            stall: Duration::from_secs(stall),
+            response: Duration::from_secs(response),
+            ..Tuning::default()
+        };
+        // a listing: asked again
+        let (url, n) = pausing(&[30_000]);
+        let c = client_with(Some(&url), true, limits(4, 4));
+        assert_eq!(
+            c.send_text(&Req::new("GET", Some("b"), "k")).unwrap(),
+            "<Ok/>"
+        );
+        assert_eq!(n.load(SeqCst), 2);
+        // a Complete / a copy works in silence for longer than that: waited for, sent once
+        for method in ["POST", "PUT"] {
+            let (url, n) = pausing(&[6000]);
+            let c = client_with(Some(&url), true, limits(4, 4));
+            assert_eq!(
+                c.send_text(&Req::new(method, Some("b"), "k")).unwrap(),
+                "<Ok/>"
+            );
+            assert_eq!(n.load(SeqCst), 1, "{method}");
+        }
+        // a longer response_timeout_s holds for the body too
+        let (url, n) = pausing(&[3000]);
+        let c = client_with(Some(&url), true, limits(1, 60));
+        c.send_text(&Req::new("GET", Some("b"), "k")).unwrap();
+        assert_eq!(n.load(SeqCst), 1);
     }
 
     #[test]

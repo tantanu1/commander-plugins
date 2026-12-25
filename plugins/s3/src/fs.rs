@@ -585,6 +585,19 @@ impl Store {
         token: Option<&str>,
         max: Option<u32>,
     ) -> Result<Page> {
+        self.page_or_stop(b, prefix, delim, token, max, &|| false)
+    }
+
+    /// [`Self::page`] whose retries give up once `stop` says so.
+    fn page_or_stop(
+        &self,
+        b: &str,
+        prefix: &str,
+        delim: bool,
+        token: Option<&str>,
+        max: Option<u32>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Page> {
         let mut r = Req::new("GET", Some(b), "")
             .q("list-type", "2")
             .q("prefix", prefix);
@@ -595,7 +608,7 @@ impl Store {
             r = r.q("continuation-token", t);
         }
         let max = max.unwrap_or_else(|| self.tuning().page);
-        r = r.q("max-keys", max.to_string());
+        r = r.q("max-keys", max.to_string()).stop(&stop);
         xml::list_objects(&self.c.send_text(&r)?).map_err(|m| Error::new(abi::IO, m))
     }
 
@@ -819,10 +832,21 @@ impl Store {
         offset: u64,
         c: Option<Cancel>,
     ) -> Result<Box<dyn Read + Send>> {
-        let tune = self.tuning();
-        let c = c.filter(|_| tune.parallel > 1);
+        let c = c.map(|c| Arc::new(Mutex::new(c)));
+        let tune = self.tuning(); // once: it stats the settings file
+        let parallel = c.is_some() && tune.parallel > 1;
+        self.read_from((b, k), (offset, tune), c, parallel)
+    }
+
+    fn read_from(
+        self: &Arc<Self>,
+        (b, k): (&str, &str),
+        (offset, tune): (u64, Tuning),
+        c: Option<download::Flag>,
+        parallel: bool,
+    ) -> Result<Box<dyn Read + Send>> {
         let mut r = Req::new("GET", Some(b), k);
-        if c.is_some() {
+        if parallel {
             let end = offset.saturating_add(tune.chunk - 1);
             r = r.h("range", format!("bytes={offset}-{end}"));
         } else if offset > 0 {
@@ -835,24 +859,25 @@ impl Store {
             _ => None, // a resumed read has only the tail: nothing to check it against
         };
         let what = || format!("{}: {b}/{k}", self.c.flavor().scheme());
-        match (self.c.send(&r), c) {
-            (Ok(resp), Some(c)) => {
+        let stop = || download::stopped(c.as_ref());
+        match (self.c.send(&r.stop(&stop)), parallel) {
+            (Ok(resp), true) => {
                 let want = check(&resp);
-                match download::stream(self, (b, k), (offset, tune), resp, c)? {
+                match download::stream(self, (b, k), (offset, tune), resp, c.clone())? {
                     Some(s) => Ok(verify::wrap(s, want, what())),
-                    None => self.reader(b, k, offset, None),
+                    None => self.read_from((b, k), (offset, tune), c, false),
                 }
             }
-            (Ok(resp), None) if offset > 0 && resp.status().as_u16() != 206 => Err(Error::new(
+            (Ok(resp), false) if offset > 0 && resp.status().as_u16() != 206 => Err(Error::new(
                 abi::IO,
                 format!(
                     "s3: {b}/{k}: server ignored the Range request (HTTP {})",
                     resp.status()
                 ),
             )),
-            (Ok(resp), None) => {
+            (Ok(resp), false) => {
                 let want = check(&resp);
-                let body = Box::new(resp.into_body().into_reader());
+                let body = download::single(self, (b, k), (offset, tune), resp, c.clone());
                 Ok(verify::wrap(body, want, what()))
             }
             (Err(e), _) if e.http == 416 => Ok(Box::new(std::io::empty())),
@@ -1112,7 +1137,8 @@ impl Lister {
             let (Some(t), Some(s3)) = (self.token.take(), &self.s3) else {
                 break;
             };
-            let page = s3.page(&self.bucket, &self.prefix, true, Some(&t), None)?;
+            let page =
+                s3.page_or_stop(&self.bucket, &self.prefix, true, Some(&t), None, cancelled)?;
             self.token = page.next.clone();
             self.queue.extend(items_of(&self.prefix, page));
         }

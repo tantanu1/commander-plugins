@@ -22,6 +22,8 @@ pub const PROVIDER: Provider = Provider {
     expired: &["invalid_grant", "interaction_required"],
     trim_refusal: false,
     redirect_description: true,
+    http_err: crate::drive::http_err,
+    limited: |_, _| false,
 };
 pub const SCOPES: &str = "Files.ReadWrite offline_access openid profile";
 pub const LOGIN: &str = "https://login.microsoftonline.com";
@@ -197,6 +199,7 @@ mod tests {
                 retry_after: None,
                 location: None,
                 range_end: None,
+                content_range: None,
                 body: Box::new(io::Cursor::new(body)),
             })
         };

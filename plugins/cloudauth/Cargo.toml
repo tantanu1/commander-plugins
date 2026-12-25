@@ -1,6 +1,6 @@
 [package]
 name = "cloudauth"
-description = "Shared by the gdrive and onedrive plugins: HTTP layer, OAuth loopback sign-in, token cache"
+description = "Shared by the gdrive and onedrive plugins: HTTP layer, OAuth loopback sign-in, token cache, retries, resuming downloads"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

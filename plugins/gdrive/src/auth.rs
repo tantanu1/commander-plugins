@@ -24,6 +24,8 @@ pub const PROVIDER: Provider = Provider {
     expired: &["invalid_grant"],
     trim_refusal: true,
     redirect_description: false,
+    http_err: crate::drive::http_err,
+    limited: crate::drive::limited,
 };
 pub const SCOPE: &str = "https://www.googleapis.com/auth/drive";
 pub const AUTHORIZE: &str = "https://accounts.google.com/o/oauth2/v2/auth";
@@ -203,6 +205,7 @@ mod tests {
                 retry_after: None,
                 location: None,
                 range_end: None,
+                content_range: None,
                 body: Box::new(io::Cursor::new(body)),
             })
         };

@@ -4,8 +4,10 @@
 use crate::auth::{self, Settings};
 use crate::http::{Req, Resp, Transport, enc};
 use cloudauth::auth::Accounts;
-use cloudauth::cache::{self, TokenCache};
-pub use cloudauth::{SIGN_IN, parse_time};
+use cloudauth::cache::TokenCache;
+use cloudauth::download::{Download, Opened, Source};
+use cloudauth::request::{Sender, Token};
+pub use cloudauth::{At, SIGN_IN, at, parse_time};
 use commander_plugin_abi::{self as abi, glue::Error, glue::Item, glue::Result};
 use std::io::{self, Read};
 use std::path::PathBuf;
@@ -17,8 +19,6 @@ pub const GRAPH: &str = "https://graph.microsoft.com/v1.0";
 pub const SIMPLE_MAX: u64 = 4 << 20;
 /// Upload session chunk: a multiple of 320 KiB (Graph rule), < 60 MiB.
 pub const CHUNK: usize = 320 * 1024 * 32;
-/// Attempts per request on 429 / 5xx / network errors.
-const TRIES: u32 = 5;
 const LIST: &str = "$top=1000&$select=name,size,folder,lastModifiedDateTime";
 
 fn err(st: abi::Status, msg: impl Into<String>) -> Error {
@@ -26,9 +26,8 @@ fn err(st: abi::Status, msg: impl Into<String>) -> Error {
 }
 
 /// HTTP error -> ABI status + Graph's message.
-fn http_err(what: &str, r: Resp) -> Error {
-    let status = r.status;
-    let v: serde_json::Value = serde_json::from_str(&r.text()).unwrap_or_default();
+pub fn http_err(what: &str, status: u16, text: &str) -> Error {
+    let v: serde_json::Value = serde_json::from_str(text).unwrap_or_default();
     let code = v["error"]["code"].as_str().unwrap_or("");
     let msg = v["error"]["message"].as_str().unwrap_or("");
     let st = match (status, code) {
@@ -62,35 +61,103 @@ fn item_of(v: &serde_json::Value) -> Item {
     }
 }
 
-/// Where a mount path points.
-#[derive(Debug, PartialEq, Eq)]
-pub enum At<'a> {
-    Accounts,
-    SignIn,
-    /// (account, path in the drive; "" = its root).
-    Drive(&'a str, &'a str),
+/// Sign-ins, access tokens and requests of a mount (download streams keep it too).
+struct Session {
+    http: Arc<dyn Transport>,
+    graph: String,
+    login: String,
+    auth: TokenCache,
+    settings: fn() -> Settings,
+    sleep: fn(Duration),
 }
 
-pub fn at(full: &str) -> At<'_> {
-    match full.split_once('/') {
-        _ if full.is_empty() => At::Accounts,
-        None if full == SIGN_IN => At::SignIn,
-        Some((SIGN_IN, _)) => At::SignIn,
-        None => At::Drive(full, ""),
-        Some((a, p)) => At::Drive(a, p),
+impl Session {
+    /// Access token of `acct` ([`TokenCache::token`]).
+    fn token(&self, acct: &str, refused: Option<&str>) -> Result<String> {
+        self.auth.token(acct, refused, |rt| {
+            auth::refresh(&*self.http, &(self.settings)(), &self.login, rt)
+        })
+    }
+
+    fn sender<'a>(
+        &'a self,
+        token: Option<Token<'a>>,
+        cancelled: &'a dyn Fn() -> bool,
+    ) -> Sender<'a> {
+        Sender {
+            provider: &auth::PROVIDER,
+            http: &*self.http,
+            sleep: self.sleep,
+            token,
+            resend: true,
+            cancelled,
+        }
+    }
+
+    /// One request with retries ([`Sender::send`]); `acct` = None: no token (upload session
+    /// URLs are pre-authorized).
+    // ponytail: non-idempotent calls (mkdir, createUploadSession, fail-PUT, chunks) are retried
+    // too: if the lost answer was a success, the retry reports EXISTS (409) / 416. Rare;
+    // upgrade: re-read the session's nextExpectedRanges.
+    fn send(
+        &self,
+        acct: Option<&str>,
+        method: &'static str,
+        url: &str,
+        headers: &[(&'static str, String)],
+        body: &[u8],
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Resp> {
+        let token = acct.map(|a| move |refused: Option<&str>| self.token(a, refused));
+        self.sender(token.as_ref().map(|t| t as _), cancelled)
+            .send(&Req {
+                method,
+                url,
+                headers: headers.to_vec(),
+                body,
+            })
+    }
+
+    fn json(
+        &self,
+        acct: &str,
+        method: &'static str,
+        url: &str,
+        body: Option<serde_json::Value>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<serde_json::Value> {
+        let (h, b) = match body {
+            Some(v) => (
+                vec![("content-type", "application/json".to_owned())],
+                v.to_string(),
+            ),
+            None => (Vec::new(), String::new()),
+        };
+        self.sender(Some(&|refused| self.token(acct, refused)), cancelled)
+            .json(&Req {
+                method,
+                url,
+                headers: h,
+                body: b.as_bytes(),
+            })
+    }
+
+    /// URL of drive item `p` ("" = root) + `suffix` (`/children`, `/content`, ...).
+    fn url(&self, p: &str, suffix: &str) -> String {
+        match p {
+            "" => format!("{}/me/drive/root{suffix}", self.graph),
+            p if suffix.is_empty() => format!("{}/me/drive/root:/{}", self.graph, enc(p, true)),
+            p => format!("{}/me/drive/root:/{}:{suffix}", self.graph, enc(p, true)),
+        }
     }
 }
 
 pub struct OneDrive {
     /// Account (or "") after `onedrive://` of the mount.
     authority: String,
-    http: Arc<dyn Transport>,
-    graph: String,
-    login: String,
-    auth: TokenCache,
-    settings: fn() -> Settings,
+    /// Sign-ins and requests (shared with download streams).
+    s: Arc<Session>,
     open_browser: fn(&str) -> io::Result<()>,
-    sleep: fn(Duration),
     /// Desktop-client folders ([`crate::local`]), found at mount open: (root name, path).
     pub locals: Vec<(String, PathBuf)>,
 }
@@ -120,13 +187,15 @@ impl OneDrive {
     ) -> Self {
         Self {
             authority: String::new(),
-            http,
-            graph: graph.to_owned(),
-            login: login.to_owned(),
-            auth: TokenCache::new(&auth::PROVIDER, tokens),
-            settings: Settings::load,
+            s: Arc::new(Session {
+                http,
+                graph: graph.to_owned(),
+                login: login.to_owned(),
+                auth: TokenCache::new(&auth::PROVIDER, tokens),
+                settings: Settings::load,
+                sleep: std::thread::sleep,
+            }),
             open_browser: auth::open_browser,
-            sleep: std::thread::sleep,
             locals: Vec::new(),
         }
     }
@@ -137,9 +206,9 @@ impl OneDrive {
         settings: fn() -> Settings,
         browser: fn(&str) -> io::Result<()>,
     ) -> Self {
-        self.settings = settings;
+        let s = Arc::get_mut(&mut self.s).expect("not shared yet");
+        (s.settings, s.sleep) = (settings, |_| {});
         self.open_browser = browser;
-        self.sleep = |_| {};
         self
     }
 
@@ -161,27 +230,20 @@ impl OneDrive {
 
     #[cfg(test)]
     pub fn set_sleep(&mut self, f: fn(Duration)) {
-        self.sleep = f;
+        Arc::get_mut(&mut self.s).expect("not shared yet").sleep = f;
     }
 
     /// Real path of `path` when it is in a desktop-client folder. Glue only refuses `.` / `..`:
-    /// a `\` or `:` segment (`..\x`, `C:\x`) would leave the folder on Windows, so INVALID.
+    /// a `\` or `:` segment (`..\x`, `C:\x`) would leave the folder on Windows, so INVALID; so is
+    /// a name Windows takes for another one (`x.`).
     pub fn local(&self, path: &str) -> Option<Result<PathBuf>> {
         let full = self.full(path);
         let At::Drive(a, p) = at(&full) else {
             return None;
         };
-        let mut real = self.locals.iter().find(|(n, _)| n == a)?.1.clone();
-        for seg in p.split('/').filter(|s| !s.is_empty()) {
-            if !abi::glue::valid_name(seg) {
-                return Some(Err(Error::new(
-                    abi::INVALID,
-                    format!("onedrive: bad name {seg:?}"),
-                )));
-            }
-            real.push(seg);
-        }
-        Some(Ok(real))
+        let root = &self.locals.iter().find(|(n, _)| n == a)?.1;
+        let real = abi::iofs::local_path(root, p);
+        Some(real.map_err(|e| Error::new(abi::INVALID, format!("onedrive: {e}"))))
     }
 
     /// `path` is a desktop-client account folder itself.
@@ -199,110 +261,7 @@ impl OneDrive {
     }
 
     pub fn accounts(&self) -> Result<Accounts> {
-        self.auth.accounts()
-    }
-
-    /// Access token of `acct` ([`TokenCache::token`]).
-    fn token(&self, acct: &str, refused: Option<&str>) -> Result<String> {
-        self.auth.token(acct, refused, |rt| {
-            auth::refresh(&*self.http, &(self.settings)(), &self.login, rt)
-        })
-    }
-
-    /// [`cache::wait`] with this mount's sleep.
-    fn wait(&self, d: Duration, cancelled: &dyn Fn() -> bool) -> bool {
-        cache::wait(self.sleep, d, cancelled)
-    }
-
-    /// One request with retries: 429 / 503 after `Retry-After` (else 1, 2, 4, 8 s), other 5xx
-    /// and network errors the same way; a 401 refreshes the token once. `acct` = None: no
-    /// token (upload session / download URLs are pre-authorized). Any non-2xx/3xx = mapped error.
-    fn send(
-        &self,
-        acct: Option<&str>,
-        method: &'static str,
-        url: &str,
-        headers: &[(&'static str, String)],
-        body: &[u8],
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<Resp> {
-        // a pre-authorized URL (upload session / download) is a secret: never in error text
-        let what = match acct {
-            Some(_) => format!("{method} {}", url.split('?').next().unwrap_or(url)),
-            None => format!("{method} upload session"),
-        };
-        let mut stale = false;
-        // The token a 401 refused (refreshed on the next try unless another request did).
-        let mut refused: Option<String> = None;
-        let mut tried: Option<String> = None;
-        for n in 0..TRIES {
-            if cancelled() {
-                return Err(err(abi::CANCELLED, "onedrive: cancelled"));
-            }
-            let mut h = headers.to_vec();
-            if let Some(a) = acct {
-                let used = self.token(a, refused.take().as_deref())?;
-                h.push(("authorization", format!("Bearer {used}")));
-                tried = Some(used);
-            }
-            let last = n + 1 == TRIES;
-            let wait = |after: Option<u64>| Duration::from_secs(after.unwrap_or(1 << n).min(120));
-            match self.http.send(&Req {
-                method,
-                url,
-                headers: h,
-                body,
-            }) {
-                Ok(r) if r.status < 400 => return Ok(r),
-                Ok(r) if r.status == 401 && acct.is_some() && !stale && !last => {
-                    stale = true;
-                    refused = tried.take();
-                }
-                // ponytail: non-idempotent calls (mkdir, createUploadSession, fail-PUT, chunks)
-                // are retried too: if the lost answer was a success, the retry reports EXISTS
-                // (409) / 416. Rare; upgrade: re-read the session's nextExpectedRanges.
-                Ok(r) if (r.status == 429 || r.status >= 500) && !last => {
-                    if !self.wait(wait(r.retry_after), cancelled) {
-                        return Err(err(abi::CANCELLED, "onedrive: cancelled"));
-                    }
-                }
-                Ok(r) => return Err(http_err(&what, r)),
-                Err(_) if !last => {
-                    if !self.wait(wait(None), cancelled) {
-                        return Err(err(abi::CANCELLED, "onedrive: cancelled"));
-                    }
-                }
-                Err(e) => return Err(err(abi::IO, format!("onedrive: {what}: {e}"))),
-            }
-        }
-        unreachable!("the last try returns")
-    }
-
-    fn json(
-        &self,
-        acct: &str,
-        method: &'static str,
-        url: &str,
-        body: Option<serde_json::Value>,
-    ) -> Result<serde_json::Value> {
-        let (h, b) = match body {
-            Some(v) => (
-                vec![("content-type", "application/json".to_owned())],
-                v.to_string(),
-            ),
-            None => (Vec::new(), String::new()),
-        };
-        let r = self.send(Some(acct), method, url, &h, b.as_bytes(), &|| false)?;
-        Ok(serde_json::from_str(&r.text()).unwrap_or_default())
-    }
-
-    /// URL of drive item `p` ("" = root) + `suffix` (`/children`, `/content`, ...).
-    fn url(&self, p: &str, suffix: &str) -> String {
-        match p {
-            "" => format!("{}/me/drive/root{suffix}", self.graph),
-            p if suffix.is_empty() => format!("{}/me/drive/root:/{}", self.graph, enc(p, true)),
-            p => format!("{}/me/drive/root:/{}:{suffix}", self.graph, enc(p, true)),
-        }
+        self.s.auth.accounts()
     }
 
     fn drive<'a>(&self, full: &'a str) -> Result<(&'a str, &'a str)> {
@@ -320,14 +279,15 @@ impl OneDrive {
         match at(&full) {
             At::Accounts | At::SignIn | At::Drive(_, "") => Ok(Item::dir("")),
             At::Drive(a, p) => {
-                let v = self.json(
+                let v = self.s.json(
                     a,
                     "GET",
                     &format!(
                         "{}?$select=name,size,folder,lastModifiedDateTime",
-                        self.url(p, "")
+                        self.s.url(p, "")
                     ),
                     None,
+                    &|| false,
                 )?;
                 Ok(Item {
                     name: String::new(),
@@ -358,7 +318,7 @@ impl OneDrive {
                 ..Lister::new(self, "")
             },
             At::Drive(a, p) => Lister {
-                next: Some(format!("{}?{LIST}", self.url(p, "/children"))),
+                next: Some(format!("{}?{LIST}", self.s.url(p, "/children"))),
                 ..Lister::new(self, a)
             },
         })
@@ -367,52 +327,101 @@ impl OneDrive {
     /// Browser sign-in; the account becomes a root folder. Returns its name.
     pub fn sign_in(&self, cancelled: &dyn Fn() -> bool) -> Result<String> {
         let t = auth::login(
-            &*self.http,
-            &(self.settings)(),
-            &self.login,
+            &*self.s.http,
+            &(self.s.settings)(),
+            &self.s.login,
             &self.open_browser,
             cancelled,
         )?;
         let (Some(user), Some(rt)) = (t.user, t.refresh) else {
             return Err(err(abi::AUTH, "onedrive: sign-in incomplete"));
         };
-        self.auth.sign_in(&user, rt, t.access, t.expires)?;
+        self.s.auth.sign_in(&user, rt, t.access, t.expires)?;
         Ok(user)
     }
 
-    pub fn reader(&self, path: &str, offset: u64) -> Result<Box<dyn Read + Send>> {
+    /// Bytes of file `path` from `offset`; `cancel` = the host's job flag.
+    pub fn reader(
+        &self,
+        path: &str,
+        offset: u64,
+        cancel: Option<Cancel>,
+    ) -> Result<Box<dyn Read + Send>> {
         let full = self.full(path);
         let (a, p) = self.drive(&full)?;
-        let r = self.send(Some(a), "GET", &self.url(p, "/content"), &[], &[], &|| {
-            false
-        })?;
-        let url = match (r.status, r.location) {
-            (300..400, Some(u)) => u,
-            (s, _) if s != 200 => {
-                return Err(err(
-                    abi::IO,
-                    format!("onedrive: download: HTTP {s} without a URL"),
-                ));
-            }
-            // ponytail: a 200 here means Graph streamed it itself: no resume, skip to offset
-            _ if offset == 0 => return Ok(r.body),
-            _ => {
-                let mut body = r.body;
-                io::copy(&mut (&mut body).take(offset), &mut io::sink())
-                    .map_err(|e| err(abi::IO, format!("onedrive: download: {e}")))?;
-                return Ok(body);
-            }
+        let content = Content {
+            s: self.s.clone(),
+            acct: a.to_owned(),
+            path: p.to_owned(),
         };
-        let mut d = Download {
-            http: self.http.clone(),
-            sleep: self.sleep,
-            url,
-            pos: offset,
-            body: None,
-        };
-        d.open()
-            .map_err(|e| err(abi::IO, format!("onedrive: download: {e}")))?;
+        let source = Box::new(content);
+        let d = Download::new(&auth::PROVIDER, self.s.sleep, cancel, offset, source)?;
         Ok(Box::new(d))
+    }
+}
+
+/// A file's bytes by its path.
+struct Content {
+    s: Arc<Session>,
+    acct: String,
+    path: String,
+}
+
+impl Content {
+    /// The file's item, without `$select`: one that Graph refuses would break every download.
+    fn item(&self, cancelled: &dyn Fn() -> bool) -> Result<serde_json::Value> {
+        let url = self.s.url(&self.path, "");
+        self.s.json(&self.acct, "GET", &url, None, cancelled)
+    }
+}
+
+/// What changes with an item's content only.
+fn version_of(item: &serde_json::Value) -> Option<String> {
+    let hash = &item["file"]["hashes"]["quickXorHash"];
+    item["cTag"]
+        .as_str()
+        .or_else(|| hash.as_str())
+        .map(str::to_owned)
+}
+
+impl Source for Content {
+    /// Asks the item every time: its pre-authorized download URL expires within the hour.
+    fn open(&mut self, pos: u64, cancelled: &dyn Fn() -> bool) -> Result<Opened> {
+        let item = self.item(cancelled)?;
+        let get = |url: &str| {
+            let range = (pos > 0).then(|| ("range", format!("bytes={pos}-")));
+            let r = (self.s).send(None, "GET", url, range.as_slice(), &[], cancelled);
+            // a refusal says nothing about the account or the path
+            r.map_err(|e| match e.status {
+                abi::CANCELLED => e,
+                _ => err(abi::IO, e.msg),
+            })
+        };
+        let resp = match item["@microsoft.graph.downloadUrl"].as_str() {
+            Some(url) => get(url)?,
+            None => {
+                let url = self.s.url(&self.path, "/content");
+                let r = (self.s).send(Some(&self.acct), "GET", &url, &[], &[], cancelled)?;
+                match (r.status, &r.location) {
+                    (300..400, Some(url)) => get(url)?,
+                    // Graph streams it itself
+                    (200, _) => r,
+                    (s, _) => {
+                        let msg = format!("onedrive: download: HTTP {s} without a URL");
+                        return Err(err(abi::IO, msg));
+                    }
+                }
+            }
+        };
+        Ok(Opened {
+            resp,
+            size: item["size"].as_u64(),
+            version: version_of(&item),
+        })
+    }
+
+    fn version(&mut self, cancelled: &dyn Fn() -> bool) -> Result<Option<String>> {
+        Ok(version_of(&self.item(cancelled)?))
     }
 }
 
@@ -461,7 +470,14 @@ impl OneDrive {
             ));
         }
         let body = serde_json::json!({"name": name, "folder": {}, "@microsoft.graph.conflictBehavior": "fail"});
-        self.json(a, "POST", &self.url(parent, "/children"), Some(body))
+        self.s
+            .json(
+                a,
+                "POST",
+                &self.s.url(parent, "/children"),
+                Some(body),
+                &|| false,
+            )
             .map(drop)
     }
 
@@ -474,7 +490,9 @@ impl OneDrive {
                 format!("onedrive: {full} is an account (F8 on it signs out)"),
             ));
         }
-        self.json(a, "DELETE", &self.url(p, ""), None).map(drop)
+        self.s
+            .json(a, "DELETE", &self.s.url(p, ""), None, &|| false)
+            .map(drop)
     }
 
     /// An empty folder to the recycle bin; an account root = sign out (forget its token).
@@ -482,13 +500,14 @@ impl OneDrive {
         let full = self.full(path);
         let (a, p) = self.drive(&full)?;
         if p.is_empty() {
-            return self.auth.sign_out(a);
+            return self.s.auth.sign_out(a);
         }
-        let v = self.json(
+        let v = self.s.json(
             a,
             "GET",
-            &format!("{}?$select=folder", self.url(p, "")),
+            &format!("{}?$select=folder", self.s.url(p, "")),
             None,
+            &|| false,
         )?;
         match v["folder"]["childCount"].as_u64() {
             None => Err(err(abi::INVALID, format!("onedrive: {full}: not a folder"))),
@@ -516,11 +535,22 @@ impl OneDrive {
         let ((pd, _), (qd, name)) = (split(p), split(q));
         let mut body = serde_json::json!({"name": name});
         if pd != qd {
-            let parent = self.json(a, "GET", &format!("{}?$select=id", self.url(qd, "")), None)?;
+            let parent = self.s.json(
+                a,
+                "GET",
+                &format!("{}?$select=id", self.s.url(qd, "")),
+                None,
+                &|| false,
+            )?;
             body["parentReference"] = serde_json::json!({"id": parent["id"]});
         }
-        let url = format!("{}?@microsoft.graph.conflictBehavior=fail", self.url(p, ""));
-        self.json(a, "PATCH", &url, Some(body)).map(drop)
+        let url = format!(
+            "{}?@microsoft.graph.conflictBehavior=fail",
+            self.s.url(p, "")
+        );
+        self.s
+            .json(a, "PATCH", &url, Some(body), &|| false)
+            .map(drop)
     }
 }
 
@@ -579,11 +609,12 @@ impl Writer {
     fn start_session(&self) -> Result<String> {
         let body =
             serde_json::json!({"item": {"@microsoft.graph.conflictBehavior": self.conflict}});
-        let v = self.d.json(
+        let v = self.d.s.json(
             &self.acct,
             "POST",
-            &self.d.url(&self.path, "/createUploadSession"),
+            &self.d.s.url(&self.path, "/createUploadSession"),
             Some(body),
+            &|| self.cancelled(),
         )?;
         v["uploadUrl"]
             .as_str()
@@ -600,7 +631,7 @@ impl Writer {
         }
         let range = format!("bytes {}-{}/{}", self.sent, end - 1, self.total);
         let cancel = || self.cancelled();
-        let r = self.d.send(
+        let r = self.d.s.send(
             None,
             "PUT",
             &url,
@@ -674,13 +705,14 @@ impl Writer {
         if self.session.is_none() {
             let url = format!(
                 "{}?@microsoft.graph.conflictBehavior={}",
-                self.d.url(&self.path, "/content"),
+                self.d.s.url(&self.path, "/content"),
                 self.conflict
             );
             let cancel = || self.cancelled();
             let h = [("content-type", "application/octet-stream".to_owned())];
             return self
                 .d
+                .s
                 .send(Some(&self.acct), "PUT", &url, &h, &self.buf, &cancel)
                 .map(drop);
         }
@@ -709,7 +741,7 @@ impl Drop for Writer {
                 headers: Vec::new(),
                 body: &[],
             };
-            let _ = self.d.http.send(&req);
+            let _ = self.d.s.http.send(&req);
         }
     }
 }
@@ -723,71 +755,6 @@ fn read_full(r: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
         }
     }
     Ok(n)
-}
-
-/// A pre-authorized download URL read from `pos`; a broken stream re-opens at the byte it
-/// stopped (`Range`), up to [`TRIES`] times in a row without progress.
-struct Download {
-    http: Arc<dyn Transport>,
-    sleep: fn(Duration),
-    url: String,
-    pos: u64,
-    body: Option<Box<dyn Read + Send>>,
-}
-
-impl Download {
-    fn open(&mut self) -> io::Result<()> {
-        let mut h = Vec::new();
-        if self.pos > 0 {
-            h.push(("range", format!("bytes={}-", self.pos)));
-        }
-        let r = self.http.send(&Req {
-            method: "GET",
-            url: &self.url,
-            headers: h,
-            body: &[],
-        })?;
-        match r.status {
-            206 => {}
-            200 if self.pos == 0 => {}
-            // range past the end: nothing left
-            416 => {
-                self.body = Some(Box::new(io::empty()));
-                return Ok(());
-            }
-            s => return Err(io::Error::other(format!("HTTP {s}"))),
-        }
-        self.body = Some(r.body);
-        Ok(())
-    }
-}
-
-impl Read for Download {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let mut fails = 0;
-        loop {
-            let res = match &mut self.body {
-                Some(b) => b.read(buf),
-                None => match self.open() {
-                    Ok(()) => continue,
-                    Err(e) => Err(e),
-                },
-            };
-            match res {
-                Ok(n) => {
-                    self.pos += n as u64;
-                    return Ok(n);
-                }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) if fails + 1 >= TRIES => return Err(e),
-                Err(_) => {
-                    fails += 1;
-                    self.body = None;
-                    (self.sleep)(Duration::from_secs(1 << fails));
-                }
-            }
-        }
-    }
 }
 
 pub struct Lister {
@@ -836,7 +803,7 @@ impl Lister {
             if cancelled() {
                 return Err(err(abi::CANCELLED, "onedrive: cancelled"));
             }
-            let v = self.d.json(&self.acct, "GET", &url, None)?;
+            let v = self.d.s.json(&self.acct, "GET", &url, None, cancelled)?;
             self.items = v["value"]
                 .as_array()
                 .into_iter()

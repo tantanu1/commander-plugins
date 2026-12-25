@@ -75,7 +75,19 @@ impl glue::Fs for OneDrive {
     fn reader(&self, path: &str, offset: u64) -> Result<Box<dyn Read + Send>> {
         match self.local(path) {
             Some(p) => local::reader(&p?, offset),
-            None => OneDrive::reader(self, path, offset),
+            None => OneDrive::reader(self, path, offset, None),
+        }
+    }
+
+    fn reader_job(
+        &self,
+        path: &str,
+        offset: u64,
+        cancelled: glue::Cancel,
+    ) -> Result<Box<dyn Read + Send>> {
+        match self.local(path) {
+            Some(p) => local::reader(&p?, offset),
+            None => OneDrive::reader(self, path, offset, Some(cancelled)),
         }
     }
 

@@ -8,6 +8,7 @@ use crate::{self as abi, Status};
 use std::ffi::OsString;
 use std::io;
 use std::marker::PhantomData;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -85,6 +86,41 @@ impl std::error::Error for Cancelled {}
 /// The error a plugin returns when it saw the cancel flag (reported as CANCELLED).
 pub fn cancelled() -> io::Error {
     io::Error::other(Cancelled)
+}
+
+/// Mount-relative '/' path -> local path under `root`, for std::fs. Refuses names that would leave
+/// `root`, and on Windows those it takes for another item (`x.` = `x`, `D.\f` = `D\f`, `nul`):
+/// they are normal on a Linux share.
+// ponytail: refused, not addressed; `\\?\` paths would allow them.
+pub fn local_path(root: &Path, path: &str) -> io::Result<PathBuf> {
+    let mut p = root.to_path_buf();
+    for seg in path.split('/').filter(|s| !s.is_empty()) {
+        let bad = |why| Err(io::Error::new(io::ErrorKind::InvalidInput, why));
+        if !glue::valid_name(seg) {
+            return bad(format!("bad name {seg:?}"));
+        }
+        p.push(seg);
+        if cfg!(windows) && seg.ends_with(['.', ' ']) {
+            return bad(format!(
+                "'{seg}' ends with a dot or space, which Windows can't address safely; rename it \
+                 on the system it came from"
+            ));
+        }
+        if cfg!(windows) && is_device(seg, &p) {
+            return bad(format!(
+                "'{seg}' is the name of a device on Windows, not of a file"
+            ));
+        }
+    }
+    Ok(p)
+}
+
+/// Which device names still are one differs by Windows version and path (`aux.c` on a share is a
+/// file): ask Windows. No disk access.
+fn is_device(name: &str, at: &Path) -> bool {
+    crate::names::is_device_name(name)
+        && std::path::absolute(at)
+            .is_ok_and(|a| a.as_os_str().as_encoded_bytes().starts_with(br"\\.\"))
 }
 
 /// Write stream: dropping it without `finish` aborts (nothing appears at the target).
@@ -387,6 +423,33 @@ mod tests {
     use super::*;
     use crate::glue::Fs as _;
     use std::io::Read;
+
+    #[test]
+    fn local_path_refuses_names_windows_misreads() {
+        let root = std::env::temp_dir();
+        let at = |p| local_path(&root, p);
+        assert_eq!(
+            at("a/.b/c d").unwrap(),
+            root.join("a").join(".b").join("c d")
+        );
+        assert_eq!(at("").unwrap(), root);
+        for bad in ["a/../b", "a\\b", "C:"] {
+            assert!(at(bad).is_err(), "{bad}");
+        }
+        for odd in ["x.", "x ", "D./f", "D /f", "D../f", "nul", "nul/f"] {
+            let name = odd.split('/').next().unwrap();
+            match at(odd) {
+                Err(e) if cfg!(windows) => {
+                    assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+                    assert!(e.to_string().starts_with(&format!("'{name}' ")), "{e}");
+                }
+                r => assert!(r.is_ok() && !cfg!(windows), "{odd}: {r:?}"),
+            }
+        }
+        // A share has no devices: C sources named `aux.c` stay usable.
+        #[cfg(windows)]
+        assert!(local_path(Path::new(r"\\srv\share"), "d/aux.c").is_ok());
+    }
 
     /// `a` (file "hi"), `d/` (dir), `x` link to `a`; "fail" errors; "stop" cancels.
     struct T;
