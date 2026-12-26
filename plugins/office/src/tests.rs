@@ -398,17 +398,17 @@ fn wrap_breaks_long_lines() {
         size: 12.0,
         ..paint::Run::default()
     };
-    let lines = paint::wrap(std::slice::from_ref(&run), 80.0, 12.0);
+    let lines = paint::wrap(std::slice::from_ref(&run), 80.0, 12.0, false);
     assert!(lines.len() > 2, "{}", lines.len());
     assert!(lines.iter().all(|l| l.width <= 80.0 + 0.01));
     let long = paint::Run {
         text: "x".repeat(200),
         ..run
     };
-    let lines = paint::wrap(&[long], 50.0, 12.0);
+    let lines = paint::wrap(&[long], 50.0, 12.0, false);
     assert!(lines.len() > 3, "a word longer than the line is split");
     assert_eq!(
-        paint::wrap(&[], 50.0, 12.0).len(),
+        paint::wrap(&[], 50.0, 12.0, false).len(),
         1,
         "empty paragraph = one line"
     );
@@ -1437,4 +1437,539 @@ fn powerpoint_master_styles_connectors_tables_charts() {
     assert!(first_y > second_y, "bottom-up: {first_y} {second_y}");
     assert_eq!(first_size, 18.0);
     assert!(doc.render(0, 480, 270, &|| false).unwrap().is_some());
+}
+
+/// Hand-written display order: the letters of a Hebrew word from left to right.
+fn rev(s: &str) -> String {
+    s.chars().rev().collect()
+}
+
+/// The lines of a page, top to bottom: (left edge, right edge, text as seen left to right).
+fn seen(p: &paint::Page) -> Vec<(f32, f32, String)> {
+    let mut items: Vec<_> = p
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Text {
+                x,
+                y,
+                size,
+                bold,
+                text,
+                ..
+            } => Some((*y, *x, x + paint::text_width(text, *size, *bold), text)),
+            _ => None,
+        })
+        .collect();
+    items.sort_by(|a, b| (a.0, a.1).partial_cmp(&(b.0, b.1)).unwrap());
+    let mut out: Vec<(f32, f32, String)> = Vec::new();
+    let mut last = f32::MIN;
+    for (y, x0, x1, t) in items {
+        match out.last_mut() {
+            Some(l) if y == last => {
+                l.1 = x1;
+                l.2.push_str(t);
+            }
+            _ => out.push((x0, x1, t.clone())),
+        }
+        last = y;
+    }
+    out
+}
+
+fn runs(texts: &[&str]) -> Vec<paint::Run> {
+    texts
+        .iter()
+        .enumerate()
+        .map(|(i, t)| paint::Run {
+            text: (*t).into(),
+            size: 12.0,
+            // neighbours differ in style, so they stay separate pieces
+            bold: i % 2 == 1,
+            ..paint::Run::default()
+        })
+        .collect()
+}
+
+/// `texts` as one paragraph on one line, as seen left to right.
+fn line_of(texts: &[&str], rtl: bool) -> String {
+    let lines = paint::wrap(&runs(texts), 1000.0, 12.0, rtl);
+    assert_eq!(lines.len(), 1);
+    lines[0].pieces.iter().map(|p| p.1.text.as_str()).collect()
+}
+
+const MIXED: &str = "קובץ ה-Dockerfile מוגש (גרסת gcc 5.3)";
+
+#[test]
+fn mixed_lines_show_in_display_order() {
+    let (file, the, served, version) = (rev("קובץ"), rev("ה"), rev("מוגש"), rev("גרסת"));
+    assert_eq!(
+        line_of(&[MIXED], true),
+        format!("(gcc 5.3 {version}) {served} Dockerfile-{the} {file}"),
+        "right-to-left paragraph, brackets mirrored"
+    );
+    // the same in runs: levels and brackets cross the run boundaries
+    let split = ["קובץ ה-", "Dockerfile", " מוגש (גר", "סת gcc 5", ".3)"];
+    assert_eq!(line_of(&split, true), line_of(&[MIXED], true));
+    // a left-to-right paragraph: the Hebrew inside it is still right to left
+    assert_eq!(
+        line_of(&["See שלום עולם (ok) now"], false),
+        format!("See {} (ok) now", rev("שלום עולם"))
+    );
+    // a line break does not end the paragraph; each line is ordered on its own
+    let lines = paint::wrap(&runs(&["שלום\nab עולם"]), 1000.0, 12.0, true);
+    let text = |i: usize| lines[i].pieces[0].1.text.clone();
+    assert_eq!(
+        (text(0), text(1)),
+        (rev("שלום"), format!("{} ab", rev("עולם")))
+    );
+}
+
+#[test]
+fn a_run_boundary_inside_a_hebrew_word_keeps_the_word() {
+    let lines = paint::wrap(&runs(&["של", "ום"]), 1000.0, 12.0, true);
+    let p = &lines[0].pieces;
+    assert_eq!(
+        (p[0].1.text.as_str(), p[0].1.bold),
+        (rev("ום").as_str(), true)
+    );
+    assert_eq!(
+        (p[1].1.text.as_str(), p[1].1.bold),
+        (rev("של").as_str(), false)
+    );
+    assert!((p[1].0 - paint::text_width(&p[0].1.text, 12.0, true)).abs() < 0.01);
+}
+
+#[test]
+fn marked_runs_take_their_punctuation_along() {
+    let mut r = runs(&["שלום", "."]);
+    let show = |r: &[paint::Run]| -> String {
+        let l = paint::wrap(r, 1000.0, 12.0, false);
+        l[0].pieces.iter().map(|p| p.1.text.as_str()).collect()
+    };
+    assert_eq!(show(&r), format!("{}.", rev("שלום")));
+    r.iter_mut().for_each(|r| r.rtl = true);
+    assert_eq!(show(&r), format!(".{}", rev("שלום")));
+    // a number split over two marked runs stays one number
+    let mut r = runs(&["20", "26 שנה"]);
+    r.iter_mut().for_each(|r| r.rtl = true);
+    let l = paint::wrap(&r, 1000.0, 12.0, true);
+    let t: String = l[0].pieces.iter().map(|p| p.1.text.as_str()).collect();
+    assert_eq!(t, format!("{} 2026", rev("שנה")));
+}
+
+#[test]
+fn points_stay_after_their_letter() {
+    // shin + shin dot + qamats, lamed + holam, final mem
+    let word = "ש\u{5C1}\u{5B8}ל\u{5B9}ם";
+    let want = "םל\u{5B9}ש\u{5C1}\u{5B8}";
+    assert_eq!(line_of(&[word], true), want);
+    assert_eq!(paint::visual(word.into()), want);
+    // a point in a run of its own still sits on its letter
+    assert_eq!(line_of(&["אב", "\u{5B8}", "ג"], true), "גב\u{5B8}א");
+}
+
+/// The columns (of 100) with ink, `text` drawn at x = 20.
+fn ink(text: &str) -> Vec<usize> {
+    let mut page = paint::Page::new(100.0, 60.0);
+    page.items.push(Item::Text {
+        x: 20.0,
+        y: 40.0,
+        size: 24.0,
+        bold: false,
+        italic: false,
+        underline: false,
+        color: paint::BLACK,
+        text: text.into(),
+    });
+    let px = paint::render(&page, 100, 60, &mut |_, _, _| None, &|| false).unwrap();
+    (0..100)
+        .filter(|x| (0..60).any(|y| px[(y * 100 + x) * 4] < 200))
+        .collect()
+}
+
+#[test]
+fn direction_characters_are_not_drawn() {
+    let marks = "\u{200E}\u{200F}\u{61C}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2066}\u{2067}\u{2068}\u{2069}";
+    assert_eq!(ink(marks), [0usize; 0]);
+    assert_eq!(paint::text_width(marks, 12.0, false), 0.0);
+    assert_eq!(ink("a\u{200E}b\u{2069}"), ink("ab"));
+    // and they are gone from reordered text
+    assert_eq!(
+        line_of(&["שם \u{200E}make\u{200E} \u{2067}טוב\u{2069}"], true),
+        format!("{} make {}", rev("טוב"), rev("שם"))
+    );
+}
+
+#[test]
+fn hebrew_points_are_drawn_on_the_letter() {
+    let (bare, pointed) = (ink("ה"), ink("ה\u{5B8}"));
+    let ends = |v: &[usize]| (v[0], v[v.len() - 1]);
+    assert_eq!(ends(&bare), ends(&pointed));
+    assert_eq!(
+        paint::text_width("ה\u{5B8}", 24.0, false),
+        paint::text_width("ה", 24.0, false)
+    );
+}
+
+#[test]
+fn text_without_hebrew_is_left_alone() {
+    let r = runs(&["(plain) ", "text, 5.3 ", "\u{6f22}\u{5b57} e\u{301}"]);
+    let lines = paint::wrap(&r, 1000.0, 12.0, false);
+    let pieces: Vec<_> = lines[0].pieces.iter().map(|p| p.1.clone()).collect();
+    assert_eq!(pieces, r);
+    assert_eq!(paint::visual("a (b) <c>".into()), "a (b) <c>");
+}
+
+#[test]
+fn wrapped_hebrew_keeps_the_first_words_on_the_first_line() {
+    let text = "אחת שתים שלוש ארבע חמש שש";
+    let width = paint::text_width("אחת שתים שלוש ", 12.0, false) + 1.0;
+    let lines = paint::wrap(&runs(&[text]), width, 12.0, true);
+    let got: Vec<&str> = lines.iter().map(|l| l.pieces[0].1.text.trim()).collect();
+    assert_eq!(got, [rev("אחת שתים שלוש"), rev("ארבע חמש שש")]);
+}
+
+/// `ppr` + `text` as a Word paragraph.
+fn word_p(ppr: &str, text: &str) -> String {
+    format!(r#"<w:p><w:pPr>{ppr}</w:pPr><w:r><w:t xml:space="preserve">{text}</w:t></w:r></w:p>"#)
+}
+
+/// The text column of `docx_body` pages: Letter, 1" margins.
+const COLUMN: (f32, f32) = (72.0, 540.0);
+
+#[track_caller]
+fn near(a: f32, b: f32) {
+    assert!((a - b).abs() < 1.0, "{a} is not {b}");
+}
+
+#[test]
+fn word_bidi_paragraphs_start_at_the_right() {
+    let numbering = concat!(
+        r#"<?xml version="1.0"?><w:numbering xmlns:w="w">"#,
+        r#"<w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl></w:abstractNum>"#,
+        r#"<w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:numFmt w:val="bullet"/></w:lvl></w:abstractNum>"#,
+        r#"<w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num><w:num w:numId="2"><w:abstractNumId w:val="1"/></w:num></w:numbering>"#,
+    );
+    let styles = concat!(
+        r#"<?xml version="1.0"?><w:styles xmlns:w="w">"#,
+        r#"<w:style w:type="paragraph" w:styleId="Base"><w:pPr><w:bidi/></w:pPr></w:style>"#,
+        r#"<w:style w:type="paragraph" w:styleId="Child"><w:basedOn w:val="Base"/></w:style></w:styles>"#,
+    );
+    let num = |id: u32| {
+        format!(
+            r#"<w:pStyle w:val="Child"/><w:numPr><w:ilvl w:val="0"/><w:numId w:val="{id}"/></w:numPr>"#
+        )
+    };
+    let word = "שלום";
+    let body = [
+        word_p("<w:bidi/>", word),
+        word_p(r#"<w:pStyle w:val="Child"/>"#, word),
+        word_p(r#"<w:pStyle w:val="Child"/><w:bidi w:val="0"/>"#, word),
+        word_p(r#"<w:bidi/><w:jc w:val="left"/>"#, word),
+        word_p(r#"<w:bidi/><w:jc w:val="start"/>"#, word),
+        word_p(r#"<w:bidi/><w:jc w:val="right"/>"#, word),
+        word_p(r#"<w:bidi/><w:jc w:val="end"/>"#, word),
+        word_p(
+            r#"<w:bidi/><w:ind w:left="720" w:hanging="360"/>"#,
+            "שלום\nעולם",
+        )
+        .replace('\n', "</w:t><w:br/><w:t>"),
+        word_p(&num(1), "ה-Dockerfile"),
+        word_p(&num(2), word),
+        word_p(&num(1), "Docker"),
+        word_p("", "ab שלום עולם"),
+    ]
+    .concat();
+    let d = tempfile::tempdir().unwrap();
+    let bytes = docx_body(
+        &body,
+        &[],
+        vec![
+            ("word/numbering.xml", s(numbering)),
+            ("word/styles.xml", s(styles)),
+        ],
+    );
+    let doc = Doc::open(&write(&d, "rtl.docx", &bytes)).unwrap();
+    let l = seen(&doc.pages[0]);
+    let (left, right) = COLUMN;
+    // own `w:bidi`, the style chain's, and `jc` left / start: at the right margin
+    for i in [0, 1, 3, 4] {
+        near(l[i].1, right);
+        assert_eq!(l[i].2, rev(word));
+    }
+    // `w:bidi` off, `jc` right / end: at the left margin
+    for i in [2, 5, 6] {
+        near(l[i].0, left);
+    }
+    // indents count from the right: the first line hangs out by 18 pt
+    near(l[7].1, right - 18.0);
+    near(l[8].1, right - 36.0);
+    // labels at the right, the text to their left
+    assert_eq!(l[9].2.trim(), format!("Dockerfile-{} .1", rev("ה")));
+    assert_eq!(l[10].2.trim(), format!("{} \u{2022}", rev(word)));
+    assert_eq!(l[11].2.trim(), "Docker .2");
+    for item in &l[9..12] {
+        near(item.1, right);
+    }
+    // no `w:bidi`: left to right around the Hebrew
+    near(l[12].0, left);
+    assert_eq!(l[12].2, format!("ab {}", rev("שלום עולם")));
+}
+
+#[test]
+fn word_document_defaults_set_the_direction() {
+    let styles = r#"<?xml version="1.0"?><w:styles xmlns:w="w"><w:docDefaults><w:pPrDefault><w:pPr><w:bidi/></w:pPr></w:pPrDefault></w:docDefaults></w:styles>"#;
+    let d = tempfile::tempdir().unwrap();
+    let bytes = docx_body(
+        &word_p("", "שלום"),
+        &[],
+        vec![("word/styles.xml", s(styles))],
+    );
+    let doc = Doc::open(&write(&d, "defaults.docx", &bytes)).unwrap();
+    near(seen(&doc.pages[0])[0].1, COLUMN.1);
+}
+
+#[test]
+fn word_bidi_tables_run_from_the_right() {
+    let cell = |t: &str| format!("<w:tc>{}</w:tc>", word_p("", t));
+    let table = |pr: &str| {
+        format!(
+            r#"<w:tbl><w:tblPr>{pr}</w:tblPr><w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="1000"/></w:tblGrid><w:tr>{}{}</w:tr></w:tbl>"#,
+            cell("one"),
+            cell("two")
+        )
+    };
+    let d = tempfile::tempdir().unwrap();
+    let first = |pr: &str| {
+        let doc = Doc::open(&write(&d, "t.docx", &docx_body(&table(pr), &[], vec![]))).unwrap();
+        let x = |t| text_item(&doc.pages[0], t).unwrap().0;
+        (x("one"), x("two"))
+    };
+    // cell margin 5.4 pt; columns 100 and 50 pt
+    let (one, two) = first("<w:bidiVisual/>");
+    near(one, 540.0 - 100.0 + 5.4);
+    near(two, 540.0 - 150.0 + 5.4);
+    let (one, two) = first(r#"<w:bidiVisual w:val="0"/>"#);
+    near(one, 72.0 + 5.4);
+    near(two, 172.0 + 5.4);
+}
+
+#[test]
+fn word_page_numbers_work_in_hebrew_footers() {
+    let field = |code: &str| format!(r#"<w:fldSimple w:instr="{code}"/>"#);
+    let t = |t: &str| format!(r#"<w:r><w:t xml:space="preserve">{t}</w:t></w:r>"#);
+    let footer = format!(
+        r#"<w:ftr xmlns:w="w"><w:p><w:pPr><w:bidi/></w:pPr>{}{}{}{}</w:p></w:ftr>"#,
+        t("עמוד "),
+        field("PAGE"),
+        t(" מתוך "),
+        field("NUMPAGES")
+    );
+    let body = r#"<w:p><w:r><w:t>body</w:t><w:br w:type="page"/><w:t>next</w:t></w:r></w:p><w:sectPr><w:footerReference w:type="default" r:id="rIdF"/></w:sectPr>"#;
+    let d = tempfile::tempdir().unwrap();
+    let bytes = docx_body(
+        body,
+        &[("rIdF", "footer1.xml")],
+        vec![("word/footer1.xml", s(&footer))],
+    );
+    let doc = Doc::open(&write(&d, "footer.docx", &bytes)).unwrap();
+    let want = |n: u32| format!("2 {} {n} {}", rev("מתוך"), rev("עמוד"));
+    for (i, p) in doc.pages.iter().enumerate() {
+        let lines = seen(p);
+        assert_eq!(lines.last().unwrap().2, want(i as u32 + 1));
+    }
+}
+
+#[test]
+fn powerpoint_right_to_left_paragraphs() {
+    let d = tempfile::tempdir().unwrap();
+    let deck = |body: &str| {
+        let ns = format!(r#"xmlns:p="p" xmlns:a="a" xmlns:r="{R_NS}""#);
+        zip_of(&[
+            (
+                "ppt/presentation.xml",
+                s(&format!(
+                    r#"<?xml version="1.0"?><p:presentation {ns}><p:sldSz cx="6096000" cy="3429000"/><p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst></p:presentation>"#
+                )),
+            ),
+            (
+                "ppt/_rels/presentation.xml.rels",
+                rels(&[("rId1", "slides/slide1.xml")]),
+            ),
+            (
+                "ppt/slides/slide1.xml",
+                s(&format!(
+                    r#"<?xml version="1.0"?><p:sld {ns}><p:cSld><p:spTree><p:sp><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="2540000" cy="1270000"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:lstStyle><a:lvl1pPr marL="254000" indent="-254000" algn="r" rtl="1"><a:buChar char="-"/></a:lvl1pPr></a:lstStyle>{body}</p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#
+                )),
+            ),
+        ])
+    };
+    let body = concat!(
+        "<a:p><a:r><a:t>שלום (טוב)</a:t></a:r></a:p>",
+        r#"<a:p><a:pPr algn="l" rtl="0" marL="0" indent="0"><a:buNone/></a:pPr><a:r><a:t>ab שלום</a:t></a:r></a:p>"#,
+    );
+    let doc = Doc::open(&write(&d, "rtl.pptx", &deck(body))).unwrap();
+    let l = seen(&doc.pages[0]);
+    // a 200 pt box with 7.2 pt insets: the bullet at its right, the text 20 pt further in
+    near(l[0].1, 192.8);
+    assert_eq!(l[0].2, format!("({}) {}-", rev("טוב"), rev("שלום")));
+    let (x, .., size, _, _, _) = text_item(&doc.pages[0], &rev("שלום")).unwrap();
+    let text = format!("({}) {}", rev("טוב"), rev("שלום"));
+    near(x + paint::text_width(&text, size, false), 172.8);
+    // `rtl` off again
+    near(l[1].0, 7.2);
+    assert_eq!(l[1].2, format!("ab {}", rev("שלום")));
+}
+
+#[test]
+fn excel_right_to_left_cells_and_sheets() {
+    let d = tempfile::tempdir().unwrap();
+    let cell = |r: &str, st: u32, t: &str| {
+        format!(r#"<c r="{r}" s="{st}" t="inlineStr"><is><t>{t}</t></is></c>"#)
+    };
+    let row = format!(
+        r#"<row r="1">{}{}{}<c r="D1" s="1"><v>7</v></c></row>"#,
+        cell("A1", 0, "סך (הכול)"),
+        cell("B1", 1, "ab שלום"),
+        cell("C1", 0, "plain")
+    );
+    let styles = r#"<?xml version="1.0"?><styleSheet><cellXfs><xf numFmtId="0"/><xf numFmtId="0"><alignment readingOrder="2"/></xf></cellXfs></styleSheet>"#;
+    let open = |name: &str, view: &str| {
+        // the reader is a stream: the view's place in the sheet does not matter
+        let rows = format!("{view}{row}");
+        let bytes = xlsx_extra(&rows, vec![("xl/styles.xml".into(), s(styles))]);
+        Doc::open(&write(&d, name, &bytes)).unwrap()
+    };
+    let x = |p: &paint::Page, t: &str| text_item(p, t).unwrap_or_else(|| panic!("{t}")).0;
+    let hebrew = format!("({}) {}", rev("הכול"), rev("סך"));
+    let ordered = format!("{} ab", rev("שלום"));
+
+    let doc = open("ltr.xlsx", "");
+    let p = &doc.pages[0];
+    // Hebrew text reads and sits right to left; `readingOrder` 2 beats the first letter
+    assert!(has(p, &hebrew) && has(p, &ordered), "{:?}", texts(p));
+    assert!(x(p, "A") < x(p, "B") && x(p, "7") > x(p, "plain"));
+
+    let doc = open(
+        "rtl.xlsx",
+        r#"<sheetViews><sheetView rightToLeft="1" workbookViewId="0"/></sheetViews>"#,
+    );
+    let p = &doc.pages[0];
+    assert!(x(p, &hebrew) > x(p, &ordered) && x(p, &ordered) > x(p, "plain"));
+    assert!(x(p, "plain") > x(p, "7"), "columns run from the right");
+}
+
+#[test]
+fn a_long_word_after_a_direction_mark_keeps_the_order() {
+    let latin = "abcdefghijklmnopqrstuvwxyz";
+    for mark in ["\u{200F}", "\u{200E}", "\u{202B}", "\u{2067}"] {
+        for rtl in [true, false] {
+            let text = format!("שלום {mark}{latin} אבג (דהו) xyz");
+            let lines = paint::wrap(&runs(&[&text]), 60.0, 12.0, rtl);
+            let all: Vec<String> = lines
+                .iter()
+                .map(|l| l.pieces.iter().map(|p| p.1.text.trim()).collect())
+                .collect();
+            assert_eq!(all[0], rev("שלום"), "{mark:?} {rtl}");
+            // where the lines break depends on the font: look at the letters, line by line
+            let letters: String = all.concat();
+            let letters: String = letters.chars().filter(char::is_ascii_lowercase).collect();
+            assert_eq!(letters, format!("{latin}xyz"), "{mark:?} {rtl}: {all:?}");
+            for word in [rev("אבג"), format!("({})", rev("דהו"))] {
+                assert!(
+                    all.iter().any(|l| l.contains(&word)),
+                    "{mark:?} {rtl}: {all:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn endless_points_draw_few_and_can_be_cancelled() {
+    let word = |n: usize| "ה".to_owned() + &"\u{5B8}".repeat(n);
+    let page = |text: String| {
+        let mut p = paint::Page::new(60.0, 40.0);
+        p.items.push(Item::Text {
+            x: 10.0,
+            y: 25.0,
+            size: 20.0,
+            bold: false,
+            italic: false,
+            underline: false,
+            color: paint::BLACK,
+            text,
+        });
+        p
+    };
+    let draw = |n: usize, cancel: &dyn Fn() -> bool| {
+        paint::render(&page(word(n)), 60, 40, &mut |_, _, _| None, cancel)
+    };
+    assert_eq!(draw(8, &|| false), draw(20_000, &|| false));
+    assert_ne!(draw(1, &|| false), draw(8, &|| false), "eight are drawn");
+    // invisible characters between the points do not start a new count
+    let mixed = page("ה".to_owned() + &"\u{5B8}\u{200C}".repeat(10_000));
+    assert_eq!(
+        paint::render(&mixed, 60, 40, &mut |_, _, _| None, &|| false),
+        draw(8, &|| false)
+    );
+    // cancelled inside the text, not only before it
+    let asked = std::cell::Cell::new(0);
+    let later = || {
+        asked.set(asked.get() + 1);
+        asked.get() > 2
+    };
+    assert_eq!(draw(20_000, &later), None);
+}
+
+#[test]
+fn a_huge_run_wraps_in_linear_time() {
+    let (words, tail) = ("a ".repeat(5_000), "\u{200C}".repeat(1_000_000));
+    let time = |texts: &[&str]| {
+        let start = std::time::Instant::now();
+        assert!(paint::wrap(&runs(texts), 10.0, 12.0, false).len() > 1_000);
+        start.elapsed()
+    };
+    let one = words.clone() + &tail;
+    // a copy of the run for every line also copies the tail
+    assert!((0..3).any(|_| time(&[&one]) < time(&[&words, &tail]) * 4));
+}
+
+#[test]
+fn word_lists_number_in_hebrew() {
+    let numbering = concat!(
+        r#"<?xml version="1.0"?><w:numbering xmlns:w="w">"#,
+        r#"<w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:start w:val="14"/><w:numFmt w:val="hebrew1"/><w:lvlText w:val="%1."/></w:lvl></w:abstractNum>"#,
+        r#"<w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:start w:val="11"/><w:numFmt w:val="hebrew2"/><w:lvlText w:val="%1)"/></w:lvl></w:abstractNum>"#,
+        r#"<w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num><w:num w:numId="2"><w:abstractNumId w:val="1"/></w:num></w:numbering>"#,
+    );
+    let item = |pr: &str, id: u32| {
+        word_p(
+            &format!(r#"{pr}<w:numPr><w:ilvl w:val="0"/><w:numId w:val="{id}"/></w:numPr>"#),
+            "שלום",
+        )
+    };
+    let body = [
+        item("<w:bidi/>", 1),
+        item("<w:bidi/>", 1),
+        item("<w:bidi/>", 1),
+        item("<w:bidi/>", 2),
+        item("", 2),
+    ]
+    .concat();
+    let d = tempfile::tempdir().unwrap();
+    let bytes = docx_body(&body, &[], vec![("word/numbering.xml", s(numbering))]);
+    let doc = Doc::open(&write(&d, "hebrew.docx", &bytes)).unwrap();
+    let l: Vec<String> = seen(&doc.pages[0])
+        .into_iter()
+        .map(|l| l.2.trim().to_owned())
+        .collect();
+    let hello = rev("שלום");
+    assert_eq!(l[0], format!("{hello} .{}", rev("יד")));
+    assert_eq!(l[1], format!("{hello} .{}", rev("טו")));
+    assert_eq!(l[2], format!("{hello} .{}", rev("טז")));
+    assert_eq!(l[3], format!("{hello} (כ"));
+    // left to right: the label stays at the left
+    assert_eq!(l[4], format!("ל) {hello}"));
 }

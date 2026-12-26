@@ -69,6 +69,8 @@ struct Lvl {
     italic: Option<bool>,
     color: Option<Rgb>,
     align: Option<Align>,
+    /// Right-to-left: margin, indent and bullet count from the right.
+    rtl: Option<bool>,
     mar_l: Option<f32>,
     indent: Option<f32>,
     /// `buChar` (Some(Some)), `buNone` (Some(None)).
@@ -103,6 +105,7 @@ impl Lvl {
                 "r" => Align::Right,
                 _ => Align::Left,
             }),
+            rtl: p.attr("rtl").map(|v| xml::on(Some(v))),
             mar_l: p.num("marL").map(|v| emu(v).clamp(0.0, 1000.0)),
             indent: p.num("indent").map(|v| emu(v).clamp(-500.0, 500.0)),
             bullet: if p.child("buNone").is_some() {
@@ -137,6 +140,7 @@ impl Lvl {
             italic: self.italic.or(b.italic),
             color: self.color.or(b.color),
             align: self.align.or(b.align),
+            rtl: self.rtl.or(b.rtl),
             mar_l: self.mar_l.or(b.mar_l),
             indent: self.indent.or(b.indent),
             bullet: self.bullet.or(b.bullet),
@@ -858,8 +862,16 @@ fn text_box(
         .and_then(|a| a.num("fontScale"))
         .map_or(1.0, |v| (v / 100_000.0).clamp(0.1, 1.0));
     let width = (w - l - rr).max(10.0);
-    // (line, align, x offset, bullet and its x offset, space above)
-    type Placed = (paint::Line, Align, f32, Option<(paint::Line, f32)>, f32);
+    // (line, align, right-to-left, offset from the leading edge, bullet and its offset, space
+    // above)
+    type Placed = (
+        paint::Line,
+        Align,
+        bool,
+        f32,
+        Option<(paint::Line, f32)>,
+        f32,
+    );
     let mut lines: Vec<Placed> = Vec::new();
     for p in body.els().filter(|e| e.name == "p") {
         let ppr = p.child("pPr");
@@ -869,7 +881,9 @@ fn text_box(
         let lv = ppr
             .map_or_else(Lvl::default, |q| Lvl::read(q, theme))
             .over(levels[lvl]);
+        // unlike Word's, `algn` names the side itself
         let align = lv.align.unwrap_or_default();
+        let rtl = lv.rtl.unwrap_or(false);
         let size = lv.size.unwrap_or(base.size) * scale;
         let psize = p
             .child("endParaRPr")
@@ -900,6 +914,7 @@ fn text_box(
                             .and_then(|r| color::fill(r, theme))
                             .flatten()
                             .unwrap_or(color),
+                        rtl: false,
                     });
                 }
                 "br" => runs.push(Run {
@@ -922,7 +937,7 @@ fn text_box(
                     ..Run::default()
                 };
                 let bx = (mar + lv.indent.unwrap_or(0.0)).max(0.0);
-                paint::wrap(&[run], f32::MAX, first)
+                paint::wrap(&[run], f32::MAX, first, rtl)
                     .into_iter()
                     .next()
                     .map(|l| (l, bx))
@@ -938,7 +953,7 @@ fn text_box(
         };
         let mut bullet = bullet;
         let mut gap = gap;
-        for (i, mut line) in paint::wrap(&runs, (width - mar).max(10.0), psize)
+        for (i, mut line) in paint::wrap(&runs, (width - mar).max(10.0), psize, rtl)
             .into_iter()
             .enumerate()
         {
@@ -952,22 +967,26 @@ fn text_box(
             if let Some((b, _)) = &mut bl {
                 b.ascent = line.ascent;
             }
-            lines.push((line, align, dx, bl, std::mem::take(&mut gap)));
+            lines.push((line, align, rtl, dx, bl, std::mem::take(&mut gap)));
         }
     }
-    let total: f32 = lines.iter().map(|l| l.0.height + l.4).sum();
+    let total: f32 = lines.iter().map(|l| l.0.height + l.5).sum();
     let mut cy = match pr.and_then(|p| p.attr("anchor")).or(anchor) {
         Some("ctr") => y + (h - total) / 2.0,
         Some("b") => y + h - b - total,
         _ => y + t,
     };
-    for (line, align, dx, bullet, gap) in lines {
+    for (line, align, rtl, dx, bullet, gap) in lines {
         cy += gap;
         let lh = line.height;
         if let Some((bl, bx)) = bullet {
-            paint::emit(items, bl, x + l + bx, cy, width - bx, Align::Left);
+            match rtl {
+                true => paint::emit(items, bl, x + l, cy, width - bx, Align::Right),
+                false => paint::emit(items, bl, x + l + bx, cy, width - bx, Align::Left),
+            }
         }
-        paint::emit(items, line, x + l + dx, cy, width - dx, align);
+        let left = if rtl { x + l } else { x + l + dx };
+        paint::emit(items, line, left, cy, width - dx, align);
         cy += lh;
     }
     total + t + b
@@ -1068,12 +1087,17 @@ fn smart_art(s: &mut Slide, ids: &El, r: Rect) {
     };
     let (x, y, w, h) = r;
     frame(&mut s.page.items, x, y, w, h);
+    // each line is a paragraph
+    let end = match lines.iter().any(|l| paint::has_rtl(l)) {
+        true => "\u{2029}\n",
+        false => "\n",
+    };
     let runs = [Run {
-        text: lines.join("\n"),
+        text: lines.join(end),
         ..base
     }];
     let mut cy = y + 6.0;
-    for line in paint::wrap(&runs, (w - 12.0).max(10.0), 14.0) {
+    for line in paint::wrap(&runs, (w - 12.0).max(10.0), 14.0, false) {
         let lh = line.height;
         if cy + lh > y + h {
             break;

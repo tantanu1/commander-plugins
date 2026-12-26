@@ -3,7 +3,8 @@
 //! are collapsed (row/column labels keep the real numbers). Sheets are streamed (quick-xml over
 //! the zip entry, capped), shared strings / styles / workbook go through `xml::part`.
 //! Number formats: dates, and decimals / thousands / percent / currency text of the format's
-//! first section.
+//! first section. Hebrew / Arabic cells read and align right to left (a cell's `readingOrder`
+//! first), and a `rightToLeft` sheet starts its columns on the right.
 //! ponytail: values only (no cell styles, merges); a negative number shows "-" whatever the
 //! format's negative section says; scientific / fraction / text formats show the plain number.
 use crate::paint::{self, Align, Item, Page};
@@ -36,9 +37,14 @@ const GRID: [u8; 3] = [200, 200, 200];
 const MAX_ROW: u32 = 1_048_575;
 const MAX_COL: u32 = 16_383;
 
+/// (row, column, text) of each non-empty cell.
+type Cells = Vec<(u32, u32, String)>;
+
 struct Sheet {
     name: String,
-    cells: Vec<(u32, u32, String)>,
+    cells: Cells,
+    /// Columns run from the right.
+    rtl: bool,
 }
 
 /// What a sheet's cells need from the rest of the workbook.
@@ -47,6 +53,8 @@ struct Book {
     /// Per cell style (`s`): its number format, an index into `fmts`.
     xf_fmt: Vec<u32>,
     fmts: Vec<Fmt>,
+    /// Per cell style: the direction mark of its `readingOrder`, if set.
+    xf_dir: Vec<Option<char>>,
     is_1904: bool,
 }
 
@@ -75,11 +83,12 @@ pub fn open(path: &str) -> Result<Doc, String> {
     if sheets.is_empty() {
         return Err("the workbook has no sheets".into());
     }
-    let (xf_fmt, fmts) = number_formats(&mut zip)?;
+    let (xf_fmt, xf_dir, fmts) = cell_formats(&mut zip)?;
     let book = Book {
         strings: shared_strings(&mut zip)?,
         xf_fmt,
         fmts,
+        xf_dir,
         is_1904: wb
             .find("workbookPr")
             .and_then(|p| p.attr("date1904"))
@@ -89,13 +98,24 @@ pub fn open(path: &str) -> Result<Doc, String> {
     let n = sheets.len();
     let mut pages = Vec::new();
     for (i, (name, target)) in sheets.into_iter().enumerate() {
-        let title = format!("{name}  (sheet {}/{n})", i + 1);
+        let mut title = format!("{name}  (sheet {}/{n})", i + 1);
+        // page titles read left to right, whatever the sheet's name
+        if paint::starts_rtl(&title) {
+            title.insert(0, paint::LRM);
+        }
         let cells = match target {
             Some(t) => read_sheet(&mut zip, &t, &book, &mut budget),
             None => Err("sheet part missing".into()),
         };
         match cells {
-            Ok(cells) => layout(&Sheet { name: title, cells }, &mut pages),
+            Ok((cells, rtl)) => layout(
+                &Sheet {
+                    name: title,
+                    cells,
+                    rtl,
+                },
+                &mut pages,
+            ),
             Err(e) => pages.push(note(&title, &format!("cannot read this sheet: {e}"))),
         }
         if pages.len() >= PAGE_CAP {
@@ -181,11 +201,15 @@ const BUILTIN: [(u32, &str); 10] = [
     (40, "#,##0.00"),
 ];
 
-/// `xl/styles.xml`: per `cellXfs` entry an index into the returned formats (0 = General).
-fn number_formats<R: Read + Seek>(zip: &mut Zip<R>) -> Result<(Vec<u32>, Vec<Fmt>), String> {
+/// `Book`'s `xf_fmt`, `xf_dir` and `fmts`.
+type CellFormats = (Vec<u32>, Vec<Option<char>>, Vec<Fmt>);
+
+/// `xl/styles.xml`: per `cellXfs` entry an index into the returned formats (0 = General) and
+/// its reading order.
+fn cell_formats<R: Read + Seek>(zip: &mut Zip<R>) -> Result<CellFormats, String> {
     let mut fmts = vec![Fmt::General, Fmt::Date];
     let Some(x) = xml::part(zip, "xl/styles.xml")? else {
-        return Ok((Vec::new(), fmts));
+        return Ok((Vec::new(), Vec::new(), fmts));
     };
     let root = xml::parse(&x)?;
     // numFmtId -> index (styles may hold ~1M formats and ~1M xfs: one Fmt per format)
@@ -206,23 +230,30 @@ fn number_formats<R: Read + Seek>(zip: &mut Zip<R>) -> Result<(Vec<u32>, Vec<Fmt
             }
         }
     }
-    let xf_fmt = root
+    let (xf_fmt, xf_dir) = root
         .find("cellXfs")
         .map(|x| {
             x.els()
                 .filter(|e| e.name == "xf")
                 .map(|xf| {
                     let id = xf.attr("numFmtId").unwrap_or("0");
-                    match id.parse::<u32>() {
+                    let fmt = match id.parse::<u32>() {
                         // built-in date / time formats
                         Ok(14..=22 | 45..=47) => 1,
                         _ => ids.get(id).copied().unwrap_or(0),
-                    }
+                    };
+                    let order = xf.child("alignment").and_then(|a| a.attr("readingOrder"));
+                    let dir = match order {
+                        Some("1") => Some(paint::LRM),
+                        Some("2") => Some(paint::RLM),
+                        _ => None,
+                    };
+                    (fmt, dir)
                 })
-                .collect()
+                .unzip()
         })
         .unwrap_or_default();
-    Ok((xf_fmt, fmts))
+    Ok((xf_fmt, xf_dir, fmts))
 }
 
 /// A format code's first section as a [`Fmt`].
@@ -374,7 +405,8 @@ fn attr(s: &BytesStart, key: &str) -> Option<String> {
         .map(|a| a.value.into_owned())
 }
 
-/// Non-empty cells of sheet part `path` as text, until `budget` runs out. Streamed: memory is
+/// Non-empty cells of sheet part `path` as text, until `budget` runs out, and whether the
+/// sheet is right-to-left. Streamed: memory is
 /// the cells kept (text capped) plus quick-xml's buffer for one event (a single huge text node
 /// or tag: at most the part limit, `SHEET_CAP`). What was unpacked is charged to the document
 /// budget on every path, errors included.
@@ -383,7 +415,7 @@ fn read_sheet<R: Read + Seek>(
     path: &str,
     book: &Book,
     budget: &mut usize,
-) -> Result<Vec<(u32, u32, String)>, String> {
+) -> Result<(Cells, bool), String> {
     let limit = xml::limit(xml::SHEET_CAP)?;
     let f = zip.by_name(path).map_err(|e| format!("{path}: {e}"))?;
     let mut r = quick_xml::Reader::from_reader(BufReader::new(f.take(limit + 1)));
@@ -394,6 +426,7 @@ fn read_sheet<R: Read + Seek>(
     let mut cell: Option<(u32, u32, String, usize)> = None;
     let mut text = String::new();
     let mut in_text = false;
+    let mut rtl = false;
     let mut bad = None;
     loop {
         let ev = match r.read_event_into(&mut buf) {
@@ -405,6 +438,9 @@ fn read_sheet<R: Read + Seek>(
         };
         match ev {
             Event::Start(ref s) | Event::Empty(ref s) => match s.local_name().as_ref() {
+                "sheetView" => {
+                    rtl = attr(s, "rightToLeft").is_some_and(|v| xml::on(Some(&v)));
+                }
                 "row" => {
                     row = attr(s, "r")
                         .and_then(|v| v.parse::<u32>().ok())
@@ -469,7 +505,7 @@ fn read_sheet<R: Read + Seek>(
     }
     match bad {
         Some(e) => Err(e),
-        None => Ok(out),
+        None => Ok((out, rtl)),
     }
 }
 
@@ -498,7 +534,14 @@ fn value(raw: &str, ty: &str, style: usize, book: &Book) -> Option<String> {
         },
     };
     let v = v.replace(['\n', '\r', '\t'], " ");
-    (!v.is_empty()).then_some(v)
+    if v.is_empty() {
+        return None;
+    }
+    match book.xf_dir.get(style).copied().flatten() {
+        // a number reads the same either way (and is told by parsing it)
+        Some(mark) if v.parse::<f64>().is_err() => Some(format!("{mark}{v}")),
+        _ => Some(v),
+    }
 }
 
 /// A float as Excel shows it: 15 significant digits, no trailing zeros (0.1 + 0.2 = 0.3).
@@ -576,7 +619,7 @@ fn note(title: &str, msg: &str) -> Page {
         size: SIZE,
         bold: true,
         color: paint::BLACK,
-        text: paint::fit(title, SIZE, true, 384.0),
+        text: paint::visual(paint::fit(title, SIZE, true, 384.0)),
     });
     p.items.push(Item::Text {
         italic: false,
@@ -652,6 +695,9 @@ fn layout(sheet: &Sheet, pages: &mut Vec<Page>) {
                 w.max(600.0),
                 TITLE_H + ROW_H * (rchunk.len().max(20) + 1) as f32,
             );
+            // the left edge of a box `bw` wide, `x` from the sheet's leading edge
+            let page_w = p.w;
+            let at = |x: f32, bw: f32| if sheet.rtl { page_w - x - bw } else { x };
             let it = &mut p.items;
             let (r0, r1) = (rchunk[0] + 1, rchunk[rchunk.len() - 1] + 1);
             let (c0, c1) = (col_name(cchunk[0]), col_name(cchunk[cchunk.len() - 1]));
@@ -667,14 +713,14 @@ fn layout(sheet: &Sheet, pages: &mut Vec<Page>) {
             let top = TITLE_H;
             // header row and column backgrounds
             it.push(Item::Rect {
-                x: 0.0,
+                x: at(0.0, w),
                 y: top,
                 w,
                 h: ROW_H,
                 color: HEAD_BG,
             });
             it.push(Item::Rect {
-                x: 0.0,
+                x: at(0.0, HEAD_W),
                 y: top,
                 w: HEAD_W,
                 h: h - top,
@@ -683,13 +729,13 @@ fn layout(sheet: &Sheet, pages: &mut Vec<Page>) {
             let mut x = HEAD_W;
             for &c in *cchunk {
                 let cw = col_w(c);
-                it.push(text(x, top, cw, &col_name(c), true, Align::Center));
+                it.push(text(at(x, cw), top, cw, &col_name(c), true, Align::Center));
                 x += cw;
             }
             for (i, &r) in rchunk.iter().enumerate() {
                 let y = top + ROW_H * (i + 1) as f32;
                 it.push(text(
-                    0.0,
+                    at(0.0, HEAD_W),
                     y,
                     HEAD_W,
                     &(r + 1).to_string(),
@@ -702,8 +748,11 @@ fn layout(sheet: &Sheet, pages: &mut Vec<Page>) {
                     if let Some(t) = get(r, c) {
                         let numeric = t.parse::<f64>().is_ok();
                         let s = paint::fit(t, SIZE, false, cw - 6.0);
-                        let al = if numeric { Align::Right } else { Align::Left };
-                        it.push(text(x + 3.0, y, cw - 6.0, &s, false, al));
+                        let al = match numeric || paint::starts_rtl(t) {
+                            true => Align::Right,
+                            false => Align::Left,
+                        };
+                        it.push(text(at(x, cw) + 3.0, y, cw - 6.0, &s, false, al));
                     }
                     x += cw;
                 }
@@ -712,7 +761,7 @@ fn layout(sheet: &Sheet, pages: &mut Vec<Page>) {
             for i in 0..=rchunk.len() + 1 {
                 let y = top + ROW_H * i as f32;
                 it.push(Item::Rect {
-                    x: 0.0,
+                    x: at(0.0, w),
                     y,
                     w,
                     h: 0.5,
@@ -722,7 +771,7 @@ fn layout(sheet: &Sheet, pages: &mut Vec<Page>) {
             let mut x = 0.0;
             for cw in std::iter::once(HEAD_W).chain(cchunk.iter().map(|&c| col_w(c))) {
                 it.push(Item::Rect {
-                    x,
+                    x: at(x, 0.5),
                     y: top,
                     w: 0.5,
                     h: h - top,
@@ -731,7 +780,7 @@ fn layout(sheet: &Sheet, pages: &mut Vec<Page>) {
                 x += cw;
             }
             it.push(Item::Rect {
-                x,
+                x: at(x, 0.5),
                 y: top,
                 w: 0.5,
                 h: h - top,
@@ -758,7 +807,7 @@ fn text(x: f32, y: f32, w: f32, s: &str, bold: bool, align: Align) -> Item {
         size: SIZE,
         bold,
         color: paint::BLACK,
-        text: s.to_owned(),
+        text: paint::visual(s.to_owned()),
     }
 }
 

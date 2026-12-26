@@ -33,9 +33,13 @@ built-in text preview.
 - Text uses a system font (Segoe UI / Arial / DejaVu Sans); characters it lacks (Chinese,
   Japanese, Korean, symbols, ...) come from the system's fonts for them (e.g. Microsoft YaHei,
   Noto Sans CJK, PingFang); boxes only if the system has none.
+- Hebrew and other right-to-left text shows in reading order, in documents, slides and sheets.
+  Not done: joining Arabic letters; right-to-left column order in PowerPoint tables; justified
+  right-to-left text in PowerPoint (sits at the left); Word tab stops (a tab is four spaces);
+  punctuation in runs Word does not mark right-to-left may sit on the other side than in Word.
 - Local files only, at most 512 MiB; a damaged file shows an error instead of pages.
 
 ## Licenses
 
-The plugin is MIT. It uses zip, quick-xml, ab_glyph and image (MIT / Apache-2.0).
+The plugin is MIT. It uses zip, quick-xml, ab_glyph, unicode-bidi and image (MIT / Apache-2.0).
 Its fallback font, Ubuntu Light, is under the Ubuntu Font Licence (NOTICE.txt in the plugin folder).

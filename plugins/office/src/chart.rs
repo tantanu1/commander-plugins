@@ -26,7 +26,7 @@ fn text(x: f32, y: f32, size: f32, bold: bool, color: Rgb, s: String) -> Item {
         italic: false,
         underline: false,
         color,
-        text: s,
+        text: paint::visual(s),
     }
 }
 

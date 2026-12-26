@@ -2,8 +2,11 @@
 //! Text: a system sans family (regular / bold / italic / bold italic; a missing style is faked
 //! by drawing twice or slanting), plus a per-character fallback chain (CJK, Indic, Thai,
 //! symbols, emoji: system fonts) loaded only when a character is missing from the main face.
+//! Right-to-left text: `Item::Text` holds characters in display order (`wrap` and `visual`
+//! reorder them), so the rasterizer always draws left to right.
 use ab_glyph::{Font, FontArc, FontVec, GlyphId, PxScale, ScaleFont, point};
 use std::sync::OnceLock;
+use unicode_bidi::{BidiClass, BidiInfo, Level, bidi_class};
 
 pub type Rgb = [u8; 3];
 pub const BLACK: Rgb = [0, 0, 0];
@@ -243,6 +246,14 @@ fn glyph(c: char, bold: bool, italic: bool) -> (&'static FontArc, GlyphId, bool,
     if id.0 != 0 || c.is_control() || c.is_whitespace() || !worth_fallback(c) {
         return (&face.font, id, face.fake_bold, face.fake_italic);
     }
+    // Segoe UI Italic has no Hebrew: slant the upright face
+    if italic {
+        let upright = &fs.faces[usize::from(bold)];
+        let id = upright.font.glyph_id(c);
+        if id.0 != 0 {
+            return (&upright.font, id, upright.fake_bold, true);
+        }
+    }
     for (path, cell) in &fs.fallback {
         if let Some(f) = cell.get_or_init(|| load(path)) {
             let id = f.glyph_id(c);
@@ -270,14 +281,24 @@ fn px_scale(font: &FontArc, size: f32) -> PxScale {
     }
 }
 
+/// Advance of `c` (glyph `id`): Hebrew points sit on their letter, whatever the font says.
+fn advance<F: Font>(f: &impl ScaleFont<F>, id: GlyphId, c: char) -> f32 {
+    if hebrew_point(c) {
+        0.0
+    } else {
+        f.h_advance(id)
+    }
+}
+
 /// Advance of each char of `text` at `size`, with kerning between chars of one face.
 fn char_advances(text: &str, size: f32, bold: bool, italic: bool) -> Vec<(usize, f32)> {
     let mut prev: Option<(*const FontArc, GlyphId)> = None;
     text.char_indices()
+        .filter(|&(_, c)| !invisible(c))
         .map(|(i, c)| {
             let (font, id, ..) = glyph(c, bold, italic);
             let f = font.as_scaled(px_scale(font, size));
-            let mut a = f.h_advance(id);
+            let mut a = advance(&f, id, c);
             if let Some((pf, pid)) = prev
                 && std::ptr::eq(pf, font)
             {
@@ -340,6 +361,8 @@ pub struct Run {
     pub italic: bool,
     pub underline: bool,
     pub color: Rgb,
+    /// Marked right-to-left (Word's `w:rtl`): punctuation at its ends goes with Hebrew text.
+    pub rtl: bool,
 }
 
 impl Run {
@@ -372,7 +395,197 @@ pub struct Line {
 /// An empty paragraph is one empty line of the first run's (or `empty_size`) height.
 /// Linear in the text length (each char is measured once). CJK text has no spaces: it breaks
 /// between any two characters (each wide char is its own word).
-pub fn wrap(runs: &[Run], width: f32, empty_size: f32) -> Vec<Line> {
+/// The pieces come in display order for a paragraph of base direction `rtl`.
+pub fn wrap(runs: &[Run], width: f32, empty_size: f32, rtl: bool) -> Vec<Line> {
+    let mut lines = wrap_logical(runs, width, empty_size);
+    if rtl || runs.iter().any(|r| has_rtl(&r.text)) {
+        let mut levels = levels(runs, rtl).into_iter();
+        for line in &mut lines {
+            reorder(line, &mut levels, rtl);
+        }
+    }
+    lines
+}
+
+/// Characters that only steer the layout: never drawn, no width (Segoe UI and Arial have
+/// visible glyphs for some). ZWNJ / ZWJ, direction marks, embeddings, isolates, [`LABEL_END`].
+fn invisible(c: char) -> bool {
+    matches!(c, '\u{200C}'..='\u{200F}' | '\u{61C}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | LABEL_END)
+}
+
+/// Ends a list label: the text after it is ordered on its own (a Unicode paragraph separator).
+pub const LABEL_END: char = '\u{2029}';
+/// Right-to-left / left-to-right marks: at the start of a text they set its direction.
+pub const RLM: char = '\u{200F}';
+pub const LRM: char = '\u{200E}';
+
+/// Does `s` hold right-to-left characters?
+pub fn has_rtl(s: &str) -> bool {
+    use BidiClass::{AL, AN, R, RLE, RLI, RLO};
+    // nothing below Hebrew is right-to-left
+    s.chars()
+        .any(|c| c >= '\u{590}' && matches!(bidi_class(c), R | AL | AN | RLE | RLI | RLO))
+}
+
+/// Does `s` start right-to-left (its first strong character)?
+pub fn starts_rtl(s: &str) -> bool {
+    has_rtl(s) && unicode_bidi::get_base_direction(s) == unicode_bidi::Direction::Rtl
+}
+
+fn base_level(rtl: bool) -> Level {
+    if rtl { Level::rtl() } else { Level::ltr() }
+}
+
+/// Every character of the paragraph `runs` with its embedding level (UAX #9 up to rule I2).
+fn levels(runs: &[Run], rtl: bool) -> Vec<(char, Level)> {
+    let neutral = |c: Option<char>| c.is_some_and(|c| !c.is_alphanumeric());
+    let mut text = String::new();
+    let mut at = Vec::new();
+    let mut prev: Option<&Run> = None;
+    for run in runs.iter().filter(|r| !r.text.is_empty()) {
+        // punctuation at the edge of a right-to-left run: a mark makes it right-to-left
+        let edge = match prev {
+            Some(p) if p.rtl && !run.rtl => neutral(p.text.chars().next_back()),
+            p => run.rtl && !p.is_some_and(|p| p.rtl) && neutral(run.text.chars().next()),
+        };
+        if edge {
+            text.push(RLM);
+        }
+        for c in run.text.chars() {
+            at.push((c, text.len()));
+            text.push(match c {
+                // a line break does not end the paragraph
+                '\n' => '\u{2028}',
+                // page numbers are filled in later
+                crate::docx::PAGE | crate::docx::PAGES => '0',
+                c => c,
+            });
+        }
+        prev = Some(run);
+    }
+    if prev.is_some_and(|p| p.rtl && neutral(p.text.chars().next_back())) {
+        text.push(RLM);
+    }
+    let info = BidiInfo::new(&text, Some(base_level(rtl)));
+    at.into_iter().map(|(c, i)| (c, info.levels[i])).collect()
+}
+
+/// One line's characters (level, and whatever belongs to each) from logical to display order:
+/// rules L1 to L4, invisible characters dropped.
+fn display_order<T: Copy>(line: Vec<(char, Level, T)>, rtl: bool) -> Vec<(char, T)> {
+    // a character and the combining marks on it move as one
+    let mut clusters: Vec<(Level, Vec<(char, T)>)> = Vec::new();
+    for (c, level, t) in line {
+        if invisible(c) {
+            continue;
+        }
+        let c = if level.is_rtl() { mirrored(c) } else { c };
+        match clusters.last_mut() {
+            Some((_, cl)) if bidi_class(c) == BidiClass::NSM => cl.push((c, t)),
+            _ => clusters.push((level, vec![(c, t)])),
+        }
+    }
+    // spaces at the line end follow the paragraph
+    for (level, cl) in clusters.iter_mut().rev() {
+        if !cl[0].0.is_whitespace() {
+            break;
+        }
+        *level = base_level(rtl);
+    }
+    let levels: Vec<Level> = clusters.iter().map(|c| c.0).collect();
+    BidiInfo::reorder_visual(&levels)
+        .into_iter()
+        .flat_map(|i| std::mem::take(&mut clusters[i].1))
+        .collect()
+}
+
+/// `line` from logical to display order; `levels` yields the paragraph's characters from this
+/// line on.
+fn reorder(line: &mut Line, levels: &mut impl Iterator<Item = (char, Level)>, rtl: bool) {
+    let pieces = std::mem::take(&mut line.pieces);
+    let chars = pieces
+        .iter()
+        .enumerate()
+        .flat_map(|(i, (_, run))| run.text.chars().map(move |c| (c, i)))
+        .filter_map(|(c, i)| {
+            // the pieces may lack characters of the paragraph (line breaks): skip to this one
+            let (_, level) = levels.find(|l| l.0 == c)?;
+            Some((c, level, i))
+        })
+        .collect();
+    let mut out: Vec<Run> = Vec::new();
+    for (c, i) in display_order(chars, rtl) {
+        let style = &pieces[i].1;
+        match out.last_mut() {
+            Some(last) if last.same_style(style) => last.text.push(c),
+            _ => out.push(Run {
+                text: c.into(),
+                ..*style
+            }),
+        }
+    }
+    line.width = 0.0;
+    for run in out {
+        let w = styled_width(&run.text, run.size, run.bold, run.italic);
+        line.pieces.push((line.width, run));
+        line.width += w;
+    }
+}
+
+/// A one-line text (a cell, a label) in display order; its first strong character sets the
+/// direction.
+pub fn visual(text: String) -> String {
+    if !has_rtl(&text) {
+        return text;
+    }
+    let rtl = starts_rtl(&text);
+    let run = Run {
+        text,
+        ..Run::default()
+    };
+    let chars = levels(&[run], rtl)
+        .into_iter()
+        .map(|(c, level)| (c, level, ()))
+        .collect();
+    display_order(chars, rtl).into_iter().map(|c| c.0).collect()
+}
+
+/// `c` as drawn in right-to-left text: brackets and comparison signs flip.
+fn mirrored(c: char) -> char {
+    const PAIRS: [(char, char); 20] = [
+        ('(', ')'),
+        ('[', ']'),
+        ('{', '}'),
+        ('<', '>'),
+        ('\u{AB}', '\u{BB}'),
+        ('\u{2039}', '\u{203A}'),
+        ('\u{2045}', '\u{2046}'),
+        ('\u{2264}', '\u{2265}'),
+        ('\u{226A}', '\u{226B}'),
+        ('\u{27E8}', '\u{27E9}'),
+        ('\u{27EA}', '\u{27EB}'),
+        ('\u{3008}', '\u{3009}'),
+        ('\u{300A}', '\u{300B}'),
+        ('\u{300C}', '\u{300D}'),
+        ('\u{300E}', '\u{300F}'),
+        ('\u{3010}', '\u{3011}'),
+        ('\u{3014}', '\u{3015}'),
+        ('\u{FF08}', '\u{FF09}'),
+        ('\u{FF3B}', '\u{FF3D}'),
+        ('\u{FF1C}', '\u{FF1E}'),
+    ];
+    PAIRS
+        .iter()
+        .find_map(|&(a, b)| match c {
+            _ if c == a => Some(b),
+            _ if c == b => Some(a),
+            _ => None,
+        })
+        .unwrap_or(c)
+}
+
+/// `wrap` in logical order.
+fn wrap_logical(runs: &[Run], width: f32, empty_size: f32) -> Vec<Line> {
     let blank = || Line {
         pieces: Vec::new(),
         width: 0.0,
@@ -393,7 +606,8 @@ pub fn wrap(runs: &[Run], width: f32, empty_size: f32) -> Vec<Line> {
                     cur.width,
                     Run {
                         text: piece.to_owned(),
-                        ..run.clone()
+                        // not `run.clone()`: that copies the whole run's text for every line
+                        ..*run
                     },
                 )),
             }
@@ -425,7 +639,9 @@ pub fn wrap(runs: &[Run], width: f32, empty_size: f32) -> Vec<Line> {
                         end += 1;
                     }
                     let to = adv.get(end).map_or(word.len(), |a| a.0);
-                    add(&mut cur, &word[adv[start].0..to], pw);
+                    // from byte 0: invisible characters have no entry in `adv`
+                    let from = if start == 0 { 0 } else { adv[start].0 };
+                    add(&mut cur, &word[from..to], pw);
                     start = end;
                     if start < adv.len() {
                         lines.push(std::mem::replace(&mut cur, blank()));
@@ -501,6 +717,18 @@ pub fn emit(items: &mut Vec<Item>, line: Line, x: f32, y: f32, width: f32, align
     }
 }
 
+/// Niqqud and cantillation marks, drawn on the letter before them.
+/// ponytail: centered by rule of thumb, the font's own anchors (GPOS) are not read
+fn hebrew_point(c: char) -> bool {
+    matches!(
+        c,
+        '\u{591}'
+            ..='\u{5BD}' | '\u{5BF}' | '\u{5C1}' | '\u{5C2}' | '\u{5C4}' | '\u{5C5}' | '\u{5C7}'
+    )
+}
+
+/// Most Hebrew points drawn on one letter (real text has up to three or four).
+const POINTS_MAX: usize = 8;
 /// Largest glyph drawn, in pixels (a glyph's coverage buffer is its size squared).
 const GLYPH_CAP: f32 = 2048.0;
 /// Fake italic slant (x shift per pixel up).
@@ -671,7 +899,21 @@ pub fn render(
                 let start = x * sx;
                 let mut caret = start;
                 let mut prev: Option<(*const FontArc, GlyphId)> = None;
-                for c in text.chars() {
+                // the last letter's left edge and width: Hebrew points sit on it
+                let mut letter = (start, 0.0);
+                let mut points = 0;
+                for (i, c) in text.chars().enumerate() {
+                    // zero-width characters never reach the page edge
+                    if i % 1024 == 1023 && cancel() {
+                        return None;
+                    }
+                    if invisible(c) {
+                        continue;
+                    }
+                    points = if hebrew_point(c) { points + 1 } else { 0 };
+                    if points > POINTS_MAX {
+                        continue;
+                    }
                     let (font, id, fake_bold, fake_italic) = glyph(c, *bold, *italic);
                     let scale = px_scale(font, px);
                     let f = font.as_scaled(scale);
@@ -681,8 +923,25 @@ pub fn render(
                         caret += f.kern(pid, id);
                     }
                     prev = Some((font, id));
-                    let g = id.with_scale_and_position(scale, point(caret, base));
-                    caret += f.h_advance(id);
+                    let mut at = caret;
+                    caret += advance(&f, id, c);
+                    if hebrew_point(c) {
+                        if let Some(o) = font.outline(id) {
+                            let k = f.h_scale_factor();
+                            let (min, max) = (o.bounds.min.x * k, o.bounds.max.x * k);
+                            at = letter.0 - min
+                                + match c {
+                                    // shin dot on the right; sin dot and holam on the left
+                                    '\u{5C1}' => letter.1 * 0.9 - (max - min),
+                                    '\u{5C2}' => letter.1 * 0.1,
+                                    '\u{5B9}' if letter.1 > px * 0.35 => letter.1 * 0.1,
+                                    _ => (letter.1 - (max - min)) / 2.0,
+                                };
+                        }
+                    } else {
+                        letter = (at, caret - at);
+                    }
+                    let g = id.with_scale_and_position(scale, point(at, base));
                     if caret < 0.0 {
                         continue;
                     }

@@ -3,7 +3,7 @@
 id = "office"
 name = "Office viewer"
 description = "Shows Excel (.xlsx/.xlsm), Word (.docx) and PowerPoint (.pptx) files in the Lister (F3) and quick view (Ctrl+Q). Viewing only."
-version = "0.1.3"
+version = "0.1.4"
 abi = 1
 transport = "dylib"
 kinds = ["viewer"]

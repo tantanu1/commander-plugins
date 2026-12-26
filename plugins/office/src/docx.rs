@@ -1,6 +1,7 @@
 //! Word (.docx): paragraphs (bold, italic, underline, size, color, alignment, headings,
 //! bullets), tables, inline images and charts, flowed onto pages of the document's size and
 //! margins, with the default / first-page header and footer (PAGE / NUMPAGES fields filled in).
+//! `w:bidi` paragraphs and `bidiVisual` tables run from the right.
 //! ponytail: last section's page setup only; no even-page headers, floating shapes, footnotes.
 use crate::paint::{self, Align, BLACK, Item, Line, Page, Run};
 use crate::xml::{self, El};
@@ -10,10 +11,11 @@ use std::collections::HashMap;
 const BASE_SIZE: f32 = 11.0;
 const GRID: [u8; 3] = [160, 160, 160];
 
-/// A laid-out piece of a paragraph: a text line or an image, `indent` from the box left.
+/// A laid-out piece of a paragraph: a text line, `indent` from the box left (or from its right
+/// in a right-to-left paragraph: true), or an image (x, width, height).
 enum Block {
-    Line(Line, Align, f32),
-    Image(f32, f32, usize),
+    Line(Line, Align, f32, bool),
+    Image(f32, f32, f32, usize),
     Items(f32, Vec<Item>),
     Gap(f32),
     PageBreak,
@@ -23,7 +25,7 @@ impl Block {
     fn height(&self) -> f32 {
         match self {
             Block::Line(l, ..) => l.height,
-            Block::Image(_, h, _) | Block::Items(h, _) => *h,
+            Block::Image(_, _, h, _) | Block::Items(h, _) => *h,
             Block::Gap(g) => *g,
             Block::PageBreak => 0.0,
         }
@@ -31,8 +33,8 @@ impl Block {
 }
 
 /// Field placeholders, replaced per page once the page count is known.
-const PAGE: char = '\u{E000}';
-const PAGES: char = '\u{E001}';
+pub const PAGE: char = '\u{E000}';
+pub const PAGES: char = '\u{E001}';
 
 struct Ctx<'a, R: std::io::Read + std::io::Seek> {
     zip: &'a mut xml::Zip<R>,
@@ -161,11 +163,17 @@ struct Props {
     italic: Option<bool>,
     underline: Option<bool>,
     color: Option<paint::Rgb>,
+    /// As in a left-to-right paragraph (Left = its leading edge).
     align: Option<Align>,
+    /// Paragraph `w:bidi`: right-to-left.
+    bidi: Option<bool>,
+    /// Run `w:rtl`.
+    rtl: Option<bool>,
     before: Option<f32>,
     after: Option<f32>,
     /// Line height factor (`lineRule` auto).
     line: Option<f32>,
+    /// Indent from the leading edge.
     left: Option<f32>,
     /// First-line indent (negative: hanging).
     first: Option<f32>,
@@ -194,6 +202,10 @@ impl Props {
                     "right" | "end" => Align::Right,
                     _ => Align::Left,
                 }),
+            bidi: ppr
+                .and_then(|p| p.child("bidi"))
+                .map(|b| xml::on(b.attr("w:val"))),
+            rtl: flag("rtl"),
             before: pt(sp, "w:before").map(|v| v.clamp(0.0, 72.0)),
             after: pt(sp, "w:after").map(|v| v.clamp(0.0, 72.0)),
             line: sp
@@ -218,6 +230,8 @@ impl Props {
             underline: self.underline.or(b.underline),
             color: self.color.or(b.color),
             align: self.align.or(b.align),
+            bidi: self.bidi.or(b.bidi),
+            rtl: self.rtl.or(b.rtl),
             before: self.before.or(b.before),
             after: self.after.or(b.after),
             line: self.line.or(b.line),
@@ -325,13 +339,34 @@ fn known_style(id: &str) -> Props {
     }
 }
 
+const HEBREW: [char; 22] = [
+    'א', 'ב', 'ג', 'ד', 'ה', 'ו', 'ז', 'ח', 'ט', 'י', 'כ', 'ל', 'מ', 'נ', 'ס', 'ע', 'פ', 'צ', 'ק',
+    'ר', 'ש', 'ת',
+];
+
+/// 1..=999 in Hebrew numerals: letters worth 1-9, 10-90 and 100-400, added up.
+fn hebrew_numeral(n: usize) -> String {
+    let mut s = "ת".repeat(n / 400);
+    let (hundreds, rest) = (n % 400 / 100, n % 100);
+    // 15 and 16 are written 9 + 6 and 9 + 7
+    let (tens, units) = match rest {
+        15 | 16 => (0, rest - 9),
+        _ => (rest / 10, rest % 10),
+    };
+    s.extend(hundreds.checked_sub(1).map(|i| HEBREW[18 + i]));
+    s.extend(tens.checked_sub(1).map(|i| HEBREW[9 + i]));
+    s.extend(matches!(rest, 15 | 16).then_some('ט'));
+    s.extend(units.checked_sub(1).map(|i| HEBREW[i]));
+    s
+}
+
 /// `n` in Word number format `fmt`.
 fn number(n: u32, fmt: &str) -> String {
-    let letter = |base: u8| {
+    let letter = |alphabet: &[char]| {
         // Word repeats the letter (aa, bbb ...); capped so a label stays short
-        let n = n.clamp(1, 780) - 1;
-        let ch = (base + (n % 26) as u8) as char;
-        ch.to_string().repeat(n as usize / 26 + 1)
+        let n = n.clamp(1, 780) as usize - 1;
+        let ch = alphabet[n % alphabet.len()];
+        ch.to_string().repeat(n / alphabet.len() + 1)
     };
     let roman = || {
         let mut n = n.min(3999);
@@ -359,8 +394,11 @@ fn number(n: u32, fmt: &str) -> String {
         s
     };
     match fmt {
-        "lowerLetter" => letter(b'a'),
-        "upperLetter" => letter(b'A'),
+        "lowerLetter" => letter(&('a'..='z').collect::<Vec<_>>()),
+        "upperLetter" => letter(&('A'..='Z').collect::<Vec<_>>()),
+        // numerals (10 = yod, 11 = yod alef) and plain alphabet (11 = kaf)
+        "hebrew1" if (1..1000).contains(&n) => hebrew_numeral(n as usize),
+        "hebrew2" => letter(&HEBREW),
         "lowerRoman" => roman(),
         "upperRoman" => roman().to_uppercase(),
         _ => n.to_string(),
@@ -668,10 +706,17 @@ fn blocks<R: std::io::Read + std::io::Seek>(cx: &mut Ctx<R>, parent: &El, flow: 
 /// Draw `b` at (`x`, `y`) in a box `width` wide.
 fn place(items: &mut Vec<Item>, b: Block, x: f32, y: f32, width: f32) {
     match b {
-        Block::Line(l, align, indent) => {
-            paint::emit(items, l, x + indent, y, width - indent, align)
+        Block::Line(l, align, indent, rtl) => {
+            let x = if rtl { x } else { x + indent };
+            paint::emit(items, l, x, y, width - indent, align)
         }
-        Block::Image(w, h, img) => items.push(Item::Image { x, y, w, h, img }),
+        Block::Image(dx, w, h, img) => items.push(Item::Image {
+            x: x + dx,
+            y,
+            w,
+            h,
+            img,
+        }),
         Block::Items(_, its) => items.extend(its.into_iter().map(|mut it| {
             it.offset(x, y);
             it
@@ -701,10 +746,17 @@ fn para<R: std::io::Read + std::io::Seek>(cx: &mut Ctx<R>, p: &El, width: f32) -
         italic: pp.italic.unwrap_or(false),
         underline: pp.underline.unwrap_or(false),
         color: pp.color.unwrap_or(BLACK),
+        rtl: pp.rtl.unwrap_or(false),
         ..Run::default()
     };
     let style = style.as_str();
-    let align = pp.align.unwrap_or_default();
+    let bidi = pp.bidi.unwrap_or(false);
+    // like Word, "left" / "start" is the leading edge: the right one in a bidi paragraph
+    let align = match pp.align.unwrap_or_default() {
+        Align::Left if bidi => Align::Right,
+        Align::Right if bidi => Align::Left,
+        a => a,
+    };
     let after = pp.after.unwrap_or(0.0);
     let line = pp.line.unwrap_or(1.0);
     let first = pp.first.unwrap_or(0.0);
@@ -732,8 +784,12 @@ fn para<R: std::io::Read + std::io::Seek>(cx: &mut Ctx<R>, p: &El, width: f32) -
             .unwrap_or(0.0)
             .clamp(0.0, 8.0) as usize;
         indent += 18.0 * lvl as f32;
+        let mut text = cx.lists.label(&id, lvl) + " ";
+        if bidi || paint::has_rtl(&text) {
+            text.push(paint::LABEL_END);
+        }
         runs.push(Run {
-            text: cx.lists.label(&id, lvl) + " ",
+            text,
             size,
             ..Run::default()
         });
@@ -758,16 +814,23 @@ fn para<R: std::io::Read + std::io::Seek>(cx: &mut Ctx<R>, p: &El, width: f32) -
             hang = paint::text_width(&label.text, fs, false);
         }
     }
+    let full = width;
     let width = (width - indent - hang - first.max(0.0)).max(10.0);
+    // pictures ignore `align`, but start at the leading edge
+    let pic_x = |w: f32| match bidi && align == Align::Right {
+        true => (full - w).max(0.0),
+        false => 0.0,
+    };
     let flush = |runs: &mut Vec<Run>, out: &mut Vec<Block>, force: bool| {
         if !runs.is_empty() || force {
-            for mut l in paint::wrap(runs, width, size) {
+            for mut l in paint::wrap(runs, width, size, bidi) {
                 let started = out.iter().any(|b| matches!(b, Block::Line(..)));
                 l.height *= line;
                 out.push(Block::Line(
                     l,
                     align,
                     indent + if started { hang } else { first },
+                    bidi,
                 ));
             }
             runs.clear();
@@ -781,13 +844,13 @@ fn para<R: std::io::Read + std::io::Seek>(cx: &mut Ctx<R>, p: &El, width: f32) -
             Seg::Image(w, h, img) => {
                 flush(&mut runs, &mut out, false);
                 let k = (width / w).min(1.0);
-                out.push(Block::Image(w * k, h * k, img));
+                out.push(Block::Image(pic_x(w * k), w * k, h * k, img));
             }
             Seg::Chart(w, h, target) => {
                 flush(&mut runs, &mut out, false);
                 let k = (width / w).min(1.0);
-                let items =
-                    crate::chart::draw(cx.zip, &target, (0.0, 0.0, w * k, h * k), &cx.theme);
+                let r = (pic_x(w * k), 0.0, w * k, h * k);
+                let items = crate::chart::draw(cx.zip, &target, r, &cx.theme);
                 out.push(Block::Items(h * k, items));
             }
             Seg::PageBreak => {
@@ -856,6 +919,7 @@ fn run<R: std::io::Read + std::io::Seek>(cx: &mut Ctx<R>, r: &El, base: &Run, se
         italic: rp.italic.unwrap_or(base.italic),
         underline: rp.underline.unwrap_or(base.underline),
         color: rp.color.unwrap_or(base.color),
+        rtl: rp.rtl.unwrap_or(base.rtl),
     };
     let mut text = String::new();
     let push = |text: &mut String, segs: &mut Vec<Seg>| {
@@ -999,19 +1063,22 @@ fn table_rows<R: std::io::Read + std::io::Seek>(cx: &mut Ctx<R>, t: &El, flow: &
     };
     let (px, py) = (mar("left", 5.4), mar("top", 0.0));
     let total: f32 = cols.iter().sum();
-    let x0 = flow.left
-        + match tpr
-            .and_then(|p| p.child("jc"))
-            .and_then(|j| j.attr("w:val"))
-        {
-            Some("center") => (flow.width - total) / 2.0,
-            Some("right" | "end") => flow.width - total,
-            _ => tpr
-                .and_then(|p| p.child("tblInd"))
-                .and_then(|e| e.num("w:w"))
-                .map_or(0.0, |v| v / 20.0)
-                .clamp(-72.0, (flow.width - total).max(0.0)),
-        };
+    // the table's distance from its leading edge (`bidiVisual`: the right one)
+    let lead = match tpr
+        .and_then(|p| p.child("jc"))
+        .and_then(|j| j.attr("w:val"))
+    {
+        Some("center") => (flow.width - total) / 2.0,
+        Some("right" | "end") => flow.width - total,
+        _ => tpr
+            .and_then(|p| p.child("tblInd"))
+            .and_then(|e| e.num("w:w"))
+            .map_or(0.0, |v| v / 20.0)
+            .clamp(-72.0, (flow.width - total).max(0.0)),
+    };
+    let bidi = tpr
+        .and_then(|p| p.child("bidiVisual"))
+        .is_some_and(|b| xml::on(b.attr("w:val")));
     for r in rows {
         let mut cells = Vec::new();
         let mut col = 0;
@@ -1028,7 +1095,12 @@ fn table_rows<R: std::io::Read + std::io::Seek>(cx: &mut Ctx<R>, t: &El, flow: &
             let fill = c
                 .at(&["tcPr", "shd"])
                 .and_then(|s| xml::hex(s.attr("w:fill")?));
-            let x = x0 + cols[..col].iter().sum::<f32>();
+            let before = lead + cols[..col].iter().sum::<f32>();
+            let x = flow.left
+                + match bidi {
+                    true => flow.width - before - w,
+                    false => before,
+                };
             cells.push((x, w, bl, h, fill));
             col += n;
         }
@@ -1104,5 +1176,35 @@ pub fn frame(items: &mut Vec<Item>, x: f32, y: f32, w: f32, h: f32) {
             h,
             color: GRID,
         });
+    }
+}
+
+#[cfg(test)]
+mod number_tests {
+    use super::number;
+
+    #[test]
+    fn hebrew_numbers() {
+        for (n, want) in [
+            (1, "א"),
+            (10, "י"),
+            (11, "יא"),
+            (15, "טו"),
+            (16, "טז"),
+            (20, "כ"),
+            (100, "ק"),
+            (116, "קטז"),
+            (392, "שצב"),
+            (400, "ת"),
+            (999, "תתקצט"),
+            (1000, "1000"),
+        ] {
+            assert_eq!(number(n, "hebrew1"), want, "{n}");
+        }
+        for (n, want) in [(10, "י"), (11, "כ"), (22, "ת"), (23, "אא")] {
+            assert_eq!(number(n, "hebrew2"), want, "{n}");
+        }
+        assert_eq!(number(27, "lowerLetter"), "aa");
+        assert_eq!(number(26, "upperLetter"), "Z");
     }
 }
