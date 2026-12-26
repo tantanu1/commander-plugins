@@ -4,6 +4,33 @@ User-facing changes per release. The release workflows copy the `## vX.Y.Z` sect
 GitHub release notes (app: the whole section; plugins: its `### Plugins` part) and refuse to
 publish a tag that has no section here. Add the section in the version-bump commit.
 
+## v0.0.78
+
+### App
+- **Fixed: files lost by a move onto themselves.** Moving files between two paths of the same folder (a network share and the local folder behind it) and answering Overwrite deleted them. Commander now recognises files by their id on the disk and leaves them alone.
+- **Fixed: a move could delete another file.** With a rename pattern inside one folder, or items from several folders, a file could take the old name of a moved file just before that one was deleted. Commander now checks that it deletes the very file it copied.
+- **Plugin connections: the same for copies and moves inside one connection.** A file that could not be copied is never replaced by another file of the same job, and is named in the result. A folder is no longer copied into itself without end.
+- Known limit: keep "Files copied at once per job" at 1. With a higher number, a job cancelled at the last moment can say OK with files missing. On drives that give no file ids (some network drives), a higher number can also lose a file when names in the job overlap. On such drives, also avoid moving files that another program is replacing at that moment: the new file can be deleted, even at 1.
+- "File exists", the progress window and "Access denied": Enter or Space on a button reached with Tab does what that button says. Before, Enter on Skip or Cancel overwrote the file, or went on as administrator. The same fix is in the other dialogs, and Tab now reaches Cancel in all of them.
+- A held key no longer confirms the next question, and no longer opens, runs or deletes one item after another in the panels; press it again for each. Alt+Enter and Shift+Enter are no longer OK in dialogs.
+- Typing in a plugin's form no longer answers a "File exists" question behind it.
+- Windows: names that end in a dot or a space ("x.", from WSL, Samba, git or zips) are no longer mistaken for their neighbour "x". A permanent delete of "x." used to delete "x". Such items are now deleted exactly, and refused or left out by name everywhere else; creating a name like "foo." is refused. Known limit: inside a folder with such a name, the list, sizes and search still show the neighbour's content.
+- Retry of a stopped move no longer counts a missing source as moved: it says OK only for what really arrived.
+- Copy, move, pack and delete of a list that holds a folder and also items inside it (search results, select all in branch view) handle each item once.
+- Moving files whose names are the same, or differ only in upper and lower case, into one new archive is refused before anything is deleted. One of them used to be lost.
+- A drive or share that drops in the middle of a delete no longer counts its items as trashed; the retry is offered.
+- A move finished in part as administrator can be completed; Skip file also gets past a listed folder that is gone.
+- macOS/Linux: zips packed by Commander store links as links, so Mac apps survive zipping.
+- Unpacking uses the stored permissions in more cases, and names links that lead outside the target folder.
+- Checksum verify also reads `--tag` lines, escaped names, UTF-16 files and a bare hash.
+- Multi-Rename: wide mask and search fields, fits small windows, refuses more Windows device names; a refused batch no longer says it was rolled back.
+- Faster start of big copy and move jobs, "Overwrite all" and queued jobs with many items.
+
+### Plugins
+- s3 0.4.15, gcs 0.1.8: a server that goes silent no longer hangs a download or a listing. A download goes on where it stopped when that is safe, and fails with an error when the file changed meanwhile.
+- gdrive 0.1.7, onedrive 0.1.8: the same for a server that goes silent; a broken OneDrive download goes on instead of starting over, and Cancel stops its waits.
+- wsl 0.1.6, onedrive 0.1.8: names ending in a dot or a space are refused instead of reaching the neighbour's file.
+
 ## v0.0.77
 
 ### App
