@@ -4,6 +4,22 @@ User-facing changes per release. The release workflows copy the `## vX.Y.Z` sect
 GitHub release notes (app: the whole section; plugins: its `### Plugins` part) and refuse to
 publish a tag that has no section here. Add the section in the version-bump commit.
 
+## v0.0.79
+
+### App
+- **Faster copying of many small files.** Between SSDs that are not on USB, copy and move now take four small files at once by themselves (in our tests 10,000 small files took 8 seconds instead of 27). Everywhere else it stays one after the other. "Files copied at once per job" has a new position "automatic"; a setting of 1 from an older version becomes automatic, set it to 1 again to turn this off.
+- **Much lighter drawing.** An idle window no longer draws or uses CPU. Scrolling and moving the mouse use less CPU on Windows, and without a graphics card (virtual machines) a frame takes a small part of the CPU time it took before.
+- **Fixed: file names that mix Hebrew or Arabic with English** are shown in the right order everywhere, with the extension at the right end. Long ones keep their start when cut, and wrapped questions read from top to bottom. In rename and other name fields the caret stands at the right place after Hebrew text. Known limit: inside a Hebrew word in such a field the caret still follows left-to-right order.
+- **Security: a hidden mark or sign of a right-to-left script can no longer make "gpj.exe" look like "exe.jpg".**
+- **Security: a copied secret is cleared from the clipboard after 30 seconds, and secure views of a locked vault close, also while Commander is minimised.** If another program holds the clipboard at that moment, Commander tries again.
+- **Linux: checking for updates, browsing and installing plugins, and "Update now" no longer need `curl` to be installed.** Commander makes these requests itself, with the system's certificates (those named in `SSL_CERT_FILE` / `SSL_CERT_DIR` are used as well; built-in ones if the system has none) and your proxy settings (`https_proxy`, `all_proxy`, `no_proxy`). Clearer messages say why a request failed. Known limit: proxies that need an NTLM or Kerberos sign-in do not work.
+- Fixed: with several files at once, a job cancelled at the last moment could say OK with files missing, and a moved folder lost its date.
+- Fixed: on drives that give no file ids (some network drives), a move could delete a file another program had just put under the old name, and with several files at once a file could be lost when names in the job overlap. A move there keeps sources that already look equal at the target.
+- Fixed: "Skip file" now gets past a copy that failed its check.
+
+### Plugins
+- Office viewer 0.1.4: Hebrew and other right-to-left text shows in the right order in Word, PowerPoint and Excel files. Right-to-left paragraphs, lists, tables and sheets start from the right; invisible direction characters no longer show as small marks; niqqud sits on its letter. Word lists numbered with Hebrew letters show them. Very long paragraphs open much faster.
+
 ## v0.0.78
 
 ### App
