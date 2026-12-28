@@ -8,6 +8,7 @@ use commander_plugin_abi::{self as abi, Status};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::mpsc::{RecvTimeoutError, sync_channel};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ureq::http::Request;
@@ -220,6 +221,31 @@ fn pause(r: &Req, d: Duration) -> bool {
         std::thread::sleep(left.min(Duration::from_millis(50)));
     }
     true
+}
+
+/// The body of an error answer, "" when it does not arrive within `limit` (the status alone
+/// counts then); `None` once `r` was stopped. Read on a thread of its own, because nothing else
+/// limits the body of a PUT, POST or DELETE ([`Client::run`]): the caller and its request slot
+/// go on, the thread stays until the server ends the connection.
+fn error_text(r: &Req, mut resp: Resp, limit: Duration) -> Option<String> {
+    if r.method == "HEAD" {
+        return Some(String::new());
+    }
+    let (tx, rx) = sync_channel(1);
+    // No thread: `tx` is gone, which counts as no body.
+    let _ = std::thread::Builder::new()
+        .name("s3-error".into())
+        .spawn(move || tx.send(resp.body_mut().read_to_string().unwrap_or_default()));
+    let end = Instant::now() + limit;
+    loop {
+        let left = end.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(left.min(Duration::from_millis(50))) {
+            Ok(text) => return Some(text),
+            Err(RecvTimeoutError::Timeout) if r.stopped() => return None,
+            Err(RecvTimeoutError::Timeout) if !left.is_zero() => {}
+            Err(_) => return Some(String::new()),
+        }
+    }
 }
 
 /// Above this the [`Gate`] is open again (no limit).
@@ -524,8 +550,8 @@ impl Client {
         t: &Tuning,
     ) -> std::result::Result<Resp, ureq::Error> {
         // Bodies too, but only a GET's: a copy or a Complete may work in silence after its 200.
-        // Covers the wait for the headers as well, so never below that limit.
-        let stall = (req.method() == "GET").then(|| t.stall.max(t.response));
+        // An error's body has its limit in `error_text`.
+        let stall = (req.method() == "GET").then(|| t.silence());
         let req = self
             .agent
             .configure_request(req)
@@ -540,7 +566,7 @@ impl Client {
     /// transport errors `request_retries` times (backoff about 1.2 s, 4.8 s, then 19.2 s each,
     /// half of it random, at least the server's `Retry-After`); follows one wrong-region answer
     /// (`x-amz-bucket-region`). A throttle answer also lowers the requests in flight ([`Gate`]).
-    /// `Req::stop` cuts the waits short (CANCELLED).
+    /// `Req::stop` cuts the waits short (CANCELLED), also the one for an error's body.
     pub fn send(&self, r: &Req) -> Result<Resp> {
         let t = self.tuning();
         let max = if r.retry { t.retries } else { 0 };
@@ -600,7 +626,10 @@ impl Client {
                         continue;
                     }
                     wait = retry_after(&resp);
-                    let (e, code) = self.http_error(r, resp);
+                    let Some(text) = error_text(r, resp, t.silence()) else {
+                        return Err(cancelled());
+                    };
+                    let (e, code) = self.http_error(r, st, &text);
                     if throttled(st, &code) {
                         self.gate.slow_down();
                     }
@@ -702,14 +731,9 @@ impl Client {
         Error { status, msg, http }
     }
 
-    /// The mapped error + S3's error code ("" without one).
-    fn http_error(&self, r: &Req, mut resp: Resp) -> (Error, String) {
-        let http = resp.status().as_u16();
-        let body = match r.method {
-            "HEAD" => String::new(),
-            _ => resp.body_mut().read_to_string().unwrap_or_default(),
-        };
-        let (code, msg) = crate::xml::error(&body).unwrap_or_default();
+    /// The mapped error of an answer (status, body) + S3's error code ("" without one).
+    fn http_error(&self, r: &Req, http: u16, body: &str) -> (Error, String) {
+        let (code, msg) = crate::xml::error(body).unwrap_or_default();
         let mut detail = match code.is_empty() {
             true => format!("HTTP {http}"),
             false => format!("{code}: {msg} (HTTP {http})"),
@@ -964,11 +988,16 @@ mod tests {
     /// Server that answers 200 and `<Ok/>`, pausing `pauses[n]` ms inside answer `n`'s body
     /// (none once they are used up). Its URL, the requests so far.
     fn pausing(pauses: &'static [u64]) -> (String, Arc<AtomicUsize>) {
-        halves(pauses, b"/>")
+        halves(200, pauses, b"/>")
     }
 
-    /// [`pausing`] with `rest` after the pause (shorter = the body breaks off there).
-    fn halves(pauses: &'static [u64], rest: &'static [u8]) -> (String, Arc<AtomicUsize>) {
+    /// [`pausing`] with status `code` and `rest` after the pause (shorter = the body breaks off
+    /// there).
+    fn halves(
+        code: u16,
+        pauses: &'static [u64],
+        rest: &'static [u8],
+    ) -> (String, Arc<AtomicUsize>) {
         use std::io::{BufRead, BufReader, Write};
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", l.local_addr().unwrap());
@@ -980,8 +1009,9 @@ mod tests {
                 std::thread::spawn(move || {
                     let head = BufReader::new(&s).lines().map_while(std::io::Result::ok);
                     head.take_while(|l| !l.is_empty()).for_each(drop);
-                    let _ = s.write_all(
-                        b"HTTP/1.1 200 X\r\nContent-Length: 5\r\nConnection: close\r\n\r\n<Ok",
+                    let _ = write!(
+                        s,
+                        "HTTP/1.1 {code} X\r\nContent-Length: 5\r\nConnection: close\r\n\r\n<Ok"
                     );
                     std::thread::sleep(Duration::from_millis(*pauses.get(n).unwrap_or(&0)));
                     let _ = s.write_all(rest);
@@ -994,7 +1024,7 @@ mod tests {
     #[test]
     fn a_change_is_sent_once_when_its_answer_breaks_off() {
         for method in ["POST", "PUT"] {
-            let (url, n) = halves(&[], b"");
+            let (url, n) = halves(200, &[], b"");
             let e = client(Some(&url), true).send_text(&Req::new(method, Some("b"), "k"));
             assert_eq!(e.unwrap_err().status, abi::IO);
             assert_eq!(n.load(SeqCst), 1, "{method}");
@@ -1031,6 +1061,42 @@ mod tests {
         let c = client_with(Some(&url), true, limits(1, 60));
         c.send_text(&Req::new("GET", Some("b"), "k")).unwrap();
         assert_eq!(n.load(SeqCst), 1);
+    }
+
+    /// The server holds the body back for a minute; both tests need seconds.
+    #[test]
+    fn an_error_answer_silent_in_its_body_counts_by_its_status() {
+        let t = Tuning {
+            stall: Duration::from_secs(1),
+            response: Duration::from_secs(5),
+            retries: 1,
+            ..Tuning::default()
+        };
+        std::thread::scope(|s| {
+            for (method, code, sent) in [("PUT", 403, 1), ("POST", 404, 1), ("DELETE", 503, 2)] {
+                s.spawn(move || {
+                    let (url, n) = halves(code, &[60_000; 2], b"/>");
+                    let at = Instant::now();
+                    let e = client_with(Some(&url), true, t)
+                        .send(&Req::new(method, Some("b"), "k"))
+                        .unwrap_err();
+                    assert!(at.elapsed() < Duration::from_secs(50), "{method}");
+                    assert_eq!(e.msg, format!("s3: {method} b/k: HTTP {code}"));
+                    assert_eq!((e.http, n.load(SeqCst)), (code, sent), "{method}");
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn a_cancel_ends_the_wait_for_an_error_body() {
+        for method in ["PUT", "GET"] {
+            let (url, n) = halves(403, &[60_000], b"/>");
+            let asked = || n.load(SeqCst) > 0; // the limit is at its 120 s
+            let r = Req::new(method, Some("b"), "k").stop(&asked);
+            let e = client(Some(&url), true).send(&r).unwrap_err();
+            assert_eq!(e.status, abi::CANCELLED, "{method}: {}", e.msg);
+        }
     }
 
     #[test]

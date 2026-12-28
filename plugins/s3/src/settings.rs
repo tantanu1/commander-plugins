@@ -78,7 +78,7 @@ pub struct Tuning {
     /// Per request: TCP/TLS connect and wait for the response headers.
     pub connect: Duration,
     pub response: Duration,
-    /// Longest silence inside a GET's body (at least `response`; not a setting).
+    /// Longest silence inside a GET's body (not a setting; used through [`Tuning::silence`]).
     pub stall: Duration,
     /// Extra attempts after a 5xx / transport error ([`crate::client::Client::send`]).
     pub retries: u32,
@@ -105,6 +105,12 @@ impl Default for Tuning {
 }
 
 impl Tuning {
+    /// Longest silence taken inside an answer's body where it is limited (a GET's, an error's):
+    /// never below the wait for the headers, which a GET's covers as well.
+    pub fn silence(&self) -> Duration {
+        self.stall.max(self.response)
+    }
+
     /// Tolerant: a broken file or a bad / missing key keeps the default; values are clamped to
     /// the plugin.toml `[settings]` ranges, and download workers to `(parallel + 1) x chunk`
     /// <= 1 GiB (uploads: see [`Tuning::upload_parallel`]).

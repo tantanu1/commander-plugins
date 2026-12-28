@@ -21,6 +21,7 @@ const PROGRESS: usize = 64 << 10;
 /// How often a reader waiting for a chunk polls the host's cancel flag.
 const POLL: Duration = Duration::from_millis(50);
 const CHANGED: &str = "object changed during the download";
+const NO_ETAG: &str = "the server left out the ETag, so this part may be of another version";
 
 /// The host's cancel callback, shared by the parts of one read stream. Only called inside the
 /// host's own calls (it points into its job), never from our threads.
@@ -205,13 +206,16 @@ impl Obj {
             Err(e) if e.http == 412 => return Err(self.err(412, CHANGED)),
             r => r?,
         };
-        let ours = self.etag.as_deref();
-        if ours.is_some() && header(&resp, "etag").is_some_and(|t| Some(t) != ours) {
-            return Err(self.err(412, CHANGED)); // a server that ignores If-Match
-        }
-        // The same ETag for another size: not our version either.
-        if ours.is_some() && total(&resp).zip(self.total).is_some_and(|(t, n)| t != n) {
-            return Err(self.err(412, CHANGED));
+        if let Some(ours) = &self.etag {
+            // The same ETag for another size: not our version either.
+            let resized = total(&resp).zip(self.total).is_some_and(|(t, n)| t != n);
+            match header(&resp, "etag") {
+                Some(t) if t == ours && !resized => {}
+                // A server that ignores If-Match. A 206 must name the ETag (RFC 9110 15.3.7);
+                // a 200 without one could be another version beside the chunks as well.
+                None if !resized => return Err(self.err(resp.status().as_u16(), NO_ETAG)),
+                _ => return Err(self.err(412, CHANGED)),
+            }
         }
         match (resp.status().as_u16(), content_range(&resp)) {
             (206, Some((s, _))) if s == a => Ok(resp),
@@ -981,8 +985,8 @@ mod tests {
         });
     }
 
-    /// (what, parallel, object size): chunks are 1000 bytes.
     const NO_RANGE: &str = "server ignored the Range request";
+    /// (what, parallel, object size): chunks are 1000 bytes.
     const KINDS: [(&str, usize, usize); 3] =
         [("small", 4, 900), ("plain", 1, 3000), ("chunk 0", 4, 3000)];
 
@@ -1058,22 +1062,30 @@ mod tests {
     }
 
     #[test]
-    fn a_resumed_part_without_etag_and_size_is_refused() {
+    fn a_resumed_part_without_an_etag_is_refused() {
         for (what, parallel, size) in KINDS {
-            // another version from the break on, by a server that ignores If-Match
-            let mut fake = Fake::new(size, |f, a, _| match a {
-                0 => Act::Cut,
-                _ => {
-                    lock(&f.etag).clear();
-                    Act::Serve
-                }
-            });
-            fake.if_match = false;
-            fake.later_total = Some("*");
-            let got = read_all(&store(&Arc::new(fake), parallel, 1000), 0);
-            let e = got.map(|d| d.len()).expect_err(what);
-            assert!(e.ends_with(NO_RANGE), "{what}: {e}");
+            for named in [None, Some("*")] {
+                // maybe another version from the break on, by a server that ignores If-Match
+                let mut fake = Fake::new(size, |f, a, _| match a {
+                    0 => Act::Cut,
+                    _ => {
+                        lock(&f.etag).clear();
+                        Act::Serve
+                    }
+                });
+                fake.if_match = false;
+                fake.later_total = named;
+                let got = read_all(&store(&Arc::new(fake), parallel, 1000), 0);
+                let e = got.map(|d| d.len()).expect_err(what);
+                assert!(e.ends_with(NO_ETAG), "{what}: {e}");
+            }
         }
+        // chunk 0 asked for again, answered with the whole object
+        let mut fake = Fake::new(3000, serve);
+        (fake.ranges, fake.send_etag, fake.if_match) = (false, false, false);
+        let st = store(&Arc::new(fake), 4, 1000);
+        let e = obj(&st).get(0, Some(1000), &|| false).err().unwrap();
+        assert!(e.msg.ends_with(NO_ETAG), "{}", e.msg);
     }
 
     #[test]
